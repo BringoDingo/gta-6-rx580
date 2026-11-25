@@ -28,8 +28,10 @@
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 
 #include <windows.h>
+#include <intrin.h>
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -41,6 +43,18 @@
 #include <new>
 #include <memory>
 #include <utility>
+
+// Local fix: declared in d3d12_com.h (needs Vulkan headers, which not every target compiling this file has);
+// defined in d3d12_vulkan_device.cpp, so only targets that link it can use the slot-14 path.
+namespace rt::d3d12 {
+HRESULT create_console_descriptor_heap(ID3D12Device* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                       D3D12_GPU_VIRTUAL_ADDRESS console_address, std::uint64_t console_size,
+                                       REFIID riid, void** out);
+}
+
+namespace rt::d3d12 {
+HRESULT create_stub_pipeline_state(ID3D12Device* device, REFIID riid, void** out);
+}
 
 namespace rt::d3d12_xs {
 namespace {
@@ -1279,6 +1293,20 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         d3d12_trace::record(child_trace_name<K>(Slot));
         return hr_to_u64(child_get_device<K>(self, reinterpret_cast<const IID*>(a1),
                                              reinterpret_cast<void**>(a2)));
+    } else if constexpr (K == ChildKind::queue && Slot == 18) {
+        // ID3D12CommandQueue::GetDesc returns a 16-byte struct. The console title passes the return buffer first and
+        // the queue second (as it does for the device's slots 25/26); the PC form is `this` first. Retail 1.0.2.1 calls
+        // it right after the first back-buffer views. The buffer comes back in RAX in both forms.
+        d3d12_trace::record(child_trace_name<K>(Slot));
+        ChildProxy* proxy = self;
+        void* ret = reinterpret_cast<void*>(a1);
+        if (!is_child_proxy<K>(self) && is_child_proxy<K>(reinterpret_cast<const void*>(a1))) {
+            proxy = reinterpret_cast<ChildProxy*>(a1);
+            ret = self;
+        }
+        if (!ret) return 0;
+        *static_cast<D3D12_COMMAND_QUEUE_DESC*>(ret) = reinterpret_cast<ID3D12CommandQueue*>(proxy->real)->GetDesc();
+        return reinterpret_cast<std::uint64_t>(ret);
     } else {
         note_child_slot<K>(Slot);
         if (Slot >= self->slot_count) {
@@ -1545,6 +1573,9 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
     auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(allocator_word));
     if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(allocator_word);
     auto* initial_state = reinterpret_cast<ID3D12PipelineState*>(initial_state_word);
+    // `riid` is the console's command-list IID (not in the PC SDK, docs/retail_boot_chain.md 3.3): neither the PC
+    // device nor the list proxy's QueryInterface knows it, so the PC list is created, and the proxy handed out,
+    // under the PC graphics-list IID.
     void* created = nullptr;
     const IID& create_iid = IsEqualIID(*riid, kXboxGraphicsCommandListXIid)
                                 ? __uuidof(ID3D12GraphicsCommandList)
@@ -2048,6 +2079,45 @@ HRESULT proxy_create_committed_resource3_x(DeviceProxy* self, std::uint64_t heap
                   riid, out);
 }
 
+// Debug aid for the console slots with no handler: the first words behind an argument that looks like a pointer into
+// readable memory (the structures the title builds on its stack or heap).
+inline void dump_pointer_words(const char* label, std::uint64_t value) {
+    if (value < 0x10000 || value > 0x00007fffffffffffull) return;
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(value), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return;
+    const std::uint64_t end = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
+    const std::size_t words = (end - value) / 8 < 12 ? static_cast<std::size_t>((end - value) / 8) : 12;
+    if (!words) return;
+    std::fprintf(stderr, "[rt] d3d12_xs:   %s -> ", label);
+    for (std::size_t i = 0; i < words; ++i)
+        std::fprintf(stderr, "%016llx ", static_cast<unsigned long long>(reinterpret_cast<const std::uint64_t*>(value)[i]));
+    std::fprintf(stderr, "\n");
+}
+
+// LEONIDA_STUB_GFX_PSO=0 turns the stub off (the creation call then fails as before).
+inline bool stub_gfx_pso_enabled() {
+    static const bool on = [] {
+        char v[8] = {};
+        return !(GetEnvironmentVariableA("LEONIDA_STUB_GFX_PSO", v, sizeof(v)) > 0 && v[0] == '0');
+    }();
+    return on;
+}
+
+inline HRESULT make_stub_pipeline(DeviceProxy* self, unsigned slot, void** out) {
+    if (!stub_gfx_pso_enabled()) {
+        if (out) *out = nullptr;
+        return E_NOTIMPL;
+    }
+    static std::atomic<unsigned> count[2];
+    const unsigned n = ++count[slot == 57 ? 0 : 1];
+    if (n == 1)
+        std::fprintf(stderr, "[rt] d3d12_xs: slot %u: description not decoded; stub pipeline states are returned "
+                             "(LEONIDA_STUB_GFX_PSO=0 refuses instead)\n", slot);
+    return rt::d3d12::create_stub_pipeline_state(self->real, __uuidof(ID3D12PipelineState), out);
+}
+
 template <unsigned Slot>
 std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -2093,6 +2163,169 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         return hr_to_u64(proxy_create_descriptor_heap(
             self, reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(a1),
             reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3)));
+    } else if constexpr (Slot == 57) {
+        // CreateGraphicsPipelineState(desc, riid, out), read from the caller (retail 1.0.2.1, GTAVI+0x2477578): the
+        // description is a structure inside the title's own PSO object that starts like the PC description: the root
+        // signature, then (bytecode pointer, length) pairs for VS, PS, DS, HS and GS. The riid is the console's
+        // pipeline-state IID (not in the PC SDK). Forwarded to the PC graphics-pipeline call under the PC IID.
+        note_slot(57);
+        auto* out = reinterpret_cast<void**>(a3);
+        if (out) *out = nullptr;
+        if (!out || !a1) return hr_to_u64(E_POINTER);
+        const auto* desc = reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(a1);
+        static std::atomic<bool> logged57{false};
+        if (!logged57.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: slot 57 CreateGraphicsPipelineState: VS %llu bytes, PS %llu bytes, flags 0x%x\n",
+                         static_cast<unsigned long long>(desc->VS.BytecodeLength),
+                         static_cast<unsigned long long>(desc->PS.BytecodeLength), static_cast<unsigned>(desc->Flags));
+        {
+            // The first description, whole: its layout past the shader pairs is what the PC call has to be fed.
+            static std::atomic<bool> dumped57{false};
+            if (!dumped57.exchange(true, std::memory_order_relaxed)) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(desc, &info, sizeof(info)) && info.State == MEM_COMMIT) {
+                    const std::uint64_t end = reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize;
+                    const std::size_t words = std::min<std::uint64_t>((end - a1) / 8, 100);
+                    std::fprintf(stderr, "[rt] d3d12_xs: slot 57 desc (%zu qwords):", words);
+                    for (std::size_t i = 0; i < words; ++i)
+                        std::fprintf(stderr, "%s%016llx", i % 4 == 0 ? "\n    " : " ",
+                                     static_cast<unsigned long long>(reinterpret_cast<const std::uint64_t*>(a1)[i]));
+                    std::fprintf(stderr, "\n");
+                    // The pointers at qwords 42, 44 and 45 (a 0x160-byte block, and two more): what they hold.
+                    const auto* q = reinterpret_cast<const std::uint64_t*>(a1);
+                    if (words > 45) {
+                        const std::size_t sizes[3] = {0x160, 0x80, 0x80};
+                        const std::size_t at[3] = {42, 44, 45};
+                        for (int k = 0; k < 3; ++k) {
+                            const std::uint64_t ptr = q[at[k]];
+                            MEMORY_BASIC_INFORMATION mi{};
+                            if (ptr < 0x10000 || !VirtualQuery(reinterpret_cast<void*>(ptr), &mi, sizeof(mi)) ||
+                                mi.State != MEM_COMMIT)
+                                continue;
+                            const std::uint64_t stop = reinterpret_cast<std::uint64_t>(mi.BaseAddress) + mi.RegionSize;
+                            const std::size_t n = std::min<std::uint64_t>((stop - ptr) / 8, sizes[k] / 8);
+                            std::fprintf(stderr, "[rt] d3d12_xs: slot 57 qword %zu -> %p (%zu qwords):", at[k],
+                                         reinterpret_cast<void*>(ptr), n);
+                            for (std::size_t i = 0; i < n; ++i)
+                                std::fprintf(stderr, "%s%016llx", i % 4 == 0 ? "\n    " : " ",
+                                             static_cast<unsigned long long>(reinterpret_cast<const std::uint64_t*>(ptr)[i]));
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                }
+            }
+        }
+        // Measured (first description dumped above): past the root signature and six (bytecode, length) pairs the layout
+        // is not the PC D3D12_GRAPHICS_PIPELINE_STATE_DESC (the stream-output and blend fields are zero or title
+        // pointers, and the PC call reads through them and faults). Refused with E_NOTIMPL until the rest is decoded;
+        // LEONIDA_FORWARD_GFX_PSO=1 forwards it anyway, to look at the fault.
+        static const bool forward_gfx = [] {
+            char v[8] = {};
+            return GetEnvironmentVariableA("LEONIDA_FORWARD_GFX_PSO", v, sizeof(v)) > 0 && v[0] == '1';
+        }();
+        if (!forward_gfx) return hr_to_u64(make_stub_pipeline(self, 57, out));
+        const HRESULT hr = self->real->CreateGraphicsPipelineState(desc, __uuidof(ID3D12PipelineState), out);
+        if (FAILED(hr)) {
+            static std::atomic<int> failures57{0};
+            if (failures57.fetch_add(1, std::memory_order_relaxed) < 3)
+                std::fprintf(stderr, "[rt] d3d12_xs: slot 57 CreateGraphicsPipelineState failed 0x%08x\n",
+                             static_cast<unsigned>(hr));
+        }
+        return hr_to_u64(hr);
+    } else if constexpr (Slot == 61) {
+        // CreateSamplerX(desc, cpu_handle), read from the caller (retail 1.0.2.1, GTAVI+0x12b9800): a 0x54-byte
+        // description the title builds on its stack, then the CPU descriptor handle. Only the fields whose meaning the
+        // builder makes plain are carried: LOD range at +0x24/+0x28, LOD bias at +0x30, border colour at +0x44. The
+        // filter, address modes and comparison are not decoded yet (this is a boot stand-in: linear, wrap, no compare).
+        note_slot(61);
+        struct XboxSamplerWords {
+            std::uint8_t raw[0x54];
+        };
+        const auto* in = reinterpret_cast<const std::uint8_t*>(a1);
+        if (!in || !a2) return hr_to_u64(E_POINTER);
+        D3D12_SAMPLER_DESC pc = {};
+        pc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        pc.AddressU = pc.AddressV = pc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        pc.MaxAnisotropy = 1;
+        pc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        std::memcpy(&pc.MinLOD, in + 0x24, sizeof(float));
+        std::memcpy(&pc.MaxLOD, in + 0x28, sizeof(float));
+        std::memcpy(&pc.MipLODBias, in + 0x30, sizeof(float));
+        std::memcpy(pc.BorderColor, in + 0x44, sizeof(pc.BorderColor));
+        if (!(pc.MaxLOD >= pc.MinLOD) || pc.MaxLOD > 1000.0f) pc.MaxLOD = D3D12_FLOAT32_MAX;
+        if (!(pc.MinLOD >= 0.0f)) pc.MinLOD = 0.0f;
+        if (!(pc.MipLODBias > -16.0f && pc.MipLODBias < 16.0f)) pc.MipLODBias = 0.0f;
+        static std::atomic<bool> logged61{false};
+        if (!logged61.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: slot 61 CreateSamplerX: boot stand-in (linear, wrap); lod %g..%g bias %g\n",
+                         pc.MinLOD, pc.MaxLOD, pc.MipLODBias);
+        D3D12_CPU_DESCRIPTOR_HANDLE handle{static_cast<SIZE_T>(a2)};
+        self->real->CreateSampler(&pc, handle);
+        return 0;
+    } else if constexpr (Slot == 74) {
+        // Retail 1.0.2.1, GTAVI+0x1e6c2bb: (va, page count, page array, flags, count, array) right after the title maps
+        // the 99,776 physical pages (6.1 GiB, attributes 0x380) it has just allocated into that VA with
+        // XMemMapPhysicalPages. It asserts the HRESULT is not negative. Read as "make these pages visible to the GPU
+        // at this VA". Nothing is mapped into the GPU's address space here (the arena design, docs/d3d12_vulkan.md 3.3,
+        // does not alias title pages yet), so GPU reads of that range see nothing the title wrote. S_OK, logged once.
+        note_slot(74);
+        static std::atomic<bool> logged74{false};
+        if (!logged74.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "[rt] d3d12_xs: slot 74 (GPU page mapping): va=0x%llx pages=0x%llx flags=0x%llx: accepted, "
+                         "not mapped\n",
+                         static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                         static_cast<unsigned long long>(a4));
+        return 0;
+    } else if constexpr (Slot == 86) {
+        // CreatePipelineState(stream, riid, out), read from the caller (GTAVI+0x2479a87): the second argument is the
+        // address of {size, subobject stream}, a D3D12_PIPELINE_STATE_STREAM_DESC, built by the title's PSO cache. The
+        // riid is the console's pipeline-state IID (not in the PC SDK); the PC ID3D12Device2 call is made with the PC
+        // IID and the object is handed back as it is, as slot 62 does for compute pipelines.
+        note_slot(86);
+        auto* out = reinterpret_cast<void**>(a3);
+        if (out) *out = nullptr;
+        if (!out || !a1) return hr_to_u64(E_POINTER);
+        ID3D12Device2* device2 = nullptr;
+        if (FAILED(self->real->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&device2))) || !device2)
+            return hr_to_u64(E_NOTIMPL);
+        const auto* stream = reinterpret_cast<const D3D12_PIPELINE_STATE_STREAM_DESC*>(a1);
+        static std::atomic<bool> logged86{false};
+        if (!logged86.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 86 CreatePipelineState: stream of %llu bytes\n",
+                         static_cast<unsigned long long>(stream->SizeInBytes));
+        HRESULT hr = device2->CreatePipelineState(stream, __uuidof(ID3D12PipelineState), out);
+        device2->Release();
+        if (FAILED(hr) && stub_gfx_pso_enabled()) {
+            // The description is the console's own fixed layout, which is not decoded: keep the title running.
+            const HRESULT first_failure = hr;
+            hr = make_stub_pipeline(self, 86, out);
+            static std::atomic<bool> stubbed86{false};
+            if (!stubbed86.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "[rt] d3d12_xs: slot 86: PC call failed 0x%08x; a stub pipeline state is returned\n",
+                             static_cast<unsigned>(first_failure));
+            return hr_to_u64(hr);
+        }
+        if (FAILED(hr)) {
+            static std::atomic<int> failures86{0};
+            const int n = failures86.fetch_add(1, std::memory_order_relaxed);
+            if (n < 2 && stream->pPipelineStateSubobjectStream) {  // the first failures: what the stream looks like
+                const auto* bytes = static_cast<const std::uint8_t*>(stream->pPipelineStateSubobjectStream);
+                std::fprintf(stderr, "[rt] d3d12_xs: slot 86 CreatePipelineState failed 0x%08x; stream (%llu bytes):",
+                             static_cast<unsigned>(hr), static_cast<unsigned long long>(stream->SizeInBytes));
+                const std::size_t shown = stream->SizeInBytes < 0x2c0 ? stream->SizeInBytes : 0x2c0;
+                for (std::size_t i = 0; i < shown; i += 8) {
+                    std::uint64_t word = 0;
+                    std::memcpy(&word, bytes + i, shown - i < 8 ? shown - i : 8);
+                    std::fprintf(stderr, "%s%016llx", (i % 32 == 0) ? "\n    " : " ",
+                                 static_cast<unsigned long long>(word));
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+        return hr_to_u64(hr);
     } else if constexpr (Slot == 62) {
         return hr_to_u64(proxy_create_compute_pipeline_state(
             self, reinterpret_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(a1), a2, a3,
@@ -2172,6 +2405,37 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             return hr_to_u64(proxy_create_command_list_x(self, a1, a2, a3, reinterpret_cast<const IID*>(a4),
                                                          reinterpret_cast<void**>(a5)));
         }
+        // Local boot work: the console's methods past the PC device's original vtable (slots 49 and up) are not the
+        // PC methods of the same number (slot 70 wrote through a garbage out pointer in CreatePlacedResource1). Log
+        // the first call's argument words and refuse, unless LEONIDA_FORWARD_HIGH_SLOTS=1 asks for the old forward.
+        if (Slot >= 49) {
+            static const bool forward_high = [] {
+                char v[8] = {};
+                return GetEnvironmentVariableA("LEONIDA_FORWARD_HIGH_SLOTS", v, sizeof(v)) > 0 && v[0] == '1';
+            }();
+            if (!forward_high) {
+                static std::atomic<bool> seen[kMaxSlots];
+                if (Slot < kMaxSlots && !seen[Slot].exchange(true, std::memory_order_relaxed))
+                    std::fprintf(stderr,
+                                 "[rt] d3d12_xs: device slot %u is a console method with no handler; E_NOTIMPL (args "
+                                 "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx, return address %p)\n",
+                                 Slot, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3,
+                                 (unsigned long long)a4, (unsigned long long)a5, (unsigned long long)a6,
+                                 _ReturnAddress());
+                if (Slot < kMaxSlots && seen[Slot].load(std::memory_order_relaxed)) {
+                    static std::atomic<bool> dumped[kMaxSlots];
+                    if (!dumped[Slot].exchange(true, std::memory_order_relaxed)) {
+                        dump_pointer_words("a1", a1);
+                        dump_pointer_words("a2", a2);
+                        dump_pointer_words("a3", a3);
+                        dump_pointer_words("a4", a4);
+                        dump_pointer_words("a5", a5);
+                    }
+                }
+                return hr_to_u64(E_NOTIMPL);
+            }
+        }
+
         if (Slot >= self->slot_count) return hr_to_u64(refuse_beyond_device(Slot, self->slot_count));
 
         // The PC vtable entry, called with the PC device as `this`. Integer/pointer arguments, the hidden
@@ -2234,11 +2498,42 @@ void* WINAPI proxy_get_resource_allocation_info(std::uint64_t a0, std::uint64_t 
     return call.ret;
 }
 
+// Device slot 108, read from the caller (retail 1.0.2.1, GTAVI+0xabfda9): a struct-returning call like 25 and 26,
+// `(return buffer, device, 1, 1, &desc, &out)` with a one-element RGBA8 texture description and an output array, the
+// shape of ID3D12Device4::GetResourceAllocationInfo1(visible mask, count, descs, infos1). The title compares the
+// returned alignment with 0x1000 afterwards.
+void* WINAPI proxy_get_resource_allocation_info1(std::uint64_t a0, std::uint64_t a1, std::uint64_t visible_mask,
+                                                 std::uint64_t count, const D3D12_RESOURCE_DESC* descs,
+                                                 D3D12_RESOURCE_ALLOCATION_INFO1* infos) {
+    note_slot(108);
+    const StructReturnCall call = struct_return_call(a0, a1);
+    auto* out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(call.ret);
+    *out = D3D12_RESOURCE_ALLOCATION_INFO{UINT64_MAX, 0};
+    ID3D12Device4* device4 = nullptr;
+    if (!descs || !count || count > 64 ||
+        FAILED(call.self->real->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&device4))) || !device4)
+        return call.ret;
+    D3D12_RESOURCE_DESC copy[64];
+    for (std::uint64_t i = 0; i < count; ++i) {  // the Xbox bits above the PC flags are not the PC's
+        copy[i] = descs[i];
+        copy[i].Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(copy[i].Flags) & 0x5ffu);
+    }
+    *out = device4->GetResourceAllocationInfo1(static_cast<UINT>(visible_mask), static_cast<UINT>(count), copy, infos);
+    device4->Release();
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 108 GetResourceAllocationInfo1: size %llu alignment %llu\n",
+                     static_cast<unsigned long long>(out->SizeInBytes),
+                     static_cast<unsigned long long>(out->Alignment));
+    return call.ret;
+}
+
 void** get_vtable() {
     static void** vtable = [] {
         static void* storage[kMaxSlots];
         fill_vtable(storage, std::make_index_sequence<kMaxSlots>{});
         storage[25] = reinterpret_cast<void*>(&proxy_get_resource_allocation_info);
+        storage[108] = reinterpret_cast<void*>(&proxy_get_resource_allocation_info1);
         return storage;
     }();
     return vtable;
@@ -2386,7 +2681,7 @@ ID3D12Device* device_proxy_real_device(const void* device) {
 bool device_slot_overridden(unsigned slot) {
     if (slot <= 2 || slot == 8 || slot == 9 || slot == 14 || slot == 25 || slot == 26 || slot == 31 || slot == 32 || slot == 34 || slot == 35 ||
         slot == 36 || slot == 45 || slot == 46 || slot == 50 || slot == 62 || slot == 67 ||
-        slot == 70 || slot == 75 || slot == 76 || slot == 133 || slot == kCreateCommittedResource3X)
+        slot == 57 || slot == 61 || slot == 108 || slot == 70 || slot == 74 || slot == 75 || slot == 76 || slot == 86 || slot == 133 || slot == kCreateCommittedResource3X)
         return true;
     const XboxDeviceSlotRoutes& routes = xbox_device_slot_routes();
     return slot == routes.frame_interval || slot == routes.schedule_event || slot == routes.wait_event ||

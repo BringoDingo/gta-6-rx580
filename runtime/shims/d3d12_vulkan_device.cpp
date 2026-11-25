@@ -42,9 +42,11 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -676,6 +678,86 @@ struct DeviceState {
 
     bool tiles_share_arena() const { return (sparse_buffer_memory_types & (1u << arena.memory_type)) != 0; }
 
+    // Push-constant tail fallback (docs/design.md, "--pc-tail-ubo"). On a device whose maxPushConstantsSize is below
+    // the 144-byte block (an RX 580 reports 128), shaders translated with --pc-tail-ubo take s0..s31 as 128 bytes of
+    // push constants and the tail (heap base, code base) from a uniform block at set 1, binding 0. The tail is
+    // constant for a pipeline, so each pipeline gets one 32-byte block in the GPU address arena and one descriptor
+    // set that points at it; replay binds that set at every draw and dispatch next to the push constants.
+    static constexpr std::uint32_t kTailPushBytes = 128;
+    static constexpr std::uint32_t kTailBlockBytes = 32;  // heap base, code base, the --mesh-compute output address
+    VkDescriptorSetLayout tail_set_layout = VK_NULL_HANDLE;   // set 1: one uniform buffer at binding 0, all stages
+    VkDescriptorSetLayout empty_set_layout = VK_NULL_HANDLE;  // set 0 of a layout whose shader declares no bindings
+    std::vector<VkDescriptorPool> tail_pools;
+    std::uint32_t tail_pool_free = 0;
+    std::mutex tail_mutex;
+
+    bool tail_fallback() const {
+        return info.push_constants_need_fallback && info.max_push_constants_size >= kTailPushBytes;
+    }
+
+    bool ensure_tail_layouts() {
+        std::lock_guard lock(tail_mutex);
+        if (tail_set_layout && empty_set_layout) return true;
+        auto& vk = context->vk;
+        if (!tail_set_layout) {
+            VkDescriptorSetLayoutBinding binding{};
+            binding.binding = 0;
+            binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            binding.descriptorCount = 1;
+            binding.stageFlags = VK_SHADER_STAGE_ALL;
+            VkDescriptorSetLayoutCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            create.bindingCount = 1;
+            create.pBindings = &binding;
+            if (vk.vkCreateDescriptorSetLayout(info.device, &create, nullptr, &tail_set_layout) != VK_SUCCESS)
+                return false;
+        }
+        if (!empty_set_layout) {
+            VkDescriptorSetLayoutCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            if (vk.vkCreateDescriptorSetLayout(info.device, &create, nullptr, &empty_set_layout) != VK_SUCCESS)
+                return false;
+        }
+        return true;
+    }
+
+    // Writes the tail block at `arena_offset` (host-mapped arena) and returns a set that names it; null on failure.
+    VkDescriptorSet make_tail_set(VkDeviceSize arena_offset, std::uint64_t code_base) {
+        if (!arena.mapped || !ensure_tail_layouts()) return VK_NULL_HANDLE;
+        const std::uint64_t block[kTailBlockBytes / 8] = {static_cast<std::uint64_t>(arena.address), code_base, 0, 0};
+        std::memcpy(arena.mapped + arena_offset, block, sizeof(block));
+        std::lock_guard lock(tail_mutex);
+        auto& vk = context->vk;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        for (int attempt = 0; attempt < 2 && set == VK_NULL_HANDLE; ++attempt) {
+            if (tail_pools.empty() || tail_pool_free == 0) {
+                VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096};
+                VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                create.maxSets = 4096;
+                create.poolSizeCount = 1;
+                create.pPoolSizes = &size;
+                VkDescriptorPool pool = VK_NULL_HANDLE;
+                if (vk.vkCreateDescriptorPool(info.device, &create, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+                tail_pools.push_back(pool);
+                tail_pool_free = 4096;
+            }
+            VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            alloc.descriptorPool = tail_pools.back();
+            alloc.descriptorSetCount = 1;
+            alloc.pSetLayouts = &tail_set_layout;
+            if (vk.vkAllocateDescriptorSets(info.device, &alloc, &set) == VK_SUCCESS) --tail_pool_free;
+            else { set = VK_NULL_HANDLE; tail_pool_free = 0; }
+        }
+        if (set == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        VkDescriptorBufferInfo buffer{arena.buffer, arena_offset, kTailBlockBytes};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &buffer;
+        vk.vkUpdateDescriptorSets(info.device, 1, &write, 0, nullptr);
+        return set;
+    }
+
     VkBufferCreateInfo sparse_buffer_info(VkDeviceSize bytes) const {
         VkBufferCreateInfo result{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         result.size = bytes;
@@ -773,6 +855,11 @@ struct DeviceState {
     std::mutex library_mutex;
     bool library_tried = false;
     leonida::ShaderLibrary shader_library;
+    // The translated-shader index is tens of MB of JSON: parsed on the first pipeline creation it keeps the title's
+    // thread busy longer than the title's own watchdog allows (a fatal write to address 0 after about 15 s). It is
+    // read on a worker from device creation instead; library() waits for it through library_mutex. The future is
+    // destroyed with the device, which waits for a load still running.
+    std::future<void> library_preload;
 
     const leonida::ShaderLibrary* library() {
         std::lock_guard lock(library_mutex);
@@ -789,12 +876,17 @@ struct DeviceState {
                 else if (dir.empty())
                     std::fprintf(stderr,
                                  "[rt] d3d12: no translated shaders: set LEONIDA_SHADERS to <work>/shaders/spirv\n");
-                else if (!shader_library.load(dir, &error))
-                    std::fprintf(stderr, "[rt] d3d12: %s\n", error.c_str());
                 else {
-                    const auto path = shader_library.directory().u8string();
-                    std::fprintf(stderr, "[rt] d3d12: %zu translated shaders from %s\n",
-                                 shader_library.size(), reinterpret_cast<const char*>(path.c_str()));
+                    const auto load_start = std::chrono::steady_clock::now();
+                    if (!shader_library.load(dir, &error)) {
+                        std::fprintf(stderr, "[rt] d3d12: %s\n", error.c_str());
+                    } else {
+                        const auto path = shader_library.directory().u8string();
+                        std::fprintf(stderr, "[rt] d3d12: %zu translated shaders from %s (loaded in %lld ms)\n",
+                                     shader_library.size(), reinterpret_cast<const char*>(path.c_str()),
+                                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - load_start).count()));
+                    }
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[rt] d3d12: invalid translated shader path: %s\n", e.what());
@@ -3305,6 +3397,9 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (registered_) device_.context->remove_pipeline(id());
+        if (async_pipeline_.valid()) {  // the worker uses the module and layout destroyed below
+            if (const VkPipeline compiled = async_pipeline_.get()) vk.vkDestroyPipeline(dev, compiled, nullptr);
+        }
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
         if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
@@ -3319,9 +3414,21 @@ public:
     // maxPushConstantsSize is smaller (128 bytes is the Vulkan minimum, which some Intel and mobile drivers
     // report) needs the uniform-buffer tail #224 flags with push_constants_need_fallback, which is not built yet,
     // so pipelines are refused there with the limit named instead of breaking VUID-VkPushConstantRange-size-00298.
+    // Local boot tracing: LEONIDA_STUB_PIPELINES=1 accepts a pipeline the GPU cannot take (here: maxPushConstantsSize
+    // below 144) with S_OK and no Vulkan pipeline, so a boot can go on to its next stops. Draws and dispatches that use
+    // such a state do nothing useful.
+    static bool stub_pipelines_requested() {
+        static const bool on = [] {
+            char v[8] = {};
+            return GetEnvironmentVariableA("LEONIDA_STUB_PIPELINES", v, sizeof(v)) > 0 && v[0] == '1';
+        }();
+        return on;
+    }
+
     bool push_constants_fit() const {
         const std::uint32_t limit = device_.info.max_push_constants_size;
         if (limit == 0 || limit >= sizeof(leonida::ShaderUserData)) return true;  // 0: not queried
+        if (device_.tail_fallback()) return true;  // s0..s31 as push constants, the tail as a set-1 uniform block
         log_once("pipelines need 144 bytes of push constants (uniform-buffer fallback not built yet); "
                  "maxPushConstantsSize",
                  int(limit));
@@ -3341,6 +3448,7 @@ public:
     }
 
     std::uintptr_t id() const { return reinterpret_cast<std::uintptr_t>(static_cast<const ID3D12PipelineState*>(this)); }
+    std::shared_future<VkPipeline> async_pipeline_;  // set while a worker compiles the compute pipeline (create_compute)
     void set_cache_key(leonida::cached_pso::Key key) { cache_key_ = std::move(key); }
 
     // A null pointer is accepted with S_OK, as by the PC runtime (measured on an RTX 3060 and WARP).
@@ -3411,7 +3519,7 @@ public:
             log_once("pipelines need the GPU address arena (bufferDeviceAddress); stage", 1);
             return E_NOTIMPL;
         }
-        if (!push_constants_fit()) return E_NOTIMPL;
+        if (!push_constants_fit()) return stub_pipelines_requested() ? S_OK : E_NOTIMPL;
         if (!vk.graphics_complete()) {
             log_once("graphics pipelines need Vulkan 1.3 dynamic rendering and extended dynamic state; stage", 1);
             return E_NOTIMPL;
@@ -3921,16 +4029,25 @@ public:
         for (const Stage& stage : stages)
             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
                 graphics_.push_stages |= stage.bit;
-        const VkPushConstantRange push{graphics_.push_stages, 0, sizeof(leonida::ShaderUserData)};
+        const bool tail = device_.info.push_constants_need_fallback;  // 128 push-constant bytes plus a set-1 block
+        if (tail && (!device_.tail_fallback() || !device_.ensure_tail_layouts())) return E_NOTIMPL;
+        const VkPushConstantRange push{graphics_.push_stages, 0,
+                                       tail ? DeviceState::kTailPushBytes : std::uint32_t(sizeof(leonida::ShaderUserData))};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push;
-        VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout set_layouts[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         if (uses_bindless) {
-            set0_layout = device_.bindless->layout();
+            set_layouts[0] = device_.bindless->layout();
             layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
+            layout_info.pSetLayouts = set_layouts;
             graphics_.bindless_set = device_.bindless->set();
+        }
+        if (tail) {
+            if (!set_layouts[0]) set_layouts[0] = device_.empty_set_layout;
+            set_layouts[1] = device_.tail_set_layout;
+            layout_info.setLayoutCount = 2;
+            layout_info.pSetLayouts = set_layouts;
         }
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &graphics_.layout) != VK_SUCCESS) return E_FAIL;
 
@@ -3954,13 +4071,22 @@ public:
         if (!graphics_.pipeline) return E_FAIL;
         graphics_.variant = [this](std::uint32_t unbound) { return variant(unbound); };
 
-        if (code_stage) {
+        if (code_stage || tail) {
             VkDeviceSize offset = 0;
-            if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
-            std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
-            code_bytes_ = code_stage->fssm.size();
+            const VkDeviceSize code_span = code_stage ? (VkDeviceSize(code_stage->fssm.size()) + 255) / 256 * 256 : 0;
+            const VkDeviceSize span = code_span + (tail ? 256 : 0);  // the set-1 tail block follows the code
+            if (!device_.arena_allocate(span, 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
+            if (code_stage) {
+                std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
+                graphics_.code_base = offset;
+            }
+            code_bytes_ = span;
             code_base_ = offset;
-            graphics_.code_base = offset;
+            if (tail) {
+                graphics_.tail_set = device_.make_tail_set(offset + code_span, code_stage ? offset : 0);
+                if (!graphics_.tail_set) return E_FAIL;
+                graphics_.push_bytes = DeviceState::kTailPushBytes;
+            }
         }
         device_.context->add_graphics_pipeline(id(), graphics_);
         registered_ = true;
@@ -3978,7 +4104,7 @@ public:
             log_once("pipelines need the GPU address arena (bufferDeviceAddress); stage", 0);
             return E_NOTIMPL;
         }
-        if (!push_constants_fit()) return E_NOTIMPL;
+        if (!push_constants_fit()) return stub_pipelines_requested() ? S_OK : E_NOTIMPL;
         // The game's FSSM program, or the FidelityFX DLL's FSPX kind-6 program: in a DXBC container's ACCC part at
         // slot 62, bare from a slot-67 description (docs/fspx.md, "Run-time lookup").
         const leonida::ComputeProgram program = leonida::compute_program(
@@ -4043,16 +4169,25 @@ public:
         module_info.codeSize = words.size() * 4;
         module_info.pCode = words.data();
         if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module_) != VK_SUCCESS) return E_FAIL;
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
+        const bool tail = device_.info.push_constants_need_fallback;  // 128 push-constant bytes plus a set-1 block
+        if (tail && (!device_.tail_fallback() || !device_.ensure_tail_layouts())) return E_NOTIMPL;
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       tail ? DeviceState::kTailPushBytes : std::uint32_t(sizeof(leonida::ShaderUserData))};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push;
-        VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout set_layouts[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         if (entry->binding_count) {
-            set0_layout = device_.bindless->layout();
+            set_layouts[0] = device_.bindless->layout();
             layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
+            layout_info.pSetLayouts = set_layouts;
             pipeline_.bindless_set = device_.bindless->set();
+        }
+        if (tail) {
+            if (!set_layouts[0]) set_layouts[0] = device_.empty_set_layout;
+            set_layouts[1] = device_.tail_set_layout;
+            layout_info.setLayoutCount = 2;
+            layout_info.pSetLayouts = set_layouts;
         }
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -4063,19 +4198,92 @@ public:
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
         pipeline_info.layout = pipeline_.layout;
-        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
-            VK_SUCCESS)
-            return E_FAIL;
+        {
+            static const bool log_start = [] {
+                char v[8] = {};
+                return GetEnvironmentVariableA("LEONIDA_LOG_PSO", v, sizeof(v)) > 0 && v[0] == '2';
+            }();
+            if (log_start)  // LEONIDA_LOG_PSO=2: name each compute pipeline before the driver compiles it
+                std::fprintf(stderr, "[rt] pso: compiling %s (%zu SPIR-V words, %u LDS bytes)\n", entry->name.c_str(),
+                             words.size(), unsigned(entry->lds_bytes));
+        }
+        const auto compile_start = std::chrono::steady_clock::now();
+        // A module this large (the BVH builder's LoadInstances is 5.7 MB of SPIR-V) can take the driver minutes, on the
+        // thread that created the pipeline, which the title's own watchdog does not allow (a fatal write after about
+        // 15 s). Past kAsyncWords it compiles on a worker, and replay waits for it at the first use (resolve).
+        // LEONIDA_ASYNC_PSO=1 does it for every compute pipeline, 0 for none.
+        static const int async_mode = [] {
+            char v[8] = {};
+            return GetEnvironmentVariableA("LEONIDA_ASYNC_PSO", v, sizeof(v)) > 0 ? (v[0] == '1' ? 1 : 0) : 2;
+        }();
+        constexpr std::size_t kAsyncWords = 262144;
+        if (async_mode == 1 || (async_mode == 2 && words.size() >= kAsyncWords)) {
+            auto required_copy = std::make_shared<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>(required_size);
+            auto info_copy = std::make_shared<VkComputePipelineCreateInfo>(pipeline_info);
+            if (info_copy->stage.pNext) info_copy->stage.pNext = required_copy.get();
+            auto* context = device_.context.get();
+            const VkPipelineCache cache = device_.pipeline_cache();
+            const std::string name = entry->name;
+            async_pipeline_ = std::async(std::launch::async, [=]() -> VkPipeline {
+                const auto started = std::chrono::steady_clock::now();
+                VkPipeline built = VK_NULL_HANDLE;
+                const VkResult result =
+                    context->vk.vkCreateComputePipelines(dev, cache, 1, info_copy.get(), nullptr, &built);
+                std::fprintf(stderr, "[rt] pso: background compile of %s finished in %lld ms, result %d\n",
+                             name.c_str(),
+                             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started).count()),
+                             static_cast<int>(result));
+                (void)required_copy;
+                return result == VK_SUCCESS ? built : VK_NULL_HANDLE;
+            }).share();
+            auto future = async_pipeline_;
+            pipeline_.resolve = [future]() { return future.get(); };
+            std::fprintf(stderr, "[rt] pso: %s (%zu SPIR-V words) compiles in the background\n", entry->name.c_str(),
+                         words.size());
+        }
+        const VkResult compile_result =
+            async_pipeline_.valid()
+                ? VK_SUCCESS
+                : vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr,
+                                              &pipeline_.pipeline);
+        {
+            // LEONIDA_LOG_PSO=1: how long the driver spends in pipeline creation (it compiles on the calling thread,
+            // and the title's own watchdog can be shorter than a boot's worth of compiles).
+            static const bool log_pso = [] {
+                char v[8] = {};
+                return GetEnvironmentVariableA("LEONIDA_LOG_PSO", v, sizeof(v)) > 0 && v[0] != '0';
+            }();
+            if (log_pso) {
+                static std::atomic<std::uint64_t> count{0}, total_us{0};
+                const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                              std::chrono::steady_clock::now() - compile_start).count());
+                const std::uint64_t n = ++count, total = total_us.fetch_add(us) + us;
+                if (us > 300000 || n % 20 == 0 || n <= 80 || compile_result != VK_SUCCESS)
+                    std::fprintf(stderr, "[rt] pso: compute #%llu %s took %llu us, result %d (total %llu ms)\n",
+                                 static_cast<unsigned long long>(n), entry->name.c_str(),
+                                 static_cast<unsigned long long>(us), static_cast<int>(compile_result),
+                                 static_cast<unsigned long long>(total / 1000));
+            }
+        }
+        if (compile_result != VK_SUCCESS) return E_FAIL;
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).
         const std::vector<std::uint8_t>& code = program.bytes;
         VkDeviceSize offset = 0;
-        if (!device_.arena_allocate(code.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
+        const VkDeviceSize code_span = (VkDeviceSize(code.size()) + 255) / 256 * 256;
+        const VkDeviceSize span = code_span + (tail ? 256 : 0);  // the set-1 tail block follows the code
+        if (!device_.arena_allocate(span, 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
         std::memcpy(device_.arena.mapped + offset, code.data(), code.size());
-        code_bytes_ = code.size();
+        code_bytes_ = span;
         code_base_ = offset;
         pipeline_.code_base = offset;
+        if (tail) {
+            pipeline_.tail_set = device_.make_tail_set(offset + code_span, offset);
+            if (!pipeline_.tail_set) return E_FAIL;
+            pipeline_.push_bytes = DeviceState::kTailPushBytes;
+        }
         device_.context->add_pipeline(id(), pipeline_);
         registered_ = true;
         return S_OK;
@@ -4180,9 +4388,26 @@ private:
         info.pDynamicState = &dynamic;
         info.layout = graphics_.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, device_.pipeline_cache(), 1,
-                                                          &info, nullptr, &pipeline) != VK_SUCCESS)
-            return VK_NULL_HANDLE;
+        const auto compile_start = std::chrono::steady_clock::now();
+        const VkResult compile_result = device_.context->vk.vkCreateGraphicsPipelines(
+            device_.info.device, device_.pipeline_cache(), 1, &info, nullptr, &pipeline);
+        {
+            static const bool log_pso = [] {  // LEONIDA_LOG_PSO=1, as for compute pipelines
+                char v[8] = {};
+                return GetEnvironmentVariableA("LEONIDA_LOG_PSO", v, sizeof(v)) > 0 && v[0] == '1';
+            }();
+            if (log_pso) {
+                static std::atomic<std::uint64_t> count{0}, total_us{0};
+                const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                              std::chrono::steady_clock::now() - compile_start).count());
+                const std::uint64_t n = ++count, total = total_us.fetch_add(us) + us;
+                if (us > 300000 || n % 20 == 0)
+                    std::fprintf(stderr, "[rt] pso: graphics #%llu took %llu ms (total %llu ms)\n",
+                                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(us / 1000),
+                                 static_cast<unsigned long long>(total / 1000));
+            }
+        }
+        if (compile_result != VK_SUCCESS) return VK_NULL_HANDLE;
         return pipeline;
     }
 
@@ -5463,6 +5688,8 @@ public:
         arena.log = getenv_s(&length, log, "LEONIDA_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
         state_.context->set_heap_base(arena.address);
         state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
+        // Start reading the translated-shader index now (see DeviceState::library_preload).
+        state_.library_preload = std::async(std::launch::async, [this] { (void)state_.library(); });
         return true;
     }
 
@@ -6193,6 +6420,17 @@ public:
             return d3d12_trace::result(method, hr);
         }
         return d3d12_trace::result(method, hand_out(pipeline, riid, out));
+    }
+
+    // A pipeline-state object with no Vulkan pipeline behind it, for a console creation call whose description is not
+    // decoded yet (device slots 57 and 86): the title gets a valid object back and goes on, and a draw that uses it
+    // is refused at replay ("unresolved resource") instead of the title reading through a null pointer.
+    HRESULT CreateStubPipelineState(REFIID riid, void** out) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        auto* pipeline = new PipelineState(state_);
+        pipeline->attach_device(identity());
+        return hand_out(pipeline, riid, out);
     }
 
     UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override {
@@ -9003,6 +9241,16 @@ std::uint32_t device_max_push_constants_size(ID3D12Device* device) {
     if (!real) real = device;
     if (auto* d = Device::from<Device>(real)) return d->info().max_push_constants_size;
     return 0;
+}
+
+HRESULT create_stub_pipeline_state(ID3D12Device* device, REFIID riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!device) return E_POINTER;
+    ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
+    if (!real) real = device;
+    if (auto* d = Device::from<Device>(real)) return d->CreateStubPipelineState(riid, out);
+    return E_NOTIMPL;
 }
 
 bool device_push_constants_need_fallback(ID3D12Device* device) {

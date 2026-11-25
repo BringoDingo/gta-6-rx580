@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -211,9 +212,33 @@ inline bool skip_int3(EXCEPTION_POINTERS* info) {
     return true;
 }
 
+// LEONIDA_SKIP_NULL_WRITE (diagnostic, with --trace): the title ends a thread on purpose with `mov dword ptr [0], 0`
+// (C7 04 25 00 00 00 00 00 00 00 00) when its hang detector fires (retail 1.0.2.1, its watchdog thread after a
+// boot that stalls). With this set that one idiom is logged once per address and stepped over (11 bytes), so the
+// stall can be looked at instead of ending the run. Off by default: the detector is right that something stalled.
+inline bool skip_null_write(EXCEPTION_POINTERS* info) {
+    static const bool skip = GetEnvironmentVariableW(L"LEONIDA_SKIP_NULL_WRITE", nullptr, 0) != 0;
+    if (!skip || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !info->ContextRecord) return false;
+    const auto* at = reinterpret_cast<const unsigned char*>(info->ContextRecord->Rip);
+    static const unsigned char idiom[11] = {0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!at || info->ExceptionRecord->ExceptionInformation[1] != 0 || std::memcmp(at, idiom, sizeof(idiom)) != 0)
+        return false;
+    static std::mutex m;
+    static std::set<const void*> seen;
+    bool first = false;
+    {
+        const std::lock_guard lock(m);
+        first = seen.insert(at).second;
+    }
+    if (first) event("null_write_skipped", "\"at\":" + quote(where(reinterpret_cast<uint64_t>(at))));
+    info->ContextRecord->Rip += sizeof(idiom);
+    return true;
+}
+
 inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
     if (!enabled() || in_handler || !info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (skip_int3(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (skip_null_write(info)) return EXCEPTION_CONTINUE_EXECUTION;
     in_handler = true;
 #ifdef _MSC_VER
     // Under /EHsc, catch(...) does not catch SEH faults (e.g. a bad DBG_PRINTEXCEPTION_C pointer or corrupt unwind).

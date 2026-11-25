@@ -1935,8 +1935,13 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
     earlier step reruns."""
     os.makedirs(spirv, exist_ok=True)
     plan_path = os.path.join(spirv, SHARD_PLAN)
+    # Local speed-up: LEONIDA_TRANSLATE_EXTRA="--no-validate --wave64-graphics off" is appended to every shard's
+    # command line. --wave64-graphics off skips the 32-wide-subgroup analysis (byte-identical modules on 64-wide GPUs,
+    # measured on a 265-shader sample); --no-validate skips spirv-val per shader (the pipelines stage still creates
+    # every module on the GPU driver).
+    speed_flags = shlex.split(os.environ.get("LEONIDA_TRANSLATE_EXTRA", ""))
     plan = {"jobs": jobs, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks),
-            "translator": translator_digest()}
+            "translator": translator_digest(), "speed_flags": speed_flags}
     try:
         with open(plan_path, encoding="utf-8") as f:
             same = json.load(f) == plan
@@ -1960,6 +1965,7 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
     tool = os.path.join(TOOLS, "rdna2spirv.py")
     extra = ["--wave64-emulate"] if emulate else []
     extra.extend(fallbacks)
+    extra.extend(speed_flags)
     if todo:
         which = f"0..{jobs - 1}" if len(todo) == jobs else ",".join(str(i) for i in todo)
         log(f"  rdna2spirv.py {disasm} --out {spirv} --shard {which}/{jobs}" + "".join(" " + e for e in extra))

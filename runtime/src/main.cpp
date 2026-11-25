@@ -33,6 +33,8 @@
 #include "host_cpu.h"
 #include "mods.h"
 #include "pe_loader.h"
+#include "stall_sampler.h"
+#include "title_watchdog.h"
 #include "../shims/d3d12_trace.h"
 #include "../shims/d3d12_xs_device.h"
 #include "../shims/file_system.h"
@@ -63,6 +65,7 @@ int usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    rt::stall::start_if_requested();  // LEONIDA_STALL_SAMPLE=1: print the call chain of busy threads once a second
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;
@@ -186,6 +189,9 @@ int wmain(int argc, wchar_t** argv) {
     try {
         rt::Loader loader(game_dir);
         rt::Module& main_module = loader.load(image);  // maps, binds and installs TLS; runs no image code
+        if (run)  // the title's hang detector kills a boot that is only slow (src/title_watchdog.h)
+            std::fprintf(stderr, "[rt] title watchdog: %s\n",
+                         rt::title_watchdog::replace_fatal_action(main_module.base, main_module.size));
         // The mods' archetype swaps (docs/modding.md): hooked here, before any image code runs, when the lookup's RVA
         // for this executable is given. The count of redirected calls shows whether the RVA is the real lookup.
         if (view_mode_getter_rva) {
