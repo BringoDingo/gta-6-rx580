@@ -880,6 +880,14 @@ struct ShaderEntry {
     // against the device's maxMeshOutputVertices / maxMeshOutputPrimitives when a pipeline is created. 0: not given.
     std::uint32_t max_vertices = 0;
     std::uint32_t max_primitives = 0;
+    // A mesh shader translated with --mesh-compute (the index's "mesh_compute"): a compute module whose workgroups write
+    // their vertices and primitives into slots of an output buffer, drawn by <name>.mesh_vs.spv (tools/mesh_compute_vs.py).
+    // `mesh_tail_output_dword` is the first of the two dwords of the set-1 uniform block that hold the buffer's address
+    // (--pc-tail-ubo); 0 when the layout puts it in push constants 36..37 instead, which a device with 128 bytes of
+    // push constants cannot take.
+    bool mesh_compute = false;
+    std::uint32_t mesh_slot_bytes = 0;
+    std::uint32_t mesh_tail_output_dword = 0;
 };
 
 // Which descriptor-table hash finalizer the loaded modules probe with (descriptor_table.h). Each module's index.json
@@ -1083,6 +1091,15 @@ public:
         return ec ? 0 : static_cast<std::size_t>(size);
     }
 
+    // The vertex shader that draws a --mesh-compute mesh shader's output (<dir>/<name>.mesh_vs.spv, written by
+    // tools/mesh_compute_vs.py), or empty when it is missing.
+    std::vector<std::uint32_t> spirv_mesh_vs(const ShaderEntry& entry) const {
+        auto path = dir_;
+        path += "/" + entry.name + ".mesh_vs.spv";
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        return read_spirv_words(file, file.tellg());
+    }
+
     // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
         auto path = dir_;
@@ -1234,6 +1251,12 @@ private:
             }
             e.max_vertices = u32(meta.find("max_vertices"));
             e.max_primitives = u32(meta.find("max_primitives"));
+            if (const Json* mc = meta.find("mesh_compute"); mc && mc->kind == Json::Kind::object) {
+                e.mesh_compute = true;
+                e.mesh_slot_bytes = u32(mc->find("slot_bytes"));
+                if (const Json* t = mc->find("pc_tail_address_dwords"); t && t->kind == Json::Kind::array && t->array.size() == 2)
+                    e.mesh_tail_output_dword = u32(&t->array[0]);
+            }
             // Which finalizer this module's shader probes the descriptor table with (descriptor_table.h). Absent, or not
             // a kind this runtime knows, is the old bare FNV-1a.
             if (const Json* dh = meta.find("descriptor_hash");

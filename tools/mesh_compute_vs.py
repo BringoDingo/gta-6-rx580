@@ -5,7 +5,9 @@ On a device without VK_EXT_mesh_shader, `rdna2spirv.py --mesh-compute` turns eac
 with the same workgroup size. Each workgroup writes its vertex and primitive counts, its vertices and its
 primitives into a slot of an output buffer. The layout is the shader's "mesh_compute" entry in index.json:
 rdna2spirv.mesh_compute_layout. The buffer's device address is in push-constant dwords 36..37, for both the
-compute shader and this vertex shader.
+compute shader and this vertex shader. A layout made with --pc-tail-ubo ("pc_tail_address_dwords") keeps it in the
+uniform block at set 1, binding 0 (members 4 and 5 of {heap base, code base, output address}), and this vertex shader
+reads it there, with no push constants at all.
 
 The draw that follows is non-indexed: vkCmdDraw(groups * max_primitives * 3), where groups is the number of
 workgroups dispatched. Vertex v belongs to workgroup v / (3 * max_primitives), primitive (v / 3) % max_primitives,
@@ -71,6 +73,8 @@ def vs_spvasm(layout, f16_halves=None):
     if f16_halves is not None:
         lay["f16_halves"] = f16_halves
     params = sorted((int(k), int(v)) for k, v in lay["params"].items())
+    tail_dwords = lay.get("pc_tail_address_dwords")  # --pc-tail-ubo: the output address is in the set-1 block
+    tail = bool(tail_dwords)
     maxv, maxp = int(lay["max_vertices"]), int(lay["max_primitives"])
     clip, cull = int(lay["clip_count"]), int(lay["cull_count"])
     consts = {}
@@ -109,6 +113,8 @@ def vs_spvasm(layout, f16_halves=None):
         return out
 
     c(0), c(1), c(3), c(5), c(6)
+    if tail:
+        c(int(tail_dwords[0])), c(int(tail_dwords[1]))
     if clip:
         c(clip)
     if cull:
@@ -118,7 +124,10 @@ def vs_spvasm(layout, f16_halves=None):
         f"%per = OpCopyObject %uint {c(3 * maxp)}",
         "%wg = OpUDiv %uint %vidu %per", "%rem = OpUMod %uint %vidu %per",
         f"%prim = OpUDiv %uint %rem {c(3)}", f"%corner = OpUMod %uint %rem {c(3)}",
-        f"%alo_p = OpAccessChain %_ptr_PC_uint %pc {c(5)}", f"%ahi_p = OpAccessChain %_ptr_PC_uint %pc {c(6)}",
+        (f"%alo_p = OpAccessChain %_ptr_U_uint %tail {c(int(tail_dwords[0]))}" if tail
+         else f"%alo_p = OpAccessChain %_ptr_PC_uint %pc {c(5)}"),
+        (f"%ahi_p = OpAccessChain %_ptr_U_uint %tail {c(int(tail_dwords[1]))}" if tail
+         else f"%ahi_p = OpAccessChain %_ptr_PC_uint %pc {c(6)}"),
         "%alo = OpLoad %uint %alo_p", "%ahi = OpLoad %uint %ahi_p",
         "%alo64 = OpUConvert %ulong %alo", "%ahi64 = OpUConvert %ulong %ahi",
         f"%ahis = OpShiftLeftLogical %ulong %ahi64 {cl(32)}", "%addr = OpBitwiseOr %ulong %ahis %alo64",
@@ -184,7 +193,7 @@ def vs_spvasm(layout, f16_halves=None):
         'OpExtension "SPV_KHR_physical_storage_buffer"',
         '%glsl = OpExtInstImport "GLSL.std.450"',
         "OpMemoryModel PhysicalStorageBuffer64 GLSL450",
-        f'OpEntryPoint Vertex %main "main" %vertex_index %pc {" ".join(outs)}',
+        f'OpEntryPoint Vertex %main "main" %vertex_index {"%tail" if tail else "%pc"} {" ".join(outs)}',
         "OpDecorate %vertex_index BuiltIn VertexIndex",
         "OpDecorate %out_pos BuiltIn Position"]
     if clip:
@@ -192,18 +201,26 @@ def vs_spvasm(layout, f16_halves=None):
     if cull:
         head.append("OpDecorate %out_cull BuiltIn CullDistance")
     head += [f"OpDecorate %out{loc} Location {loc}" for loc in [p for p, _ in params] + hout]
-    head += ["OpDecorate %arr_ud ArrayStride 4", "OpDecorate %PC Block", "OpMemberDecorate %PC 0 Offset 0"]
-    head += [f"OpMemberDecorate %PC {k} Offset {4 * USER_SGPRS + 4 * (k - 1)}" for k in range(1, 7)]
+    if tail:
+        head += ["OpDecorate %Tail Block", "OpDecorate %tail DescriptorSet 1", "OpDecorate %tail Binding 0"]
+        head += [f"OpMemberDecorate %Tail {k} Offset {4 * k}" for k in range(6)]
+    else:
+        head += ["OpDecorate %arr_ud ArrayStride 4", "OpDecorate %PC Block", "OpMemberDecorate %PC 0 Offset 0"]
+        head += [f"OpMemberDecorate %PC {k} Offset {4 * USER_SGPRS + 4 * (k - 1)}" for k in range(1, 7)]
     head += ["OpDecorate %rt_uint ArrayStride 4"]
     types = ["%void = OpTypeVoid", "%fn = OpTypeFunction %void", "%bool = OpTypeBool",
              "%uint = OpTypeInt 32 0", "%int = OpTypeInt 32 1", "%ulong = OpTypeInt 64 0",
              "%float = OpTypeFloat 32", "%v4float = OpTypeVector %float 4", "%v2float = OpTypeVector %float 2"]
     types += [f"{name} = OpConstant %uint {v}" for v, name in sorted(consts.items())]
     types += [f"{name} = OpConstant %ulong {v}" for v, name in sorted(ulongs.items())]
-    types += [f"%n_ud = OpConstant %uint {USER_SGPRS}", "%arr_ud = OpTypeArray %uint %n_ud",
-              "%PC = OpTypeStruct %arr_ud %uint %uint %uint %uint %uint %uint",
-              "%_ptr_PC = OpTypePointer PushConstant %PC", "%_ptr_PC_uint = OpTypePointer PushConstant %uint",
-              "%rt_uint = OpTypeRuntimeArray %uint",
+    if tail:
+        types += ["%Tail = OpTypeStruct %uint %uint %uint %uint %uint %uint",
+                  "%_ptr_U = OpTypePointer Uniform %Tail", "%_ptr_U_uint = OpTypePointer Uniform %uint"]
+    else:
+        types += [f"%n_ud = OpConstant %uint {USER_SGPRS}", "%arr_ud = OpTypeArray %uint %n_ud",
+                  "%PC = OpTypeStruct %arr_ud %uint %uint %uint %uint %uint %uint",
+                  "%_ptr_PC = OpTypePointer PushConstant %PC", "%_ptr_PC_uint = OpTypePointer PushConstant %uint"]
+    types += ["%rt_uint = OpTypeRuntimeArray %uint",
               "%_ptr_PSB_uint = OpTypePointer PhysicalStorageBuffer %uint",
               "%_ptr_In_int = OpTypePointer Input %int", "%_ptr_Out_v4 = OpTypePointer Output %v4float",
               "%f1 = OpConstant %float 1", "%f2 = OpConstant %float 2",
@@ -212,7 +229,8 @@ def vs_spvasm(layout, f16_halves=None):
         types += ["%arr_clip = OpTypeArray %float " + c(clip), "%_ptr_Out_clip = OpTypePointer Output %arr_clip"]
     if cull:
         types += ["%arr_cull = OpTypeArray %float " + c(cull), "%_ptr_Out_cull = OpTypePointer Output %arr_cull"]
-    gvars = ["%vertex_index = OpVariable %_ptr_In_int Input", "%pc = OpVariable %_ptr_PC PushConstant",
+    gvars = ["%vertex_index = OpVariable %_ptr_In_int Input",
+             "%tail = OpVariable %_ptr_U Uniform" if tail else "%pc = OpVariable %_ptr_PC PushConstant",
              "%out_pos = OpVariable %_ptr_Out_v4 Output"]
     if clip:
         gvars.append("%out_clip = OpVariable %_ptr_Out_clip Output")

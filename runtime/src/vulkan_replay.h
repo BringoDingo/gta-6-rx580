@@ -827,6 +827,15 @@ struct GraphicsPipeline {
     std::uint32_t zero_step_slots = 0;    // per-instance slots with InstanceDataStepRate 0: stride 0 at draw time
     std::uint32_t strip_cut = 0;          // D3D12_INDEX_BUFFER_STRIP_CUT_VALUE (0: off, 1: 0xFFFF, 2: 0xFFFFFFFF)
     bool mesh = false;                    // a mesh shader instead of a vertex shader: drawn by DispatchMesh only
+    // A mesh shader run as compute (a device without VK_EXT_mesh_shader): DispatchMesh runs `mesh_compute_pipeline`
+    // over the thread groups, which fills slots of the device's mesh scratch buffer, then draws them with this
+    // pipeline's vertex stage (tools/mesh_compute_vs.py), groups * mesh_max_primitives * 3 vertices. `mesh` stays false
+    // (the pipeline is a vertex pipeline); a mesh draw is accepted by it through `mesh_compute`.
+    bool mesh_compute = false;
+    std::uint32_t mesh_slot_bytes = 0;
+    std::uint32_t mesh_max_primitives = 0;
+    std::uint64_t mesh_scratch_bytes = 0;  // the scratch buffer's size: more groups than it holds are not run
+    std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
     bool viewport_with_count = false;     // pipeline uses VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT
     // The same pipeline with some attachment formats VK_FORMAT_UNDEFINED, for a draw that leaves those slots
     // unbound (D3D12 allows it; dynamic rendering needs the formats to agree). Bit i: colour slot i, bit 8: depth
@@ -2393,8 +2402,8 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.pipeline);
     // A null pipeline with a variant builder is one built at its first draw: variant 0 (all slots bound).
     if (!pipeline || (!pipeline->pipeline && !pipeline->variant)) return unresolved_at(__LINE__);
-    if (pipeline->mesh != draw.mesh) return ReplayResult::invalid_draw;
-    if (draw.mesh && !vk.draw_mesh_tasks) return unsupported_at(__LINE__);
+    if ((pipeline->mesh || pipeline->mesh_compute) != draw.mesh) return ReplayResult::invalid_draw;
+    if (draw.mesh && !pipeline->mesh_compute && !vk.draw_mesh_tasks) return unsupported_at(__LINE__);
     if (pipeline->viewport_with_count && (!vk.set_viewport_with_count || !vk.set_scissor_with_count))
         return unsupported_at(__LINE__);
     if (pipeline->bindless_set && !vk.bind_descriptor_sets) return unsupported_at(__LINE__);
@@ -4831,12 +4840,54 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const GraphicsPipeline& graphics = *d.graphics;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
-            vk.begin_rendering(command_buffer, &rendering);
-
             ShaderUserData data{};
             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = graphics.code_base;
+            std::uint32_t mesh_vertices = 0;  // a mesh draw run as compute: the vertices its draw covers
+            if (draw->mesh && graphics.mesh_compute) {
+                // DispatchMesh on a device without mesh shaders: the mesh shader, translated as compute, fills one slot
+                // of the scratch buffer per thread group; the draw below reads the slots back. Outside a rendering
+                // scope. The scratch buffer is reused by every mesh draw, so each pass waits for the previous draw's
+                // vertex reads and the draw waits for this pass's writes.
+                const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
+                std::uint32_t gx = draw->count, gy = draw->instances, gz = draw->first;
+                std::uint64_t groups = std::uint64_t(gx) * gy * gz;
+                const std::uint64_t capacity = graphics.mesh_slot_bytes ? graphics.mesh_scratch_bytes / graphics.mesh_slot_bytes : 0;
+                if (groups > capacity) {
+                    static std::atomic<bool> clipped{false};
+                    if (!clipped.exchange(true))
+                        std::fprintf(stderr, "[rt] d3d12: a DispatchMesh of %llu thread groups needs more than the %llu "
+                                             "bytes of mesh scratch (LEONIDA_MESH_SCRATCH_MB); it runs the first %llu "
+                                             "groups as one row\n",
+                                     static_cast<unsigned long long>(groups),
+                                     static_cast<unsigned long long>(graphics.mesh_scratch_bytes),
+                                     static_cast<unsigned long long>(capacity));
+                    gx = std::uint32_t(std::min<std::uint64_t>(capacity, 0xffffffffu));
+                    gy = gz = 1;
+                    groups = gx;
+                }
+                if (!mesh_pass || !groups) continue;  // nothing to run, or the pass could not be built: dropped
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                       VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
+                if (graphics.bindless_set) {
+                    const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, graphics.layout, 0, 1, &set0, 0,
+                                            nullptr);
+                }
+                if (graphics.tail_set)
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, graphics.layout, 1, 1,
+                                            &graphics.tail_set, 0, nullptr);
+                vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
+                                  graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
+                vk.dispatch(command_buffer, gx, gy, gz);
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
+            }
+            vk.begin_rendering(command_buffer, &rendering);
+
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
             if (graphics.bindless_set) {
                 const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
@@ -4892,7 +4943,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
             // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
-            if (!draw->mesh) {
+            if (draw->mesh && graphics.mesh_compute) {
+                vk.set_primitive_topology(command_buffer, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                vk.set_primitive_restart_enable(command_buffer, VK_FALSE);
+            } else if (!draw->mesh) {
                 const VkPrimitiveTopology topology = draw->topology == topology_quad_list && !draw->indexed
                     ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : detail::vulkan_topology(draw->topology);
                 vk.set_primitive_topology(command_buffer, topology);
@@ -4909,7 +4963,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
             }
-            if (draw->mesh) {
+            if (draw->mesh && graphics.mesh_compute) {
+                if (mesh_vertices) vk.draw(command_buffer, mesh_vertices, 1, 0, 0);
+                if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
+            } else if (draw->mesh) {
                 vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
                 if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
             } else if (draw->topology == topology_quad_list) {

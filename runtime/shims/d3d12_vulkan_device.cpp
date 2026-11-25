@@ -2324,6 +2324,28 @@ struct DeviceState {
     std::uint32_t tail_pool_free = 0;
     std::mutex tail_mutex;
 
+    // Mesh shaders run as compute (leonida::GraphicsPipeline::mesh_compute): every mesh draw writes its slots into this
+    // one range of the arena and the draw after it reads them, so the passes are ordered by barriers. A DispatchMesh
+    // that needs more is clipped. LEONIDA_MESH_SCRATCH_MB (default 128).
+    std::mutex mesh_scratch_mutex;
+    VkDeviceSize mesh_scratch_offset = 0;
+    VkDeviceSize mesh_scratch_size = 0;
+    bool ensure_mesh_scratch() {
+        std::lock_guard lock(mesh_scratch_mutex);
+        if (mesh_scratch_size) return true;
+        char text[16] = {};
+        const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_SCRATCH_MB", text, sizeof(text));
+        unsigned long long mb = n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 128;
+        if (!mb) mb = 128;
+        const VkDeviceSize bytes = VkDeviceSize(mb) << 20;
+        if (!arena_allocate(bytes, 256, mesh_scratch_offset, arena_buffer)) return false;
+        mesh_scratch_size = bytes;
+        std::fprintf(stderr, "[rt] d3d12: mesh shaders run as compute; %llu MiB of mesh scratch at arena offset 0x%llx\n",
+                     mb, static_cast<unsigned long long>(mesh_scratch_offset));
+        return true;
+    }
+    std::uint64_t mesh_scratch_address() const { return static_cast<std::uint64_t>(arena.address) + mesh_scratch_offset; }
+
     bool tail_fallback() const {
         return info.push_constants_need_fallback && info.max_push_constants_size >= kTailPushBytes;
     }
@@ -2353,9 +2375,10 @@ struct DeviceState {
     }
 
     // Writes the tail block at `arena_offset` (host-mapped arena) and returns a set that names it; null on failure.
-    VkDescriptorSet make_tail_set(VkDeviceSize arena_offset, std::uint64_t code_base) {
+    VkDescriptorSet make_tail_set(VkDeviceSize arena_offset, std::uint64_t code_base, std::uint64_t output_address = 0) {
         if (!arena.mapped || !ensure_tail_layouts()) return VK_NULL_HANDLE;
-        const std::uint64_t block[kTailBlockBytes / 8] = {static_cast<std::uint64_t>(arena.address), code_base, 0, 0};
+        const std::uint64_t block[kTailBlockBytes / 8] = {static_cast<std::uint64_t>(arena.address), code_base,
+                                                          output_address, 0};
         std::memcpy(arena.mapped + arena_offset, block, sizeof(block));
         std::lock_guard lock(tail_mutex);
         auto& vk = context->vk;
@@ -7057,6 +7080,7 @@ public:
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
+        if (mesh_compute_vk_) vk.vkDestroyPipeline(dev, mesh_compute_vk_, nullptr);
         if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
         modules_.clear();
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
@@ -7207,6 +7231,15 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         if (seen.insert(line).second) std::fprintf(stderr, "%s\n", line);
     }
+    // E_INVALIDARG from create_graphics, logged once per source line (most refusals there were silent).
+    static HRESULT invalid_at(int line) {
+        static std::mutex m;
+        static std::set<int> seen;
+        std::lock_guard<std::mutex> lock(m);
+        if (seen.insert(line).second)
+            std::fprintf(stderr, "[rt] d3d12: graphics pipeline refused with E_INVALIDARG at d3d12_vulkan_device.cpp:%d\n", line);
+        return E_INVALIDARG;
+    }
     HRESULT create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const D3D12_SHADER_BYTECODE* ms = nullptr,
                             const D3D12_SHADER_BYTECODE* as = nullptr, const StencilFaceMasks* back_masks = nullptr) {
         auto& vk = device_.context->vk;
@@ -7218,13 +7251,25 @@ public:
         }
         if (mesh && (desc.VS.BytecodeLength || desc.HS.BytecodeLength || desc.DS.BytecodeLength ||
                      desc.GS.BytecodeLength || desc.StreamOutput.NumEntries))
-            return E_INVALIDARG;  // D3D12: a mesh PSO has no vertex, tessellation or geometry stage
-        if (!mesh && (!desc.VS.pShaderBytecode || !desc.VS.BytecodeLength)) return E_INVALIDARG;
-        if (mesh && (!device_.info.mesh_shader || !vk.vkCmdDrawMeshTasksEXT)) {
+            return invalid_at(__LINE__);  // D3D12: a mesh PSO has no vertex, tessellation or geometry stage
+        if (!mesh && (!desc.VS.pShaderBytecode || !desc.VS.BytecodeLength)) return invalid_at(__LINE__);
+        // A device without VK_EXT_mesh_shader runs the mesh shader as compute and draws what it wrote through a vertex stage
+        // (docs/design.md, "Mesh shaders as compute"; leonida::GraphicsPipeline::mesh_compute). That needs the set-1
+        // uniform block for the output address, so it is the 128-byte push-constant path only. LEONIDA_MESH_AS_COMPUTE=0
+        // refuses these pipelines as before.
+        const bool native_mesh = device_.info.mesh_shader && vk.vkCmdDrawMeshTasksEXT;
+        static const bool mesh_compute_allowed = [] {
+            char v[8] = {};
+            return !(GetEnvironmentVariableA("LEONIDA_MESH_AS_COMPUTE", v, sizeof(v)) > 0 && v[0] == '0');
+        }();
+        const bool mesh_as_compute = mesh && !native_mesh && mesh_compute_allowed && device_.tail_fallback();
+        if (mesh && !native_mesh && !mesh_as_compute) {
             return stream_unsupported("mesh-shader PSOs need VK_EXT_mesh_shader, which the device has not enabled; stage", 1);
         }
-        if (desc.NodeMask & ~1u) return E_INVALIDARG;
-        if (static_cast<UINT>(desc.Flags) & ~kKnownPipelineStateFlags) return E_INVALIDARG;
+        if (mesh_as_compute && !device_.ensure_mesh_scratch())
+            return stream_unsupported("the mesh scratch range could not be allocated in the arena; stage", 1);
+        if (desc.NodeMask & ~1u) return invalid_at(__LINE__);
+        if (static_cast<UINT>(desc.Flags) & ~kKnownPipelineStateFlags) return invalid_at(__LINE__);
         if (!device_.arena.mapped) {
             return stream_unsupported("pipelines need the GPU address arena (bufferDeviceAddress); stage", 1);
         }
@@ -7232,37 +7277,37 @@ public:
         if (!vk.graphics_complete()) {
             return stream_unsupported("graphics pipelines need Vulkan 1.3 dynamic rendering and extended dynamic state; stage", 1);
         }
-        if (desc.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return E_INVALIDARG;
+        if (desc.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) return invalid_at(__LINE__);
         for (UINT i = desc.NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-            if (desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) return E_INVALIDARG;
+            if (desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) return invalid_at(__LINE__);
         if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
             const Format dsv_fmt = vulkan_format(desc.DSVFormat, true);
             if (dsv_fmt.format == VK_FORMAT_UNDEFINED || dsv_fmt.typeless ||
                 !(dsv_fmt.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
                 log_once("depth-stencil format not supported:", desc.DSVFormat);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
         }
-        if (desc.InputLayout.NumElements > D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) return E_INVALIDARG;
-        if (desc.InputLayout.NumElements > 0 && !desc.InputLayout.pInputElementDescs) return E_INVALIDARG;
+        if (desc.InputLayout.NumElements > D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT) return invalid_at(__LINE__);
+        if (desc.InputLayout.NumElements > 0 && !desc.InputLayout.pInputElementDescs) return invalid_at(__LINE__);
         for (UINT i = 0; i < desc.InputLayout.NumElements; ++i) {
             const D3D12_INPUT_ELEMENT_DESC& element = desc.InputLayout.pInputElementDescs[i];
-            if (!element.SemanticName) return E_INVALIDARG;
-            if (element.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return E_INVALIDARG;
+            if (!element.SemanticName) return invalid_at(__LINE__);
+            if (element.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return invalid_at(__LINE__);
             if (element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA &&
                 element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA)
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             if (element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA &&
                 element.InstanceDataStepRate != 0)
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
         }
         if (desc.BlendState.IndependentBlendEnable) {
             for (const D3D12_RENDER_TARGET_BLEND_DESC& rt : desc.BlendState.RenderTarget)
-                if (rt.LogicOpEnable) return E_INVALIDARG;
+                if (rt.LogicOpEnable) return invalid_at(__LINE__);
         } else {
             const D3D12_RENDER_TARGET_BLEND_DESC& rt0 = desc.BlendState.RenderTarget[0];
-            if (rt0.BlendEnable && rt0.LogicOpEnable) return E_INVALIDARG;
-            if (rt0.LogicOpEnable && unsigned(rt0.LogicOp) > D3D12_LOGIC_OP_OR_INVERTED) return E_INVALIDARG;
+            if (rt0.BlendEnable && rt0.LogicOpEnable) return invalid_at(__LINE__);
+            if (rt0.LogicOpEnable && unsigned(rt0.LogicOp) > D3D12_LOGIC_OP_OR_INVERTED) return invalid_at(__LINE__);
         }
         if (desc.HS.BytecodeLength || desc.DS.BytecodeLength || desc.StreamOutput.NumEntries) {
             return stream_unsupported("graphics pipeline stage not supported yet (hull/domain/stream output):", 0);
@@ -7286,12 +7331,12 @@ public:
         }
         if (geometry && topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
             log_once("a translated geometry shader takes triangles; topology type", topology_type);
-            return E_INVALIDARG;
+            return invalid_at(__LINE__);
         }
         const UINT samples = desc.SampleDesc.Count;
         if (!samples || samples > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT || (samples & (samples - 1))) {
             log_once("invalid graphics pipeline sample count:", int(samples));
-            return E_INVALIDARG;
+            return invalid_at(__LINE__);
         }
         // D3D12 takes quality 0 and the two pattern values (measured natively on an RX 7800 XT, a Radeon iGPU and
         // WARP: 0, D3D12_STANDARD_MULTISAMPLE_PATTERN and D3D12_CENTER_MULTISAMPLE_PATTERN succeed, 1 is
@@ -7304,7 +7349,7 @@ public:
         }
         if (desc.SampleDesc.Quality != 0 && desc.SampleDesc.Quality != DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN) {
             log_once("invalid graphics pipeline sample quality:", int(desc.SampleDesc.Quality));
-            return E_INVALIDARG;
+            return invalid_at(__LINE__);
         }
         const leonida::ShaderLibrary* library = device_.library();
         if (!library) return stub_or(E_FAIL, "graphics");
@@ -7317,7 +7362,7 @@ public:
             std::vector<std::uint8_t> fssm;
             std::vector<std::uint32_t> words;
         };
-        Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
+        Stage stages[3] = {mesh ? Stage{"ms", mesh_as_compute ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
                                 : Stage{"vs", VK_SHADER_STAGE_VERTEX_BIT, desc.VS},
                            {"gs", VK_SHADER_STAGE_GEOMETRY_BIT, desc.GS},
                            {"ps", VK_SHADER_STAGE_FRAGMENT_BIT, desc.PS}};
@@ -7392,7 +7437,7 @@ public:
                 }
             } else {
                 log_once("shader bytecode holds no FSSM or FSPX program; bytes", int(stage.code.BytecodeLength));
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
@@ -7402,6 +7447,19 @@ public:
                 }
                 uses_bindless = true;
                 register_literal_samplers(device_, *stage.entry);
+            }
+            const bool mesh_pass_stage = mesh_as_compute && &stage == &stages[0];
+            if (mesh_pass_stage) {
+                if (!stage.entry->mesh_compute || !stage.entry->mesh_tail_output_dword || !stage.entry->mesh_slot_bytes ||
+                    !stage.entry->graphics_root_window || stage.entry->max_primitives == 0) {
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: mesh shader %s has no --mesh-compute --pc-tail-ubo translation with the "
+                                 "graphics root window; translate the shaders again (make_game.py --stages shaders "
+                                 "--mesh-compute --pc-tail-ubo)\n", stage.entry->name.c_str());
+                    return invalid_at(__LINE__);
+                }
+                mesh_entry_ = stage.entry;
+                mesh_compute_ = true;
             }
             if (stage.bit == VK_SHADER_STAGE_MESH_BIT_EXT) {
                 // The SPIR-V's output arrays are sized from PSV0 (the index's max_vertices / max_primitives); Vulkan
@@ -7419,7 +7477,7 @@ public:
                                  "[rt] d3d12: mesh shader %s was translated before the graphics root window; translate "
                                  "the shaders again (make_game.py --stages shaders)\n",
                                  stage.entry->name.c_str());
-                    return E_INVALIDARG;
+                    return invalid_at(__LINE__);
                 }
             }
             if (stage.entry->uses_code_base) {
@@ -7428,11 +7486,14 @@ public:
                 }
                 code_stage = &stage;
             }
-            stage.words = library->spirv(*stage.entry);
-            if(stage.bit==VK_SHADER_STAGE_FRAGMENT_BIT && packed_color_mask && !leonida::rgba4::quantize(stage.words,packed_color_mask)) return E_INVALIDARG;
+            stage.words = mesh_pass_stage ? library->spirv_mesh_vs(*stage.entry) : library->spirv(*stage.entry);
+            if (mesh_pass_stage && stage.words.empty())
+                std::fprintf(stderr, "[rt] d3d12: %s.mesh_vs.spv is missing: run tools/mesh_compute_vs.py on the shader folder\n",
+                             stage.entry->name.c_str());
+            if(stage.bit==VK_SHADER_STAGE_FRAGMENT_BIT && packed_color_mask && !leonida::rgba4::quantize(stage.words,packed_color_mask)) return invalid_at(__LINE__);
             if (stage.words.empty()) return E_FAIL;
             const auto inner = leonida::conservative_raster::inner_coverage_requirements(stage.words);
-            if (!inner.valid) return E_INVALIDARG;
+            if (!inner.valid) return invalid_at(__LINE__);
             if (inner.fully_covered &&
                 (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
                  device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
@@ -7573,12 +7634,12 @@ public:
         UINT slot_end[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
         for (UINT i = 0; !mesh && i < desc.InputLayout.NumElements; ++i) {
             const D3D12_INPUT_ELEMENT_DESC& element = desc.InputLayout.pInputElementDescs[i];
-            if (element.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return E_INVALIDARG;
+            if (element.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return invalid_at(__LINE__);
             VkFormat format;
             UINT bytes;
             if (!vertex_format(element.Format, format, bytes)) {
                 log_once("vertex attribute format not supported yet:", element.Format);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
             const UINT alignment = std::min(bytes, 4u);
             const UINT offset = element.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT
@@ -7618,7 +7679,7 @@ public:
             if (!fed) {  // D3D12 rejects an input layout that leaves a shader input unfed
                 std::fprintf(stderr, "[rt] d3d12: the input layout does not feed %s%u (register %u)\n",
                              e.semantic.c_str(), e.semantic_index, e.register_index);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -7629,28 +7690,28 @@ public:
         case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
         default:
             log_once("primitive topology type not supported:", topology_type);
-            return E_INVALIDARG;
+            return invalid_at(__LINE__);
         }
         if (!mesh) {  // a mesh PSO has no index buffer: its strip cut is ignored
             if (desc.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED &&
                 desc.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF &&
                 desc.IBStripCutValue != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF) {
                 log_once("index-buffer strip cut value not supported:", desc.IBStripCutValue);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
             graphics_.strip_cut = desc.IBStripCutValue;
         }
 
         const D3D12_RASTERIZER_DESC& r = desc.RasterizerState;
         if (r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
-            r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) return E_INVALIDARG;
+            r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) return invalid_at(__LINE__);
         if (r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) {
             if (device_.conservative_raster_tier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) {
                 log_once("conservative rasterization needs enabled VK_EXT_conservative_rasterization and Tier 1 precision", 1);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
             if (r.FillMode != D3D12_FILL_MODE_SOLID ||
-                topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) return E_INVALIDARG;
+                topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) return invalid_at(__LINE__);
             // Target-independent rasterization is a separate pipeline path; do not silently ignore its count.
             if (r.ForcedSampleCount)
                 return stream_unsupported("target-independent rasterization; forced sample count", int(r.ForcedSampleCount));
@@ -7725,7 +7786,7 @@ public:
         // RenderTarget[0]. Vulkan applies it to integer and normalized formats and skips float ones.
         const D3D12_RENDER_TARGET_BLEND_DESC& first = desc.BlendState.RenderTarget[0];
         if (desc.NumRenderTargets && first.LogicOpEnable) {
-            if (unsigned(first.LogicOp) > D3D12_LOGIC_OP_OR_INVERTED) return E_INVALIDARG;
+            if (unsigned(first.LogicOp) > D3D12_LOGIC_OP_OR_INVERTED) return invalid_at(__LINE__);
             blend.logicOpEnable = VK_TRUE;
             blend.logicOp = logic_op(first.LogicOp);
         }
@@ -7766,6 +7827,8 @@ public:
             if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
             graphics_.color_formats[i] = desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM && device_.info.a8_render_target
                                              ? kA8UnormFormat
+                                         : desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM
+                                             ? VK_FORMAT_R8_UNORM  // stand-in: the A8 target is an R8 image (see CreateCommittedResource)
                                          : desc.RTVFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                                                    device_.r9g9b9e5_target_stand_in
                                              ? VK_FORMAT_B10G11R11_UFLOAT_PACK32  // what such a target is made of
@@ -7776,7 +7839,7 @@ public:
                 graphics_.color_formats[i] = VK_FORMAT_R8G8B8A8_UNORM;
             if (graphics_.color_formats[i] == VK_FORMAT_UNDEFINED) {
                 log_once("render-target format not supported yet:", desc.RTVFormats[i]);
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
         }
         if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
@@ -7805,12 +7868,12 @@ public:
                 if (!has_color && !has_depth) supported &= props.limits.framebufferNoAttachmentsSampleCounts;
                 if (!(supported & samples)) {
                     log_once("multisample count not supported by framebuffer limits; samples", int(samples));
-                    return E_INVALIDARG;
+                    return invalid_at(__LINE__);
                 }
             }
             if ((has_color || has_depth) && !device_.image_format_properties) {
                 log_once("cannot query per-format multisample support; samples", int(samples));
-                return E_INVALIDARG;
+                return invalid_at(__LINE__);
             }
             for (const VkFormat fmt : graphics_.color_formats) {
                 if (fmt == VK_FORMAT_UNDEFINED) continue;
@@ -7819,7 +7882,7 @@ public:
                                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &img_props) != VK_SUCCESS ||
                     !(img_props.sampleCounts & samples)) {
                     log_once("multisample count not supported by color attachment format; samples", int(samples));
-                    return E_INVALIDARG;
+                    return invalid_at(__LINE__);
                 }
             }
             if (has_depth) {
@@ -7831,7 +7894,7 @@ public:
                     !(img_props.sampleCounts & samples)) {
                     log_once("multisample count not supported by depth/stencil attachment format; samples",
                              int(samples));
-                    return E_INVALIDARG;
+                    return invalid_at(__LINE__);
                 }
             }
         }
@@ -7841,6 +7904,7 @@ public:
         for (const Stage& stage : stages)
             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
                 graphics_.push_stages |= stage.bit;
+        if (mesh_as_compute) graphics_.push_stages |= VK_SHADER_STAGE_COMPUTE_BIT;  // the mesh pass shares the layout
         const bool tail = device_.info.push_constants_need_fallback;  // 128 push-constant bytes plus a set-1 block
         if (tail && (!device_.tail_fallback() || !device_.ensure_tail_layouts())) return E_NOTIMPL;
         const VkPushConstantRange push{graphics_.push_stages, 0,
@@ -7864,8 +7928,15 @@ public:
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &graphics_.layout) != VK_SUCCESS) return E_FAIL;
 
         // Kept for variants: a draw that leaves a slot unbound needs this pipeline with that format undefined.
-        graphics_.mesh = mesh;
-        recipe_.mesh = mesh;
+        graphics_.mesh = mesh && !mesh_as_compute;  // a mesh-compute pipeline is a vertex pipeline for Vulkan
+        recipe_.mesh = mesh && !mesh_as_compute;
+        if (mesh_as_compute) {
+            graphics_.mesh_compute = true;
+            graphics_.mesh_slot_bytes = mesh_entry_->mesh_slot_bytes;
+            graphics_.mesh_max_primitives = mesh_entry_->max_primitives;
+            graphics_.mesh_scratch_bytes = device_.mesh_scratch_size;
+            graphics_.mesh_compute_pipeline = [this] { return build_mesh_compute(); };
+        }
         recipe_.stages = std::move(stage_infos);
         recipe_.attributes = std::move(attributes);
         recipe_.bindings = std::move(bindings);
@@ -7907,7 +7978,8 @@ public:
             code_bytes_ = span;
             code_base_ = offset;
             if (tail) {
-                graphics_.tail_set = device_.make_tail_set(offset + code_span, code_stage ? offset : 0);
+                graphics_.tail_set = device_.make_tail_set(offset + code_span, code_stage ? offset : 0,
+                                                           mesh_as_compute ? device_.mesh_scratch_address() : 0);
                 if (!graphics_.tail_set) return E_FAIL;
                 graphics_.push_bytes = DeviceState::kTailPushBytes;
             }
@@ -8475,7 +8547,8 @@ private:
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             const StageSource& source = sources_[i];
             if (source.kind != StageSource::library) continue;
-            words[i] = library->spirv(*source.entry);
+            words[i] = (mesh_compute_ && source.slot == 0) ? library->spirv_mesh_vs(*source.entry)
+                                                           : library->spirv(*source.entry);
             if (words[i].empty()) {
                 why = source.entry->name + ".spv is missing or not SPIR-V";
                 return false;
@@ -8512,6 +8585,52 @@ private:
         return true;
     }
 
+    // The compute pipeline of a mesh shader run as compute: its translated module on the graphics pipeline's layout,
+    // built at the first DispatchMesh that uses the PSO (replay may call this from any queue) and kept. Null when it
+    // cannot be built; the failure is logged and not retried.
+    VkPipeline build_mesh_compute() {
+        std::lock_guard lock(mesh_compute_mutex_);
+        if (mesh_compute_vk_ || mesh_compute_failed_) return mesh_compute_vk_;
+        mesh_compute_failed_ = true;
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        const leonida::ShaderLibrary* library = device_.library();
+        if (!library || !mesh_entry_) return VK_NULL_HANDLE;
+        const std::vector<std::uint32_t> words = library->spirv(*mesh_entry_);
+        if (words.empty()) {
+            std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", mesh_entry_->name.c_str());
+            return VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module_info.codeSize = words.size() * 4;
+        module_info.pCode = words.data();
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.stage.module = module;
+        info.stage.pName = "main";
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required{};
+        subgroup_size_for(*mesh_entry_, required, info.stage);
+        info.layout = graphics_.layout;
+        VkPipeline built = VK_NULL_HANDLE;
+        const auto started = std::chrono::steady_clock::now();
+        const VkResult result = vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &info, nullptr, &built);
+        vk.vkDestroyShaderModule(dev, module, nullptr);
+        static std::atomic<unsigned> count{0};
+        const unsigned n = ++count;
+        if (result != VK_SUCCESS || n == 1 || (n & (n - 1)) == 0)
+            std::fprintf(stderr, "[rt] d3d12: mesh pass #%u %s (%zu SPIR-V words): result %d in %lld ms\n", n,
+                         mesh_entry_->name.c_str(), words.size(), static_cast<int>(result),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started).count()));
+        if (result != VK_SUCCESS) return VK_NULL_HANDLE;
+        mesh_compute_vk_ = built;
+        mesh_compute_failed_ = false;
+        return built;
+    }
+
     // Built on first use and kept until the PSO is released (replay may call this from any queue).
     VkPipeline variant(std::uint32_t unbound, const char* trigger) {
         std::lock_guard lock(variants_mutex_);
@@ -8538,6 +8657,11 @@ private:
     DeviceState& device_;
     leonida::ComputePipeline pipeline_;
     leonida::GraphicsPipeline graphics_;
+    bool mesh_compute_ = false;                              // graphics: a mesh shader run as compute (create_graphics)
+    const leonida::ShaderEntry* mesh_entry_ = nullptr;       // graphics: that mesh shader's translated compute module
+    std::mutex mesh_compute_mutex_;
+    VkPipeline mesh_compute_vk_ = VK_NULL_HANDLE;
+    bool mesh_compute_failed_ = false;
     Recipe recipe_;
     const leonida::ShaderEntry* compute_entry_ = nullptr;  // compute: the translated shader build_compute reads
     bool compute_failed_ = false;                          // compute: could not be built; not retried
@@ -12190,7 +12314,20 @@ public:
         constexpr const char* method = "ID3D12Device2::CreatePipelineState";
         d3d12_trace::stream_refusal = nullptr;
         d3d12_xs::used_console_stream = false;
+        int stage_tag = 0;  // 0 before parsing, 1 parsed (compute), 2 parsed (graphics), 3 parse refused
         const auto finish = [&](HRESULT hr) {
+            if (FAILED(hr)) {
+                // Which HRESULT a stream failed with, once per distinct HRESULT and stage: most refusals return
+                // silently, which hid why thousands of mesh PSOs failed.
+                static std::mutex seen_mutex;
+                static std::set<std::pair<long, int>> seen;
+                std::lock_guard<std::mutex> lock(seen_mutex);
+                if (seen.emplace(long(hr), stage_tag).second)
+                    std::fprintf(stderr, "[rt] d3d12: CreatePipelineState failed with 0x%08lx (stage %d)%s%s\n",
+                                 static_cast<unsigned long>(hr), stage_tag,
+                                 d3d12_trace::stream_refusal ? "; refusal: " : "",
+                                 d3d12_trace::stream_refusal ? d3d12_trace::stream_refusal : "");
+            }
             if (hr == E_NOTIMPL)
                 d3d12_trace::record("PipelineStream::Refused", d3d12_trace::stream_refusal ?
                                     d3d12_trace::stream_refusal : "other backend state");
@@ -12220,7 +12357,8 @@ public:
                 d3d12_trace::stream_refusal = pc_reason;
             }
         }
-        if (FAILED(parsed)) return finish(parsed);
+        if (FAILED(parsed)) { stage_tag = 3; return finish(parsed); }
+        stage_tag = stream.has_cs ? 1 : 2;
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
         const HRESULT hr = stream.has_cs ? pipeline->create_compute(stream.compute)
