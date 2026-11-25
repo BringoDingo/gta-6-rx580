@@ -3217,6 +3217,8 @@ struct DeviceState {
                 else if (dir.empty())
                     std::fprintf(stderr,
                                  "[rt] d3d12: no translated shaders: set LEONIDA_SHADERS to <work>/shaders/spirv\n");
+                else if (!shader_library.load(dir, &error))
+                    std::fprintf(stderr, "[rt] d3d12: %s\n", error.c_str());
                 else {
                     const auto path = shader_library.directory().u8string();
                     // fspx counts library/ too (shader_library.h, load()).
@@ -3410,9 +3412,13 @@ struct DeviceState {
                 return {};
             if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
                 if (!info.a8_render_target) {
-                    log_once("A8_UNORM render targets need VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5); format",
+                    // Without VK_KHR_maintenance5 (GCN, RDNA1) there is no A8 attachment. The retail title sizes a 4K
+                    // A8_UNORM render target at boot and asserts when the PC refuses it, so a one-channel R8_UNORM
+                    // image stands in: the same size and alignment, rendered through its red channel. A shader that
+                    // writes the alpha an A8 target keeps writes red here, which the picture will show, not the boot.
+                    log_once("A8_UNORM render target without VK_KHR_maintenance5: an R8_UNORM image stands in; format",
                              desc.Format);
-                    return {};
+                    return Format{VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT};
                 }
                 Format alpha{kA8UnormFormat, VK_IMAGE_ASPECT_COLOR_BIT};
                 alpha.a8_as_alpha = true;
@@ -11786,8 +11792,13 @@ public:
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: kind = leonida::IndirectKind::draw_indexed; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: kind = leonida::IndirectKind::dispatch; break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
-            // As DispatchMesh: only a device with mesh shaders (MeshShaderTier 1) takes it.
-            if (!state_.info.mesh_shader) return E_NOTIMPL;
+            // As DispatchMesh. A device without mesh shaders (an RX 580) still has to be able to make the signature:
+            // the retail title creates a DISPATCH_MESH one among five at startup and abandons its whole device
+            // initialisation (and then asserts) when the call fails. The signature is made; an ExecuteIndirect that
+            // uses it is refused at replay, where the mesh shaders of that pipeline do not exist either.
+            if (!state_.info.mesh_shader)
+                log_once("DISPATCH_MESH command signature on a device without mesh shaders: created; its "
+                         "ExecuteIndirect cannot run", 0);
             kind = leonida::IndirectKind::dispatch_mesh;
             break;
         default: return E_NOTIMPL;
