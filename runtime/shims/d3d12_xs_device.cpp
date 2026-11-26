@@ -75,6 +75,7 @@
 #include <deque>
 #include <condition_variable>
 #include <set>
+#include <tuple>
 #include <new>
 #include <vector>
 #include <memory>
@@ -5462,6 +5463,26 @@ constexpr std::uint32_t kPcResourceFlagsMaskSlot127 =
     D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY |
     D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | kPcResourceFlagUseTightAlignment;
 
+// A resource creation the title's slot 127 or 133 refused, logged once per distinct (slot, HRESULT, dimension, format):
+// the title asserts on such a failure (an int3 in its texture allocator) and says nothing about why.
+void log_resource_failure(unsigned slot, HRESULT hr, const D3D12_RESOURCE_DESC* desc) {
+    static std::mutex m;
+    static std::set<std::tuple<unsigned, long, int, int>> seen;
+    const std::lock_guard<std::mutex> lock(m);
+    if (!seen.emplace(slot, long(hr), desc ? int(desc->Dimension) : -1, desc ? int(desc->Format) : -1).second) return;
+    if (desc)
+        std::fprintf(stderr,
+                     "[rt] d3d12_xs: slot %u resource refused (hr=0x%08lx): dimension %d format %d %llux%ux%u mips %u "
+                     "samples %u layout 0x%x flags 0x%x\n",
+                     slot, static_cast<unsigned long>(hr), int(desc->Dimension), int(desc->Format),
+                     static_cast<unsigned long long>(desc->Width), unsigned(desc->Height), unsigned(desc->DepthOrArraySize),
+                     unsigned(desc->MipLevels), unsigned(desc->SampleDesc.Count), unsigned(desc->Layout),
+                     unsigned(desc->Flags));
+    else
+        std::fprintf(stderr, "[rt] d3d12_xs: slot %u resource refused (hr=0x%08lx), no description\n", slot,
+                     static_cast<unsigned long>(hr));
+}
+
 HRESULT proxy_create_committed_resource3_x(DeviceProxy* self, std::uint64_t heap_word, std::uint64_t heap_flags,
                                            std::uint64_t desc_word, std::uint64_t layout_word,
                                            std::uint64_t clear_word, std::uint64_t session_word,
@@ -5518,6 +5539,12 @@ HRESULT proxy_create_committed_resource3_x(DeviceProxy* self, std::uint64_t heap
                static_cast<std::uint32_t>(castable_count), reinterpret_cast<const DXGI_FORMAT*>(castable_formats), riid,
                out);
     static_cast<IUnknown*>(device10)->Release();
+    if (FAILED(hr)) {
+        const D3D12_RESOURCE_DESC as_plain{pc_desc.Dimension, pc_desc.Alignment, pc_desc.Width, pc_desc.Height,
+                                           pc_desc.DepthOrArraySize, pc_desc.MipLevels, pc_desc.Format,
+                                           pc_desc.SampleDesc, pc_desc.Layout, pc_desc.Flags};
+        log_resource_failure(127, hr, &as_plain);
+    }
     if (SUCCEEDED(hr)) {
         D3D12_RESOURCE_DESC plain{};  // D3D12_RESOURCE_DESC1 without SamplerFeedbackMipRegion
         plain.Dimension = pc_desc.Dimension;
@@ -5982,6 +6009,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         const HRESULT hr = proxy_create_placed_resource_slot133(
             self, a1, desc, static_cast<std::uint32_t>(a3), reinterpret_cast<const D3D12_CLEAR_VALUE*>(a4),
             reinterpret_cast<const IID*>(a5), out);
+        if (FAILED(hr)) log_resource_failure(133, hr, desc);
         if (SUCCEEDED(hr) && desc) {
             if (a1 && out && *out && self->texture_lease_provider && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                 (unsigned(desc->Layout)==1u || unsigned(desc->Layout)==0x100u))
