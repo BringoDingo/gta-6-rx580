@@ -7028,6 +7028,21 @@ struct DeviceState {
                 }
             }
             if (allocated == VK_ERROR_OUT_OF_HOST_MEMORY) failures.fetch_add(1, std::memory_order_relaxed);
+            if (allocated == VK_SUCCESS) {
+                // Device memory the runtime has allocated for resources, logged at every further 256 MiB, with the
+                // allocation that crossed the line: where a title's GPU memory goes.
+                static std::atomic<std::uint64_t> total{0}, count{0}, big{0}, next_log{256ull << 20};
+                const std::uint64_t now_total = total.fetch_add(requirements.size, std::memory_order_relaxed) + requirements.size;
+                count.fetch_add(1, std::memory_order_relaxed);
+                if (requirements.size >= (16ull << 20)) big.fetch_add(requirements.size, std::memory_order_relaxed);
+                std::uint64_t threshold = next_log.load(std::memory_order_relaxed);
+                if (now_total >= threshold && next_log.compare_exchange_strong(threshold, threshold + (256ull << 20)))
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: resource device memory allocated: %.2f GiB in %llu allocations (%.2f GiB in "
+                                 "allocations of 16 MiB or more); this one %llu KiB, memory type %u\n",
+                                 now_total / double(1ull << 30), static_cast<unsigned long long>(count.load()),
+                                 big.load() / double(1ull << 30), static_cast<unsigned long long>(requirements.size >> 10), i);
+            }
             if (allocated != VK_SUCCESS) {
                 static std::atomic<int> logged{0};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
@@ -17089,7 +17104,7 @@ public:
                                     std::chrono::steady_clock::now() - began).count();
                 calls[stage_tag].fetch_add(1, std::memory_order_relaxed);
                 micros[stage_tag].fetch_add(std::uint64_t(us), std::memory_order_relaxed);
-                if (total_calls.fetch_add(1, std::memory_order_relaxed) % 4000 == 3999)
+                if (total_calls.fetch_add(1, std::memory_order_relaxed) % 4000 == 3999) {
                     std::fprintf(stderr,
                                  "[rt] d3d12: CreatePipelineState time by kind (calls, total s): unparsed %llu %.1f | "
                                  "compute %llu %.1f | graphics/mesh %llu %.1f | parse refused %llu %.1f\n",
@@ -17106,6 +17121,7 @@ public:
                     std::fprintf(stderr, "[rt] d3d12:   create_graphics %s: %llu calls, stage loop %.1f s, rest %.1f s\n",
                                  m ? "mesh" : "vertex", static_cast<unsigned long long>(t[0].load()),
                                  t[1].load() / 1e6, t[2].load() / 1e6);
+                    }
                 }
             }
             if (FAILED(hr)) {
