@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <unordered_map>
 #include <iterator>
 #include <map>
 #include <span>
@@ -1006,7 +1007,27 @@ public:
             } catch (...) {
             }
         }
+        try {
+            load_stage_facts(folder);
+        } catch (...) {
+            stage_files_.clear();
+        }
         return true;
+    }
+
+    // What <dir>/stage_facts.tsv (tools/stage_facts.py) records about a module file, from its header: its size and
+    // whether it needs FullyCoveredEXT or PostDepthCoverage. Null when the file is not listed (or there is no sidecar):
+    // the caller reads the module. `mesh_vs` asks for the --mesh-compute vertex module (<name>.mesh_vs.spv).
+    struct StageFile {
+        std::uint64_t bytes = 0;
+        bool fully_covered = false;
+        bool post_depth = false;
+    };
+    const StageFile* stage_file(const ShaderEntry& entry, bool mesh_vs) const {
+        if (stage_files_.empty()) return nullptr;
+        auto it = stage_files_.find(entry.name + (mesh_vs ? ".mesh_vs.spv" : ".spv"));
+        if (it == stage_files_.end() && !mesh_vs && !entry.spv_file.empty()) it = stage_files_.find(entry.spv_file);
+        return it == stage_files_.end() ? nullptr : &it->second;
     }
 
     // Loads only the optional FSPX sub-indexes (<dir>/fspx/index.json and <dir>/fspx_gfx/index.json) without parsing
@@ -1176,6 +1197,28 @@ public:
         return out;
     }
 
+    // The first `max_bytes` of the module (whole words) and the file's size, or empty when <dir>/<name>.spv is missing or
+    // not SPIR-V: what a scan of the module's header needs, without reading megabytes of code.
+    std::vector<std::uint32_t> spirv_prefix(const ShaderEntry& entry, std::size_t max_bytes, std::size_t* file_bytes) const {
+        auto path = dir_;
+        path += "/" + entry.name + ".spv";
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file && !entry.spv_file.empty()) {
+            auto alt = dir_;
+            alt += "/" + entry.spv_file;
+            file.open(alt, std::ios::binary | std::ios::ate);
+        }
+        if (!file) return {};
+        const std::size_t size = static_cast<std::size_t>(file.tellg());
+        if (file_bytes) *file_bytes = size;
+        const std::size_t take = (std::min(size, max_bytes) / 4) * 4;
+        std::vector<std::uint32_t> words(take / 4);
+        file.seekg(0);
+        if (take && !file.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(take))) return {};
+        if (words.empty() || words[0] != 0x07230203) return {};
+        return words;
+    }
+
     // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
         auto path = dir_;
@@ -1190,6 +1233,25 @@ public:
     }
 
 private:
+    void load_stage_facts(const std::filesystem::path& folder) {
+        std::ifstream in(folder / "stage_facts.tsv", std::ios::binary);
+        if (!in) return;
+        std::string line;
+        while (std::getline(in, line)) {
+            const std::size_t a = line.find('\t');
+            if (a == std::string::npos) continue;
+            const std::size_t b = line.find('\t', a + 1), c = b == std::string::npos ? b : line.find('\t', b + 1);
+            if (b == std::string::npos || c == std::string::npos) continue;
+            StageFile f;
+            f.bytes = std::strtoull(line.c_str() + a + 1, nullptr, 10);
+            f.fully_covered = line[b + 1] == '1';
+            f.post_depth = line[c + 1] == '1';
+            stage_files_.emplace(line.substr(0, a), f);
+        }
+    }
+
+    std::unordered_map<std::string, StageFile> stage_files_;
+
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
     static std::uint32_t u32(const Json* value) {
         if (!value || value->kind != Json::Kind::number) return 0;

@@ -10417,6 +10417,26 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     ComputeBuild out;
     CompileActivity activity(device.active_compiles);
     const char* const trigger = options.trigger;
+    {
+        // LEONIDA_COMPUTE_USE_LOG=<file>: the name of every compute module a dispatch asked for (once each), so that
+        // `gta6rt --precompile-pipelines --names-file <file>` builds what a title uses and nothing else.
+        static const std::string use_log = [] {
+            char v[MAX_PATH] = {};
+            return std::string(v, GetEnvironmentVariableA("LEONIDA_COMPUTE_USE_LOG", v, sizeof(v)) < sizeof(v)
+                                       ? GetEnvironmentVariableA("LEONIDA_COMPUTE_USE_LOG", v, sizeof(v)) : 0);
+        }();
+        if (!use_log.empty() && (!std::strcmp(trigger, "dispatch") || !std::strcmp(trigger, "dispatch-worker"))) {
+            static std::mutex use_mutex;
+            static std::set<std::string> logged;
+            const std::lock_guard<std::mutex> lock(use_mutex);
+            if (logged.insert(compute_entry.name).second) {
+                if (std::FILE* f = std::fopen(use_log.c_str(), "ab")) {
+                    std::fprintf(f, "%s\n", compute_entry.name.c_str());
+                    std::fclose(f);
+                }
+            }
+        }
+    }
     std::filesystem::path marked;  // mark_building: released on the way out
     struct Unmark {
         std::filesystem::path& path;
@@ -10832,6 +10852,37 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         if (seen.insert(line).second) std::fprintf(stderr, "%s\n", line);
     }
+    // [mesh?][0 calls, 1 us in the stage loop (shader lookup, SPIR-V), 2 us after it]
+    static inline std::atomic<std::uint64_t> g_graphics_profile[2][3]{};
+    // [mesh?][0 fssm_program, 1 sha256, 2 entry lookup, 3 samplers, 4 code-base/mesh checks, 5 SPIR-V words and scans]
+    static inline std::atomic<std::uint64_t> g_loop_parts[2][6]{};
+    // What a graphics PSO's creation learns from a shader's SPIR-V (conservative-raster coverage, writable storage, size),
+    // kept per translated shader and stage use: the same shaders recur in tens of thousands of PSOs.
+    struct StageFacts {
+        bool inner_fully_covered = false;
+        bool inner_post_depth = false;
+        bool writes_storage = false;
+        std::uint64_t bytes = 0;
+    };
+    static std::mutex& stage_facts_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::unordered_map<std::uintptr_t, StageFacts>& stage_facts_map() {
+        static std::unordered_map<std::uintptr_t, StageFacts> map;
+        return map;
+    }
+    static bool stage_facts_lookup(const leonida::ShaderEntry* entry, bool mesh_pass, StageFacts& out) {
+        const std::lock_guard<std::mutex> lock(stage_facts_mutex());
+        const auto it = stage_facts_map().find(reinterpret_cast<std::uintptr_t>(entry) | (mesh_pass ? 1u : 0u));
+        if (it == stage_facts_map().end()) return false;
+        out = it->second;
+        return true;
+    }
+    static void stage_facts_store(const leonida::ShaderEntry* entry, bool mesh_pass, const StageFacts& facts) {
+        const std::lock_guard<std::mutex> lock(stage_facts_mutex());
+        stage_facts_map()[reinterpret_cast<std::uintptr_t>(entry) | (mesh_pass ? 1u : 0u)] = facts;
+    }
     // E_INVALIDARG from create_graphics, logged once per source line (most refusals there were silent).
     static HRESULT invalid_at(int line) {
         static std::mutex m;
@@ -10954,6 +11005,23 @@ public:
         }
         const leonida::ShaderLibrary* library = device_.library();
         if (!library) return stub_or(E_FAIL, "graphics");
+        // Where create_graphics spends its time (microseconds, summed over threads), split by the stage loop and the rest:
+        // printed with the periodic CreatePipelineState line.
+        struct Profile {
+            std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now(), loop_end = begin;
+            bool mesh;
+            explicit Profile(bool m) : mesh(m) {}
+            ~Profile() {
+                const auto now = std::chrono::steady_clock::now();
+                const auto us = [](auto a, auto b) {
+                    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+                };
+                auto& t = g_graphics_profile[mesh ? 1 : 0];
+                t[0].fetch_add(1, std::memory_order_relaxed);
+                t[1].fetch_add(us(begin, loop_end > begin ? loop_end : now), std::memory_order_relaxed);
+                t[2].fetch_add(us(loop_end > begin ? loop_end : begin, now), std::memory_order_relaxed);
+            }
+        } profile(mesh);
 
         struct Stage {
             const char* name;
@@ -10962,6 +11030,10 @@ public:
             const leonida::ShaderEntry* entry = nullptr;
             std::vector<std::uint8_t> fssm;
             std::vector<std::uint32_t> words;
+            // What the creation-time scans found out about this shader, from the per-entry cache (stage_facts): `words`
+            // stay empty then, and are read again only where a rewrite needs them.
+            bool facts_valid = false;
+            StageFacts facts;
         };
         Stage stages[3] = {mesh ? Stage{"ms", mesh_as_compute ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
                                 : Stage{"vs", VK_SHADER_STAGE_VERTEX_BIT, desc.VS},
@@ -11020,15 +11092,26 @@ public:
             if (!stage.code.pShaderBytecode || !stage.code.BytecodeLength) continue;  // no PS: depth only
             const std::span<const std::uint8_t> raw_bytes{
                 static_cast<const std::uint8_t*>(stage.code.pShaderBytecode), stage.code.BytecodeLength};
+            auto lap_time = std::chrono::steady_clock::now();
+            const auto lap = [&](int part) {
+                const auto now = std::chrono::steady_clock::now();
+                g_loop_parts[mesh ? 1 : 0][part].fetch_add(
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - lap_time).count()),
+                    std::memory_order_relaxed);
+                lap_time = now;
+            };
             stage.fssm = leonida::fssm_program(raw_bytes);
+            lap(0);
             const bool vertex = stage.bit == VK_SHADER_STAGE_VERTEX_BIT;
             if (!stage.fssm.empty()) {
                 const std::string hash = leonida::sha256_hex(stage.fssm);
+                lap(1);
                 // Containers with the same program can differ in their input signature or bindings: a VS must have its
                 // inputs fed by this input layout (else the layout check below reports it).
                 stage.entry = pick_entry(library->candidates(stage.name, hash), [&](const leonida::ShaderEntry& e) {
                     return !vertex || layout_feeds(e, desc.InputLayout);
                 });
+                lap(2);
                 if (!stage.entry) {
                     std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s\n", stage.name, hash.c_str());
                     if (d3d12_trace::enabled())
@@ -11065,6 +11148,7 @@ public:
                 uses_bindless = true;
                 register_literal_samplers(device_, *stage.entry);
             }
+            lap(3);
             const bool mesh_pass_stage = mesh_as_compute && &stage == &stages[0];
             if (mesh_pass_stage) {
                 if (!stage.entry->mesh_compute || !stage.entry->mesh_tail_output_dword || !stage.entry->mesh_slot_bytes ||
@@ -11103,6 +11187,73 @@ public:
                 }
                 code_stage = &stage;
             }
+            // Most PSOs of a title share their shaders: what the scans below find out about one is kept, so the module is
+            // not read and walked again for each of tens of thousands of PSOs. Only where nothing PSO-specific rewrites it.
+            const bool facts_ok = !dual_source_ && !packed_color_mask && !rect_list && !depth24_fragment &&
+                                  lazy_graphics_pipelines();
+            lap(4);
+            if (facts_ok && stage_facts_lookup(stage.entry, mesh_pass_stage, stage.facts)) {
+                stage.facts_valid = true;
+                if (stage.facts.inner_fully_covered &&
+                    (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
+                     device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
+                     (stage.facts.inner_post_depth && !device_.conservative_post_depth_coverage)))
+                    return stream_unsupported("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
+                continue;
+            }
+            if (facts_ok) {
+                // The sidecar lists every module's size and header flags (tools/stage_facts.py): nothing is opened.
+                const auto* listed = library->stage_file(*stage.entry, mesh_pass_stage);
+                const VkBool32 side_storage_ok = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT
+                                                     ? device_.info.features.fragmentStoresAndAtomics
+                                                     : device_.info.features.vertexPipelineStoresAndAtomics;
+                if (listed && listed->bytes && (side_storage_ok || mesh_pass_stage)) {
+                    if (listed->fully_covered &&
+                        (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
+                         device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
+                         (listed->post_depth && !device_.conservative_post_depth_coverage)))
+                        return stream_unsupported("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
+                    StageFacts made;
+                    made.inner_fully_covered = listed->fully_covered;
+                    made.inner_post_depth = listed->post_depth;
+                    made.writes_storage = false;
+                    made.bytes = listed->bytes;
+                    stage_facts_store(stage.entry, mesh_pass_stage, made);
+                    stage.facts = made;
+                    stage.facts_valid = true;
+                    lap(5);
+                    continue;
+                }
+            }
+            if (facts_ok && !mesh_pass_stage) {
+                // Where the device takes the stage's storage writes, the only other thing the scans look for is the
+                // conservative-raster requirement in the module's header: read that much, not megabytes of code.
+                const bool pixel_stage = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT;
+                const VkBool32 storage_ok = pixel_stage ? device_.info.features.fragmentStoresAndAtomics
+                                                        : device_.info.features.vertexPipelineStoresAndAtomics;
+                std::size_t file_bytes = 0;
+                bool complete = false;
+                std::vector<std::uint32_t> head;
+                if (storage_ok) head = library->spirv_prefix(*stage.entry, 64 * 1024, &file_bytes);
+                const auto header = leonida::conservative_raster::inner_coverage_header(head, complete);
+                if (complete && header.valid) {
+                    if (header.fully_covered &&
+                        (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
+                         device_.conservative_raster_tier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 ||
+                         (header.post_depth && !device_.conservative_post_depth_coverage)))
+                        return stream_unsupported("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
+                    StageFacts made;
+                    made.inner_fully_covered = header.fully_covered;
+                    made.inner_post_depth = header.post_depth;
+                    made.writes_storage = false;
+                    made.bytes = file_bytes;
+                    stage_facts_store(stage.entry, mesh_pass_stage, made);
+                    stage.facts = made;
+                    stage.facts_valid = true;
+                    lap(5);
+                    continue;
+                }
+            }
             stage.words = mesh_pass_stage ? library->spirv_mesh_vs(*stage.entry) : library->spirv(*stage.entry);
             if (mesh_pass_stage && stage.words.empty())
                 std::fprintf(stderr, "[rt] d3d12: %s.mesh_vs.spv is missing: run tools/mesh_compute_vs.py on the shader folder\n",
@@ -11125,7 +11276,17 @@ public:
                  (inner.post_depth && !device_.conservative_post_depth_coverage))) {
                 return stream_unsupported("FullyCoveredEXT needs an enabled Tier 3 shader ABI and device properties; stage", int(stage.bit));
             }
+            if (facts_ok) {
+                StageFacts made;
+                made.inner_fully_covered = inner.fully_covered;
+                made.inner_post_depth = inner.post_depth;
+                made.writes_storage = leonida::spirv_declares_writable_storage(stage.words);
+                made.bytes = stage.words.size() * sizeof(std::uint32_t);
+                stage_facts_store(stage.entry, mesh_pass_stage, made);
+            }
+            lap(5);
         }
+        profile.loop_end = std::chrono::steady_clock::now();
         if (std::getenv("LEONIDA_LOG_EXE_PIPELINES")) log_exe_pipeline(stages[0].entry, stages[2].entry, desc);
         // --f16-interp-fallback (SHADER-378): align/synthesize VS decoded f16 halves for this (VS, PS) pair before
         // creating the shader modules so colliding PS and high-param producers link within MoltenVK's 30 locations.
@@ -11140,6 +11301,11 @@ public:
         if (vs_stage.entry && ps_stage.entry && !gs_stage.entry &&
             (!ps_stage.entry->f16_halves.empty() || !vs_stage.entry->f16_halves.empty())) {
             std::string link_error;
+            for (Stage* st : {&vs_stage, &ps_stage})
+                if (st->facts_valid && st->words.empty()) {  // the cached facts left the words unread
+                    st->words = library->spirv(*st->entry);
+                    st->facts_valid = false;
+                }
             if (!link_f16_halves(vs_stage.words, *vs_stage.entry, ps_stage.words, *ps_stage.entry,
                                  &link_error)) {
                 std::fprintf(stderr, "[rt] d3d12: %s\n", link_error.c_str());
@@ -11160,7 +11326,8 @@ public:
             const bool pixel = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT;
             const VkBool32 allowed = pixel ? device_.info.features.fragmentStoresAndAtomics
                                            : device_.info.features.vertexPipelineStoresAndAtomics;
-            if (allowed || !leonida::spirv_declares_writable_storage(stage.words)) continue;
+            if (allowed || !(stage.facts_valid ? stage.facts.writes_storage
+                                               : leonida::spirv_declares_writable_storage(stage.words))) continue;
             std::fprintf(stderr,
                          "[rt] d3d12: %s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
                          "the device does not have it enabled, so the pipeline is refused\n",
@@ -11187,11 +11354,13 @@ public:
                     stage.words = std::move(patched);
                 }
             }
-            spirv_bytes += stage.words.size() * sizeof(std::uint32_t);
+            const std::uint64_t stage_size = stage.facts_valid ? stage.facts.bytes
+                                                               : stage.words.size() * sizeof(std::uint32_t);
+            spirv_bytes += stage_size;
             if (trace_pipeline_compile()) {
                 if (!profile_shaders_.empty()) profile_shaders_ += ',';
                 profile_shaders_ += stage.entry->name;
-                stage_bytes_ += stage.words.size() * sizeof(std::uint32_t);
+                stage_bytes_ += stage_size;
             }
             VkShaderModule module = VK_NULL_HANDLE;
             if (lazy_) {
@@ -16911,7 +17080,34 @@ public:
         d3d12_trace::stream_refusal = nullptr;
         d3d12_xs::used_console_stream = false;
         int stage_tag = 0;  // 0 before parsing, 1 parsed (compute), 2 parsed (graphics), 3 parse refused
+        const auto began = std::chrono::steady_clock::now();
         const auto finish = [&](HRESULT hr) {
+            {
+                // Where the title's PSO storm goes: milliseconds spent inside this call, per kind, every 4000 calls.
+                static std::atomic<std::uint64_t> calls[4]{}, micros[4]{}, total_calls{};
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - began).count();
+                calls[stage_tag].fetch_add(1, std::memory_order_relaxed);
+                micros[stage_tag].fetch_add(std::uint64_t(us), std::memory_order_relaxed);
+                if (total_calls.fetch_add(1, std::memory_order_relaxed) % 4000 == 3999)
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: CreatePipelineState time by kind (calls, total s): unparsed %llu %.1f | "
+                                 "compute %llu %.1f | graphics/mesh %llu %.1f | parse refused %llu %.1f\n",
+                                 static_cast<unsigned long long>(calls[0].load()), micros[0].load() / 1e6,
+                                 static_cast<unsigned long long>(calls[1].load()), micros[1].load() / 1e6,
+                                 static_cast<unsigned long long>(calls[2].load()), micros[2].load() / 1e6,
+                                 static_cast<unsigned long long>(calls[3].load()), micros[3].load() / 1e6);
+                for (int m = 0; m < 2; ++m) {
+                    const auto& q = PipelineState::g_loop_parts[m];
+                    std::fprintf(stderr, "[rt] d3d12:   %s stage loop s: fssm %.1f sha %.1f lookup %.1f samplers %.1f checks %.1f words %.1f\n",
+                                 m ? "mesh" : "vertex", q[0].load() / 1e6, q[1].load() / 1e6, q[2].load() / 1e6,
+                                 q[3].load() / 1e6, q[4].load() / 1e6, q[5].load() / 1e6);
+                    const auto& t = PipelineState::g_graphics_profile[m];
+                    std::fprintf(stderr, "[rt] d3d12:   create_graphics %s: %llu calls, stage loop %.1f s, rest %.1f s\n",
+                                 m ? "mesh" : "vertex", static_cast<unsigned long long>(t[0].load()),
+                                 t[1].load() / 1e6, t[2].load() / 1e6);
+                }
+            }
             if (FAILED(hr)) {
                 // Which HRESULT a stream failed with, once per distinct HRESULT and stage: most refusals return
                 // silently, which hid why thousands of mesh PSOs failed.
@@ -21798,21 +21994,30 @@ public:
         state.journal_ask_shared = false;
         auto& vk = state.context->vk;
         const VkDevice dev = state.info.device;
-        if (state.info.max_push_constants_size && state.info.max_push_constants_size < sizeof(leonida::ShaderUserData)) {
-            std::fprintf(stderr, "%s maxPushConstantsSize %u is under the shaders' %zu bytes: the runtime builds no "
-                                 "compute pipeline on this device\n",
+        // A device under 144 push-constant bytes takes the tail fallback: 128 bytes pushed, the heap/code base in a set-1
+        // uniform block (create_compute's layouts; the driver's cache keys on the layout, so they must be the same).
+        const bool tail = state.info.push_constants_need_fallback;
+        if (tail && (!state.tail_fallback() || !state.ensure_tail_layouts())) {
+            std::fprintf(stderr, "%s maxPushConstantsSize %u is under the shaders' %zu bytes and has no tail fallback: "
+                                 "the runtime builds no compute pipeline on this device\n",
                          tag_, state.info.max_push_constants_size, sizeof(leonida::ShaderUserData));
             return false;
         }
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       tail ? DeviceState::kTailPushBytes : std::uint32_t(sizeof(leonida::ShaderUserData))};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push;
+        VkDescriptorSetLayout sets[2] = {state.empty_set_layout, state.tail_set_layout};
+        if (tail) {
+            layout_info.setLayoutCount = 2;
+            layout_info.pSetLayouts = sets;
+        }
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &plain_) != VK_SUCCESS) return false;
         if (state.bindless) {
-            const VkDescriptorSetLayout set0 = state.bindless->layout();
-            layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0;
+            sets[0] = state.bindless->layout();
+            layout_info.setLayoutCount = tail ? 2 : 1;
+            layout_info.pSetLayouts = sets;
             if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &with_set0_) != VK_SUCCESS)
                 with_set0_ = VK_NULL_HANDLE;
         }
@@ -21872,7 +22077,23 @@ int precompile_compute_pipelines(const PrecompileOptions& options) {
     };
     std::vector<Job> jobs;
     std::size_t not_buildable = 0, filtered = 0;
+    std::set<std::string> wanted;
+    if (!options.names_file.empty()) {
+        std::ifstream names(options.names_file);
+        if (!names) {
+            std::fprintf(stderr, "[precompile] cannot read %s\n", options.names_file.c_str());
+            return 1;
+        }
+        for (std::string line; std::getline(names, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) wanted.insert(line);
+        }
+    }
     for (const leonida::ShaderEntry* entry : library->stage_entries("cs")) {
+        if (!options.names_file.empty() && !wanted.count(entry->name)) {
+            ++filtered;
+            continue;
+        }
         if (!options.filters.empty() &&
             std::none_of(options.filters.begin(), options.filters.end(),
                          [&](const std::string& part) { return entry->name.find(part) != std::string::npos; })) {

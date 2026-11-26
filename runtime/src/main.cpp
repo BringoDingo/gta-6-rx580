@@ -266,7 +266,10 @@ int precompile_main(int argc, wchar_t** argv) {
         else if (a == L"--smallest-first") options.smallest_first = true;
         else if (a == L"--list") options.dry_run = true;
         else if (a == L"--via-helper") options.via_helper = true;
-        else if (a == L"--filter" && i + 1 < argc) {
+        else if (a == L"--names-file" && i + 1 < argc) {
+            const std::wstring path = argv[++i];
+            options.names_file.assign(path.begin(), path.end());  // ASCII paths
+        } else if (a == L"--filter" && i + 1 < argc) {
             const std::wstring part = argv[++i];
             options.filters.emplace_back(part.begin(), part.end());  // library names are ASCII
         } else ok = false;

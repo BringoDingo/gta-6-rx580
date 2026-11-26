@@ -25,6 +25,8 @@ struct PrecompileOptions {
     std::size_t limit = 0;             // at most this many entries (0: all)
     std::size_t min_bytes = 0, max_bytes = 0;  // SPIR-V size bounds (0: none)
     std::vector<std::string> filters;  // only entries whose name contains one of these
+    std::string names_file;            // --names-file: only entries named in this file, one name a line (see
+                                       // LEONIDA_COMPUTE_USE_LOG, which writes such a list from a run)
     bool dry_run = false;              // --list: print the plan, build nothing
     bool via_helper = false;           // --via-helper: as a title does with LEONIDA_COMPILE_HELPER=1 (a test)
 };

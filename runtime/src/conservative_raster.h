@@ -46,4 +46,28 @@ inline InnerCoverageRequirements inner_coverage_requirements(std::span<const std
     result.valid = true;
     return result;
 }
+
+// The same answer from a module's first words only. Capabilities, extensions, the memory model, the entry points and
+// the execution modes come before every debug, annotation and type instruction (SPIR-V 2.4), and FullyCoveredEXT and
+// PostDepthCoverage are among the first and the last of those, so the scan stops at the first instruction past them.
+// `complete` is false when the words end before that point (the caller reads more of the module).
+inline InnerCoverageRequirements inner_coverage_header(std::span<const std::uint32_t> words, bool& complete) {
+    InnerCoverageRequirements result;
+    complete = false;
+    if (words.size() < 5 || words[0] != 0x07230203) return result;
+    for (std::size_t i = 5; i < words.size();) {
+        const auto count = words[i] >> 16, op = words[i] & 0xffff;
+        if (!count) return result;
+        // Past the header: OpSource (3) .. OpName (5, 6), the decorations (71 ..), every type and constant (19 ..).
+        if (op == 3 || op == 4 || op == 5 || op == 6 || op == 7 || op == 8 || op == 71 || op == 72 || op >= 19) {
+            result.valid = complete = true;
+            return result;
+        }
+        if (count > words.size() - i) return result;  // cut off inside an instruction
+        if (op == 17 && count >= 2 && words[i + 1] == 5265) result.fully_covered = true;
+        if (op == 16 && count >= 3 && words[i + 2] == 4446) result.post_depth = true;
+        i += count;
+    }
+    return result;
+}
 } // namespace leonida::conservative_raster
