@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <string>
 
@@ -165,7 +167,28 @@ inline DWORD WINAPI sampler_main(void*) {
     return 0;
 }
 
+// abort() and an unhandled C++ exception end the process with a fast fail (0xc0000409) that no exception handler sees,
+// leaving only a fault offset inside ucrtbase. SIGABRT and the terminate handler run first: print the call chain.
+inline void print_abort_chain(const char* why) {
+    void* frames[48] = {};
+    const USHORT n = CaptureStackBackTrace(1, 48, frames, nullptr);
+    std::fprintf(stderr, "[rt] %s; call chain:", why);
+    for (USHORT i = 0; i < n; ++i)
+        std::fprintf(stderr, " %s", describe(reinterpret_cast<std::uint64_t>(frames[i])).c_str());
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+
+inline void install_abort_trace() {
+    std::signal(SIGABRT, [](int) { print_abort_chain("abort()"); });
+    std::set_terminate([] {
+        print_abort_chain("std::terminate (an unhandled C++ exception)");
+        std::abort();
+    });
+}
+
 inline void start_if_requested() {
+    install_abort_trace();
     char value[8] = {};
     if (GetEnvironmentVariableA("LEONIDA_STALL_SAMPLE", value, sizeof(value)) == 0 || value[0] != '1') return;
     if (HANDLE thread = CreateThread(nullptr, 0, sampler_main, nullptr, 0, nullptr)) CloseHandle(thread);
