@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "shims.h"
