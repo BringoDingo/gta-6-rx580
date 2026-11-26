@@ -372,6 +372,127 @@ State& g() {
     return *s;
 }
 
+// ---- LEONIDA_KEYBOARD_PAD: the keyboard as the scripted pad's buttons ----------------------------------------------
+//
+// A build without SDL3 has no keyboard pad of its own, so the scripted pad reads the keyboard too, with GetAsyncKeyState
+// (no window or message loop needed), on every poll:
+//   Enter, 1   A (cross)          2   X (square)        3   Y (triangle)       Backspace   B
+//   Q          Menu (start)       Tab View (back)
+//   arrow keys the d-pad, and, at the same time, the left stick (a diagonal sits on the round gate, 0.707 a side)
+// LEONIDA_KEYBOARD_PAD=1 reads keys only while a window of this process is in the foreground; `always` reads them
+// whatever has focus. The script's presses and the keyboard's add up.
+bool keyboard_enabled(bool* always) {
+    static const int mode = [] {
+        char v[16] = {};
+        const DWORD n = GetEnvironmentVariableA("LEONIDA_KEYBOARD_PAD", v, sizeof v);
+        if (n == 0 || n >= sizeof v) return 0;
+        const std::string t = [&] { std::string x(v); for (auto& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return x; }();
+        if (t == "0" || t == "off" || t == "false") return 0;
+        return t == "always" ? 2 : 1;
+    }();
+    if (always) *always = mode == 2;
+    return mode != 0;
+}
+
+bool process_has_focus() {
+    DWORD pid = 0;
+    const HWND foreground = GetForegroundWindow();
+    return foreground && GetWindowThreadProcessId(foreground, &pid) && pid == GetCurrentProcessId();
+}
+
+void apply_keys(GameInputGamepadState& state) {
+    const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    const auto press = [&](int vk, uint32_t bit) { if (down(vk)) state.buttons |= bit; };
+    press(VK_RETURN, GameInputGamepadA);
+    press('1', GameInputGamepadA);
+    press('2', GameInputGamepadX);
+    press('3', GameInputGamepadY);
+    press(VK_BACK, GameInputGamepadB);
+    press('Q', GameInputGamepadMenu);
+    press(VK_TAB, GameInputGamepadView);
+    const bool up = down(VK_UP), dn = down(VK_DOWN), lf = down(VK_LEFT), rt = down(VK_RIGHT);
+    if (up) state.buttons |= GameInputGamepadDPadUp;
+    if (dn) state.buttons |= GameInputGamepadDPadDown;
+    if (lf) state.buttons |= GameInputGamepadDPadLeft;
+    if (rt) state.buttons |= GameInputGamepadDPadRight;
+    float x = (rt ? 1.0f : 0.0f) - (lf ? 1.0f : 0.0f);  // opposite keys cancel
+    float y = (up ? 1.0f : 0.0f) - (dn ? 1.0f : 0.0f);  // GameInput's +Y is up
+    if (x != 0.0f && y != 0.0f) x *= 0.70710678f, y *= 0.70710678f;
+    state.leftThumbstickX = x;
+    state.leftThumbstickY = y;
+}
+
+// A controller Windows already presents as an Xbox 360 pad (a PS4 pad through DS4Windows, an Xbox pad itself), read
+// with XInput: no SDL3 and no window needed. The first connected of the four slots; the sticks keep XInput's own
+// recommended dead zones. It adds to what the keyboard and the script press.
+void apply_xinput(GameInputGamepadState& state) {
+    struct XState {
+        DWORD packet;
+        WORD buttons;
+        BYTE left_trigger, right_trigger;
+        SHORT lx, ly, rx, ry;
+    };
+    using GetState = DWORD(WINAPI*)(DWORD, XState*);
+    static const GetState get_state = [] {
+        for (const char* name : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"})
+            if (HMODULE m = LoadLibraryA(name))
+                if (auto fn = reinterpret_cast<GetState>(GetProcAddress(m, "XInputGetState"))) return fn;
+        return GetState(nullptr);
+    }();
+    if (!get_state) return;
+    static std::atomic<int> slot{0};
+    static std::atomic<bool> seen{false};
+    XState x{};
+    DWORD result = get_state(DWORD(slot.load()), &x);
+    if (result != ERROR_SUCCESS) {  // look at the other slots now and then, not on every poll
+        static std::atomic<uint64_t> next_scan{0};
+        const uint64_t now = GetTickCount64();
+        if (now < next_scan.load()) return;
+        next_scan = now + 1000;
+        for (int i = 0; i < 4; ++i)
+            if (get_state(DWORD(i), &x) == ERROR_SUCCESS) {
+                slot = i;
+                result = ERROR_SUCCESS;
+                break;
+            }
+        if (result != ERROR_SUCCESS) return;
+    }
+    if (!seen.exchange(true)) std::fprintf(stderr, "[rt] gameinput: XInput controller in slot %d\n", slot.load());
+    struct Map {
+        WORD xi;
+        uint32_t gi;
+    };
+    static const Map map[] = {
+        {0x0001, GameInputGamepadDPadUp},        {0x0002, GameInputGamepadDPadDown},
+        {0x0004, GameInputGamepadDPadLeft},      {0x0008, GameInputGamepadDPadRight},
+        {0x0010, GameInputGamepadMenu},          {0x0020, GameInputGamepadView},
+        {0x0040, GameInputGamepadLeftThumbstick}, {0x0080, GameInputGamepadRightThumbstick},
+        {0x0100, GameInputGamepadLeftShoulder},  {0x0200, GameInputGamepadRightShoulder},
+        {0x1000, GameInputGamepadA},             {0x2000, GameInputGamepadB},
+        {0x4000, GameInputGamepadX},             {0x8000, GameInputGamepadY},
+    };
+    for (const Map& m : map)
+        if (x.buttons & m.xi) state.buttons |= m.gi;
+    const auto stick = [](SHORT vx, SHORT vy, float dead, float& ox, float& oy) {
+        const float fx = vx / 32767.0f, fy = vy / 32767.0f;
+        const float len = std::sqrt(fx * fx + fy * fy);
+        if (len <= dead) return;
+        const float scaled = std::min(1.0f, (len - dead) / (1.0f - dead)) / len;  // radial dead zone
+        if (std::fabs(ox) < 1e-6f && std::fabs(oy) < 1e-6f) ox = fx * scaled, oy = fy * scaled;
+    };
+    stick(x.lx, x.ly, 7849.0f / 32767.0f, state.leftThumbstickX, state.leftThumbstickY);
+    stick(x.rx, x.ry, 8689.0f / 32767.0f, state.rightThumbstickX, state.rightThumbstickY);
+    state.leftTrigger = std::max(state.leftTrigger, x.left_trigger / 255.0f);
+    state.rightTrigger = std::max(state.rightTrigger, x.right_trigger / 255.0f);
+}
+
+void apply_keyboard(GameInputGamepadState& state) {
+    bool always = false;
+    if (!keyboard_enabled(&always)) return;
+    if (always || process_has_focus()) apply_keys(state);
+    apply_xinput(state);  // a controller needs no focus
+}
+
 // Takes a reading when the script's state at `now` differs from the current one. Under g().mu.
 void update(uint64_t now) {
     State& s = g();
@@ -380,8 +501,12 @@ void update(uint64_t now) {
     GameInputGamepadState state{};
     state.buttons = held.buttons;
     state.rightThumbstickY = static_cast<float>(held.stick);
+    apply_keyboard(state);
     const Reading* last = s.history.empty() ? nullptr : s.history.back();
-    if (last && last->state().buttons == state.buttons && last->state().rightThumbstickY == state.rightThumbstickY)
+    if (last && last->state().buttons == state.buttons && last->state().rightThumbstickY == state.rightThumbstickY &&
+        last->state().leftThumbstickX == state.leftThumbstickX && last->state().leftThumbstickY == state.leftThumbstickY &&
+        last->state().rightThumbstickX == state.rightThumbstickX && last->state().leftTrigger == state.leftTrigger &&
+        last->state().rightTrigger == state.rightTrigger)
         return;
     script::log_scripted(held.buttons, &s.logged_held, seconds);
     if (s.log_presses && last)
@@ -678,7 +803,7 @@ private:
 ScriptedInput* scripted() {
     static ScriptedInput* const input = []() -> ScriptedInput* {
         const std::string text = script::env_lower("LEONIDA_INPUT_SCRIPT");
-        if (text.empty()) return nullptr;
+        if (text.empty() && !keyboard_enabled(nullptr)) return nullptr;
         State& s = g();
         std::lock_guard lock(s.mu);
         s.script = script::parse(text);
@@ -688,8 +813,9 @@ ScriptedInput* scripted() {
         update(s.origin_us);  // the first reading: nothing held unless the script presses at 0 s
         std::fprintf(stderr,
                      "[rt] gameinput: served without SDL3: one scripted pad for LEONIDA_INPUT_SCRIPT (%zu scripted "
-                     "press(es), %zu rejected); controllers and the keyboard pad need SDL3\n",
-                     s.script.presses.size(), s.script.rejected);
+                     "press(es), %zu rejected)%s; controllers need SDL3\n",
+                     s.script.presses.size(), s.script.rejected,
+                     keyboard_enabled(nullptr) ? ", with the keyboard as its buttons (LEONIDA_KEYBOARD_PAD)" : "");
         return new ScriptedInput;
     }();
     return input;
