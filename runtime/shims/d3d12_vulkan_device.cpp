@@ -156,6 +156,24 @@ bool first_diagnostic(const char* what, int value) {
 
 enum class TitleImageOrigin { ordinary, placed, streamed, pending_stream };
 
+// LEONIDA_TEXTURE_MIP_DROP=<n>: how many of the largest mip levels a big title texture leaves out of its Vulkan image
+// (each is three quarters of the memory the level above it takes). Unset or `auto`: one level on a GPU whose largest
+// device-local heap is under 12 GiB, none elsewhere; 0 never.
+inline UINT samples_of(const D3D12_RESOURCE_DESC& d) { return std::max(1u, d.SampleDesc.Count); }
+std::uint32_t texture_mip_drop_setting(const VkPhysicalDeviceMemoryProperties& memory) {
+    static const std::uint32_t configured = [&memory]() -> std::uint32_t {
+        char v[16] = {};
+        const DWORD n = GetEnvironmentVariableA("LEONIDA_TEXTURE_MIP_DROP", v, sizeof v);
+        if (n > 0 && n < sizeof v && std::strcmp(v, "auto") != 0) return std::uint32_t(std::min(4ul, std::strtoul(v, nullptr, 10)));
+        VkDeviceSize largest = 0;
+        for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i)
+            if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                largest = std::max(largest, memory.memoryHeaps[i].size);
+        return largest && largest < (12ull << 30) ? 1u : 0u;
+    }();
+    return configured;
+}
+
 void log_once(const char* what, int value) {
     if (first_diagnostic(what, value)) std::fprintf(stderr, "[rt] d3d12: %s %d\n", what, value);
 }
@@ -6698,7 +6716,7 @@ struct DeviceState {
                                         image.type == g::ImageType::image_3d;
         if (!storage && supports_lod_clamp && (aspects & VK_IMAGE_ASPECT_COLOR_BIT)) {
             // Use the clamp in the T# itself: views with identical keys must sample identically.
-            clamp.minLod = g::image_min_lod(words);
+            clamp.minLod = std::max(0.0f, g::image_min_lod(words) - float(image.mip_drop));
             if (clamp.minLod > float(image.first_mip + image.mip_count - 1)) {
                 // The accessible mip set is empty. Keep the dimensions and constant/missing channels.
                 for (auto& channel : swizzle)
@@ -7701,6 +7719,7 @@ public:
     bool sparse_image() const { return sparse_image_; }
     VkBuffer buffer() const { return buffer_; }
     const D3D12_RESOURCE_DESC& desc() const { return desc_; }
+    std::uint32_t mip_drop() const { return mip_drop_; }  // top levels the Vulkan image leaves out (create_texture)
     bool rgba4_render_backing() const {return desc_.Format==DXGI_FORMAT_B4G4R4A4_UNORM && format_==VK_FORMAT_R8G8B8A8_UNORM;}
     VkFormat format() const { return format_; }                  // of the image
     bool has_view_format_list() const { return !view_formats_.empty(); }
@@ -8352,6 +8371,38 @@ public:
         }
         TextureCreateInfo create(desc_, format, device_.color_attachment_usable(format.format));
         VkImageCreateInfo& info = create.info;
+        // A big sampled-only title texture leaves its largest levels out of the Vulkan image (texture_mip_drop_setting):
+        // the title fills it from its tiled memory at the level it kept (fill_title_texture), and views count from it
+        // (apply_mip_drop). The D3D12 description stays the title's.
+        mip_drop_ = 0;
+        D3D12_RESOURCE_DESC vk_desc = desc_;  // what the image is made of
+        if (origin != TitleImageOrigin::ordinary && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            desc_.Flags == D3D12_RESOURCE_FLAG_NONE && samples_of(desc_) == 1 && format.aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+            const std::uint32_t wanted = texture_mip_drop_setting(device_.memory);
+            std::uint32_t drop = 0;
+            while (drop < wanted && std::min<UINT64>(desc_.Width, desc_.Height) >> (drop + 1) >= 256 &&
+                   desc_.MipLevels > drop + 1 + 4)
+                ++drop;
+            if (drop) {
+                mip_drop_ = drop;
+                vk_desc.Width = std::max<UINT64>(1, desc_.Width >> drop);
+                vk_desc.Height = std::max<UINT>(1, desc_.Height >> drop);
+                vk_desc.MipLevels = UINT16(desc_.MipLevels - drop);
+                info.extent.width = std::uint32_t(vk_desc.Width);
+                info.extent.height = vk_desc.Height;
+                info.mipLevels = vk_desc.MipLevels;
+                static std::atomic<unsigned> dropped{0};
+                static std::atomic<std::uint64_t> saved{0};
+                const std::uint64_t full = std::uint64_t(desc_.Width) * desc_.Height * 4 / 3;  // bytes at 8 bits a texel
+                saved += full - full / (1ull << (2 * drop));
+                if (++dropped % 500 == 1)
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: %u textures kept %u fewer mip level(s) in GPU memory (LEONIDA_TEXTURE_MIP_DROP); "
+                                 "about %.0f MiB at 8 bits a texel saved so far; this one %llux%u, %u mips\n",
+                                 dropped.load(), drop, saved.load() / 1048576.0,
+                                 static_cast<unsigned long long>(desc_.Width), desc_.Height, unsigned(desc_.MipLevels));
+            }
+        }
         if (!castable.empty()) {
             // D3D12 always allows a view in the resource's own format, whether or not the castable list names
             // it. Vulkan requires every view format to be in the image's format list, so add it when missing.
@@ -8425,7 +8476,7 @@ public:
             leonida::block_format(format.format, format.aspects).block > 1) {
             VkMemoryRequirements footprint{};
             if (device_.memory_requirements(info, footprint))
-                shared_zero_ = device_.zero_sampled_image(desc_, format, footprint.size);
+                shared_zero_ = device_.zero_sampled_image(vk_desc, format, footprint.size);
         }
         std::uint32_t plain_bits = 0;
         // A device without host copies has no other way to fill a title image: a refresh before a submission may not
@@ -8610,9 +8661,10 @@ public:
         binding.rgba4_render_fallback=format.rgba4_render_fallback;
         binding.format = format.format;
         binding.aspects = format.aspects;
-        binding.width = std::uint32_t(desc_.Width);
-        binding.height = one_d ? 1u : desc_.Height;
-        binding.mip_levels = desc_.MipLevels;
+        binding.width = std::uint32_t(vk_desc.Width);
+        binding.height = one_d ? 1u : vk_desc.Height;
+        binding.mip_levels = vk_desc.MipLevels;
+        binding.mip_drop = mip_drop_;
         binding.array_layers = info.arrayLayers;
         binding.depth = depth;
         binding.volume = volume;
@@ -9146,6 +9198,7 @@ private:
         *out=reinterpret_cast<void*>(address);
         return S_OK;
     }
+    std::uint32_t mip_drop_ = 0;
     bool title_linear_ = false;
     bool previously_pinned_ = false;
     std::uint64_t title_linear_limit_ = 0;
@@ -9277,9 +9330,11 @@ private:
         if (device_.transition_image_layout(dev, 1, &transition) != VK_SUCCESS) return false;
         if (binding_.not_zeroed) return true;
         const std::uint32_t planes = leonida::two_planes(binding_) ? 2 : 1;
-        const std::uint32_t per_plane = binding_.mip_levels * binding_.array_layers;
+        const std::uint32_t d3d_mips = binding_.mip_levels + binding_.mip_drop;  // what a subresource index counts
+        const std::uint32_t per_plane = d3d_mips * binding_.array_layers;
         std::vector<std::byte> zero;
         for (UINT subresource = 0; subresource < planes * per_plane; ++subresource) {
+            if (subresource % d3d_mips < binding_.mip_drop) continue;  // a level the image does not have
             Region r{};
             if (!region(subresource, nullptr, r)) return false;
             zero.assign(r.row_bytes * r.rows * r.slices, std::byte{0});
@@ -13374,6 +13429,7 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
             return refuse("T# names layers the texture lacks");
         const bool storage = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !msaa &&
                              r.aspects() == VK_IMAGE_ASPECT_COLOR_BIT;
+        g::apply_mip_drop(image, r.mip_drop());  // the image's own levels (after the checks above, which count the title's)
         if (!device.bind_image_locked(words, image, r.descriptor_image(), r.format(), r.aspects(), storage,
                                       r.has_view_format_list(), r.uint_backed()))
             return refuse("no view for the T#'s format or range");
@@ -13593,6 +13649,7 @@ bool image_descriptor(const Resource& resource, const TextureView& asked, bool s
     if (view.type == g::ImageType::cube) out.layer_count -= out.layer_count % 6;  // whole cubes
     out.resource_mips = desc.MipLevels;
     out.min_lod = view.min_lod;
+    g::apply_mip_drop(out, resource.mip_drop());  // the image's own levels
     if (!out.mip_count || !out.layer_count) {
         log_once("view of no mips or no layers; type", int(view.type));
         return false;
@@ -15985,9 +16042,12 @@ private:
     std::uint64_t fill_title_texture(TitleTexture& t, bool staged) {
         const rt::xg_xs::Texture& layout = t.layout;
         const std::uint32_t mips = layout.layout.mips, slices = layout.array;
+        const std::uint32_t drop = t.resource->mip_drop();  // levels the image does not have
+        if (drop >= mips) { t.stale = true; return 0; }
         if (!staged && !t.unbound_bytes && !t.resource->staged_title())
-            for (UINT sub = 0; sub < mips * slices; ++sub)
-                if (!t.resource->host_copy_now(sub)) {
+            for (UINT slice = 0; slice < slices; ++slice)
+                for (UINT level = drop; level < mips; ++level)
+                if (!t.resource->host_copy_now(level + slice * mips)) {
                     t.stale = true;
                     return 0;
                 }
@@ -16031,7 +16091,7 @@ private:
             if (!ok) log_once("staged title texture upload failed, format", int(t.resource->format()));
         } else {
             for (std::uint32_t slice = 0; slice < slices && ok; ++slice) {
-                for (std::uint32_t level = 0; level < mips && ok; ++level) {
+                for (std::uint32_t level = drop; level < mips && ok; ++level) {
                     const auto& mip = layout.layout.plane[0].mips[level];
                     const std::uint32_t row_pitch = mip.width_elements * layout.format.bytes;
                     const std::uint32_t slice_pitch = row_pitch * mip.height_elements;

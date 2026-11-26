@@ -42,18 +42,22 @@ public:
         const auto block = leonida::copy_block_format(image, VK_IMAGE_ASPECT_COLOR_BIT);
         const auto mips = layout.layout.mips;
         const auto layers = layout.array;
-        if (!block.bytes || block.bytes != layout.format.bytes || !mips || mips > image.mip_levels ||
-            !layers || layers > image.array_layers) return false;
+        // An image that left its top `drop` levels out (ResourceBinding::mip_drop) is filled from the title's level
+        // `drop` on, into its own level 0 on.
+        const unsigned drop = image.mip_drop;
+        if (!block.bytes || block.bytes != layout.format.bytes || !mips || mips <= drop ||
+            mips - drop > image.mip_levels || !layers || layers > image.array_layers) return false;
 
         regions_.clear();
         VkDeviceSize bytes = 0;
         for (unsigned layer = 0; layer < layers; ++layer) {
-            for (unsigned level = 0; level < mips; ++level) {
+            for (unsigned level = drop; level < mips; ++level) {
                 const auto& mip = layout.layout.plane[0].mips[level];
+                const unsigned target = level - drop;  // the image's own level
                 VkBufferImageCopy copy{};
-                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
-                copy.imageExtent = {std::max(1u, image.width >> level), std::max(1u, image.height >> level),
-                                    image.volume ? std::max(1u, image.depth >> level) : 1u};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, target, layer, 1};
+                copy.imageExtent = {std::max(1u, image.width >> target), std::max(1u, image.height >> target),
+                                    image.volume ? std::max(1u, image.depth >> target) : 1u};
                 if (mip.width_elements != (copy.imageExtent.width + block.block - 1) / block.block ||
                     mip.height_elements != (copy.imageExtent.height + block.block - 1) / block.block ||
                     (image.volume && mip.depth != copy.imageExtent.depth)) return false;
@@ -71,7 +75,7 @@ public:
         if (!prepare(d, slot, bytes)) return false;
         next_ = (next_ + 1) % kSlots;
         for (const auto& copy : regions_) {
-            const auto level = copy.imageSubresource.mipLevel;
+            const auto level = copy.imageSubresource.mipLevel + drop;  // the title's level
             const auto& mip = layout.layout.plane[0].mips[level];
             const auto row = mip.width_elements * block.bytes, slice = row * mip.height_elements;
             auto* dst = slot.mapped + copy.bufferOffset;
@@ -81,7 +85,7 @@ public:
                                       [](std::uint8_t c) { return c != 0; });
         }
 
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, layers};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips - drop, 0, layers};
         const auto result = d.context->write_staged_title_image(id, range, [&](const leonida::ReplayFunctions& replay,
                                                                                const leonida::LayoutPieces& pieces) {
             auto& vk = d.context->vk;

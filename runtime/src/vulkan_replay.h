@@ -80,6 +80,10 @@ struct ResourceBinding {
     std::uint32_t width = 1;
     std::uint32_t height = 1;
     std::uint32_t mip_levels = 1;
+    // Top levels of the D3D12 texture the image does not have (to save GPU memory): mip_levels, width and height are
+    // the image's own, a D3D12 subresource index counts mip_levels + mip_drop levels to a layer, and what names a
+    // dropped level is refused (a copy) or lands on the base level (a barrier).
+    std::uint32_t mip_drop = 0;
     std::uint32_t array_layers = 1;
     bool presentable = false;          // a swapchain image: common/present maps to PRESENT_SRC_KHR
     bool simultaneous_access = false;  // D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS: always GENERAL
@@ -600,30 +604,48 @@ inline bool depth_colour_pair(const ResourceBinding& a, const ResourceBinding& b
 
 // Decodes a D3D12 subresource index. Combined depth-stencil images have two planes (0 depth, 1 stencil);
 // every other image has one.
-inline bool image_range(const ResourceBinding& resource, std::uint32_t subresource, VkImageSubresourceRange& out) {
+inline bool image_range(const ResourceBinding& resource, std::uint32_t subresource, VkImageSubresourceRange& out,
+                        bool fold_dropped = false) {
     if (!resource.mip_levels || !resource.array_layers) return false;
     if (subresource == all_subresources) {
         out = {resource.aspects, 0, resource.mip_levels, 0, resource.array_layers};
         return true;
     }
-    const std::uint64_t per_plane = std::uint64_t(resource.mip_levels) * resource.array_layers;
+    const std::uint32_t d3d_mips = resource.mip_levels + resource.mip_drop;  // what the index counts to a layer
+    const std::uint64_t per_plane = std::uint64_t(d3d_mips) * resource.array_layers;
     const std::uint64_t plane = subresource / per_plane;
     if (plane >= (two_planes(resource) ? 2u : 1u)) return false;
     const auto within = static_cast<std::uint32_t>(subresource % per_plane);
     const VkImageAspectFlags aspect =
         two_planes(resource) ? (plane ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT) : resource.aspects;
-    out = {aspect, within % resource.mip_levels, 1, within / resource.mip_levels, 1};
+    std::uint32_t mip = within % d3d_mips;
+    if (mip < resource.mip_drop) {
+        if (!fold_dropped) return false;  // the image has no such level
+        mip = 0;
+    } else {
+        mip -= resource.mip_drop;
+    }
+    out = {aspect, mip, 1, within / d3d_mips, 1};
     return true;
 }
 
 // Decodes D3D12_BARRIER_SUBRESOURCE_RANGE.
 inline bool barrier_range(const ResourceBinding& resource, const BarrierSubresourceRange& range,
                           VkImageSubresourceRange& out) {
-    if (!range.mip_count) return image_range(resource, range.index_or_first_mip, out);
+    if (!range.mip_count) return image_range(resource, range.index_or_first_mip, out, true);
     const std::uint32_t planes = two_planes(resource) ? 2 : 1;
-    if (range.index_or_first_mip >= resource.mip_levels ||
-        range.mip_count > resource.mip_levels - range.index_or_first_mip)
+    const std::uint32_t d3d_mips = resource.mip_levels + resource.mip_drop;
+    if (range.index_or_first_mip >= d3d_mips || range.mip_count > d3d_mips - range.index_or_first_mip)
         return false;
+    // The levels this range names that the image has: dropped ones fold into the base level.
+    std::uint32_t first_mip = range.index_or_first_mip, mip_count = range.mip_count;
+    if (resource.mip_drop) {
+        const std::uint32_t last = first_mip + mip_count - 1;
+        const std::uint32_t from = first_mip >= resource.mip_drop ? first_mip - resource.mip_drop : 0;
+        const std::uint32_t to = last >= resource.mip_drop ? last - resource.mip_drop : 0;
+        first_mip = from;
+        mip_count = to - from + 1;
+    }
     if (range.first_layer >= resource.array_layers || !range.layer_count ||
         range.layer_count > resource.array_layers - range.first_layer)
         return false;
@@ -635,7 +657,7 @@ inline bool barrier_range(const ResourceBinding& resource, const BarrierSubresou
         for (std::uint32_t p = range.first_plane; p < range.first_plane + range.plane_count; ++p)
             aspects |= p ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
     }
-    out = {aspects, range.index_or_first_mip, range.mip_count, range.first_layer, range.layer_count};
+    out = {aspects, first_mip, mip_count, range.first_layer, range.layer_count};
     return true;
 }
 
@@ -2436,6 +2458,7 @@ inline ReplayResult prepare_resource_copy(Prepared& p) {
                                            blocks(dst.height, db) == blocks(src.height, sb);
     if (!dst.image || !src.image || !same_shape ||
         dst.depth != src.depth || dst.volume != src.volume || dst.mip_levels != src.mip_levels ||
+        dst.mip_drop != src.mip_drop ||
         dst.array_layers != src.array_layers || (dst.aspects != src.aspects && !depth_colour_pair(dst, src)) ||
         dst.samples != src.samples || dst.rgb96 != src.rgb96 ||
         block_format(dst.format, VK_IMAGE_ASPECT_COLOR_BIT).bytes != block_format(src.format, VK_IMAGE_ASPECT_COLOR_BIT).bytes)
@@ -3586,7 +3609,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (p.binding.image == VK_NULL_HANDLE) {
                 if (transition->subresource != 0 && transition->subresource != all_subresources)
                     return ReplayResult::invalid_subresource;
-            } else if (!image_range(p.binding, transition->subresource, p.range)) {
+            } else if (!image_range(p.binding, transition->subresource, p.range, true)) {
                 return ReplayResult::invalid_subresource;
             }
             const auto result = prepare_depth_uav(p, transition->before & d3d12_state::unordered_access,
@@ -3972,7 +3995,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 for (std::uint64_t sub = discard->first_subresource; sub < end; ++sub) {
                     const auto s = static_cast<std::uint32_t>(sub);
                     VkImageSubresourceRange range{};
-                    if (!image_range(p.binding, s, range)) return ReplayResult::invalid_subresource;
+                    if (!image_range(p.binding, s, range, true)) return ReplayResult::invalid_subresource;
                     if (!discard->partial) p.discards.push_back(range);
                 }
             }

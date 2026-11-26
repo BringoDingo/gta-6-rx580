@@ -108,8 +108,28 @@ struct Image {
     std::uint32_t samples = 1;        // a power of two
     Swizzle swizzle = identity_swizzle;
     float min_lod = 0.0f;             // the view's LOD clamp, 0..15 in steps of 1/256 (D3D12 ResourceMinLODClamp)
+    // Top mip levels the runtime left out of the Vulkan image to save GPU memory (Resource::mip_drop): first_mip,
+    // mip_count, resource_mips, width and height already count from the image's own base level (apply_mip_drop), and
+    // the T#'s LOD clamp, which counts the title's levels, is taken down by as much.
+    std::uint32_t mip_drop = 0;
     bool operator==(const Image&) const = default;
 };
+
+// The view a T# or an SRV names, on an image whose first `drop` levels were left out. The range moves down by `drop`
+// (levels that were dropped fold into the new base level), as do the extents and the resource's mip count.
+inline void apply_mip_drop(Image& image, std::uint32_t drop) {
+    if (!drop || image.mip_drop || image.samples > 1) return;
+    const std::uint32_t last = image.first_mip + image.mip_count - 1;
+    const std::uint32_t first = image.first_mip >= drop ? image.first_mip - drop : 0;
+    const std::uint32_t end = last >= drop ? last - drop : 0;
+    image.first_mip = first;
+    image.mip_count = end - first + 1;
+    image.resource_mips = image.resource_mips > drop ? image.resource_mips - drop : 1;
+    image.width = std::max(1u, image.width >> drop);
+    image.height = std::max(1u, image.height >> drop);
+    image.min_lod = std::max(0.0f, image.min_lod - float(drop));
+    image.mip_drop = drop;
+}
 
 // As ac_build_gfx10_texture_descriptor and ac_set_mutable_tex_desc_fields fill it:
 //   WORD0  BASE_ADDRESS = address >> 8
