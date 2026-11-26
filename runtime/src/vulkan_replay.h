@@ -3622,8 +3622,18 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         } else if (const auto* texture = std::get_if<TextureBarrier>(&command)) {
             if (!vk.pipeline_barrier2) return unsupported_at(__LINE__);
             if (!bind(texture->resource)) return unresolved_at(__LINE__);
-            if (!p.binding.image || !barrier_range(p.binding, texture->range, p.range))
+            if (!p.binding.image || !barrier_range(p.binding, texture->range, p.range)) {
+                static std::atomic<unsigned> refused{0};
+                if (refused.fetch_add(1) < 16)
+                    std::fprintf(stderr,
+                                 "[rt] replay: texture barrier refused: image %s, resource %ux%u mips %u (+%u dropped) layers %u, "
+                                 "range mip %u count %u layer %u count %u plane %u count %u\n",
+                                 p.binding.image ? "present" : "null", p.binding.width, p.binding.height,
+                                 p.binding.mip_levels, p.binding.mip_drop, p.binding.array_layers,
+                                 texture->range.index_or_first_mip, texture->range.mip_count, texture->range.first_layer,
+                                 texture->range.layer_count, texture->range.first_plane, texture->range.plane_count);
                 return ReplayResult::invalid_subresource;
+            }
             // In a queue-specific COMMON layout shaders can write a UAV then read the SRV or copy the
             // parent after only a global barrier. Bindless shaders need no per-resource bind command, so
             // there is no observable ownership transition at which to synchronize the two images.
