@@ -136,11 +136,6 @@ void run_atexit_handlers() {
 int __cdecl game_crt_atexit(AtexitFn fn) {
     return fn && register_atexit(fn) ? 0 : -1;
 }
-// UCRT: void _register_thread_local_exe_atexit_callback(_tls_callback_type): an EXE's CRT start registers its
-// thread-local destructor callback here, once per process. The host CRT keeps one such slot and aborts the process when
-// it is registered twice, which the host's own thread_local objects with destructors can already have done. The game's
-// callback is accepted and never run: its thread-local destructors only matter at thread exit.
-void __cdecl game_register_thread_local_exe_atexit_callback(void*) {}
 // msvcrt.dll (MinGW): int atexit(void (*)(void)) and _onexit_t _onexit(_onexit_t).
 int __cdecl game_msvcrt_atexit(AtexitFn fn) { return game_crt_atexit(fn); }
 OnexitFn __cdecl game_onexit(OnexitFn fn) {
@@ -527,8 +522,6 @@ using namespace rt::process;
      reinterpret_cast<void*>(&game_register_thread_local_exe_atexit_callback)}, \
     {dll, "_cexit", reinterpret_cast<void*>(&game_cexit)}, {dll, "_c_exit", reinterpret_cast<void*>(&game_c_exit)}, \
     {dll, "abort", reinterpret_cast<void*>(&game_abort)}, {dll, "__p___argc", reinterpret_cast<void*>(&game_p_argc)}, \
-    {dll, "_register_thread_local_exe_atexit_callback", \
-     reinterpret_cast<void*>(&game_register_thread_local_exe_atexit_callback)}, \
     {dll, "__p___argv", reinterpret_cast<void*>(&game_p_argv)}, \
     {dll, "__p___wargv", reinterpret_cast<void*>(&game_p_wargv)}, \
     {dll, "_configure_narrow_argv", reinterpret_cast<void*>(&game_configure_narrow_argv)}, \
