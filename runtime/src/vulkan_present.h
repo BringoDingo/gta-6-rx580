@@ -186,6 +186,9 @@ public:
             capture_ = true;  // provision TRANSFER_SRC and staging; disk-only copies follow the requested cadence
             if (const char* every = std::getenv("LEONIDA_CAPTURE_EVERY")) capture_every_ = std::max(1, std::atoi(every));
             if (const char* limit = std::getenv("LEONIDA_CAPTURE_LIMIT")) capture_limit_ = std::max(1, std::atoi(limit));
+            // LOCAL: LEONIDA_CAPTURE_AFTER=<n> starts capturing at presented frame n, so a long run's limit is not
+            // spent on its menus before the world.
+            if (const char* after = std::getenv("LEONIDA_CAPTURE_AFTER")) capture_after_ = std::max(0, std::atoi(after));
             std::fprintf(stderr, "[rt] present: capture on: every %d presented frame(s), at most %d, into %s\n",
                          capture_every_, capture_limit_, capture_dir_.c_str());
             // LOCAL DIAGNOSTIC: LEONIDA_CAPTURE_SOURCE=1 also reads back the presented source texture itself.
@@ -547,6 +550,7 @@ private:
         // The ordinal counts accepted presents, not submissions or deferred requests. Decide after
         // draining the previous disk sample and any acquire/recreate retry; an unshown attempt consumes no slot.
         const bool disk_sample = capture_to_disk_ && capture_written_ < capture_limit_ &&
+                                 presented_ >= std::uint64_t(capture_after_) &&
                                  presented_ % std::uint64_t(capture_every_) == 0;
         const bool inspect = splash_owner_ && capture_ptr_;
         // Merely allocating a temporary splash buffer does not require a copy. In particular, a minimized
@@ -1853,6 +1857,7 @@ private:
     std::string capture_dir_;
     int capture_every_ = 30;  // presented frames between files
     int capture_limit_ = 24;  // files at most
+    int capture_after_ = 0;   // the first presented frame that may be captured
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
 
