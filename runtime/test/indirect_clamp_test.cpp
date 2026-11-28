@@ -64,7 +64,8 @@ struct Env {
     // `count_value` bounding them when given. Reads the clamped scratch back once the queue is idle, and the
     // counters once that call's batch has been released, exactly as a completed submission does.
     bool run(std::uint32_t kind, std::uint32_t stride, std::uint32_t records, std::uint32_t words,
-             const std::uint32_t* values, const std::uint32_t* count_value, Clamped& out) {
+             const std::uint32_t* values, const std::uint32_t* count_value, Clamped& out,
+             std::uint32_t mesh_vertices_per_group = 0, std::uint32_t mesh_group_cap = 0) {
         std::memset(arguments_map, 0, size_t(argument_bytes));
         for (std::uint32_t r = 0; r < records; ++r)
             std::memcpy(static_cast<std::uint8_t*>(arguments_map) + r * stride, values + r * words, words * 4);
@@ -76,6 +77,8 @@ struct Env {
             leonida::ClampedIndirect job{};
             if (!batch->prepare(arguments, 0, count_value ? counts : VK_NULL_HANDLE, 0, kind, stride, records, job))
                 return false;
+            job.mesh_vertices_per_group = mesh_vertices_per_group;
+            job.mesh_group_cap = mesh_group_cap;
             const bool ok = device.run([&](VkCommandBuffer cb) {
                 clamp.emit(cb, job);
                 // The clamp's last barrier orders its writes before anything that follows, this copy included. The
@@ -328,6 +331,27 @@ int main() {
         const auto words = record(out, 0, 3);
         CHECK(words[0] == leonida::indirect_clamp_max_group_dimension && words[1] == 1 && words[2] == 1);
         CHECK(out.counters.records_clamped == 1);
+    }
+
+    // 7b. A mesh dispatch run as compute (kind 4): per record the dispatch {x, 1, 1} and the vertex draw that follows it,
+    //     {x * vertices per group, 1, 0, 0}; x is cut at the group cap (the mesh scratch's slots), and an unfilled record,
+    //     or one past the count, is all zeros (no groups, no vertices).
+    {
+        constexpr std::uint32_t kWords = 7, kPerGroup = 6, kCap = 10;
+        const std::uint32_t values[3 * 4] = {5, 3, 1, 20, 1, 1, 0, 1, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        Clamped out{};
+        CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, nullptr, out, kPerGroup, kCap));
+        CHECK(record(out, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0}));
+        CHECK(record(out, 1, kWords) == (std::vector<std::uint32_t>{kCap, 1, 1, kCap * kPerGroup, 1, 0, 0}));
+        // No groups (y and z stay 1, as for kind 3): a dispatch of nothing and a draw of no vertices.
+        CHECK(record(out, 2, kWords) == (std::vector<std::uint32_t>{0, 1, 1, 0, 0, 0, 0}));
+        CHECK(all_zero(record(out, 3, kWords)));
+        const std::uint32_t count = 1;
+        Clamped counted{};
+        CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, &count, counted, kPerGroup, kCap));
+        CHECK(counted.count == 1);
+        CHECK(record(counted, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0}));
+        CHECK(all_zero(record(counted, 1, kWords)));
     }
 
     // Unfilled slots leave the list budget available to a later valid record.

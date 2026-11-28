@@ -39,7 +39,7 @@ layout(push_constant) uniform Params {
     CountOut count_out;  // the clamped count word for a counted draw
     Stats stats;         // clamped records, bounded counts, over-budget records, zeroed records
     Stats list_budget;
-    uint kind;           // 0 draw, 1 draw indexed, 2 dispatch, 3 mesh dispatch (leonida::IndirectKind)
+    uint kind;           // 0 draw, 1 draw indexed, 2 dispatch, 3 mesh dispatch, 4 mesh dispatch run as compute (leonida::IndirectKind)
     uint stride_words;   // the D3D12 record stride in words
     uint records;        // records in this chunk
     uint first_record;   // the record index this chunk starts at
@@ -48,7 +48,7 @@ layout(push_constant) uniform Params {
     uint max_x;          // the device's maxComputeWorkGroupCount: a dispatch's x, y and z run up to these
     uint max_y;          // (three words, not a uvec3, whose 16-byte alignment would move it past the C++ struct)
     uint max_z;
-    uint reserved;
+    uint reserved;       // kind 4: vertices the vertex draw covers per thread group (mesh_max_primitives * 3)
 } p;
 
 // One ExecuteIndirect batch's limits. A record that asks for more runs empty instead of for seconds.
@@ -80,7 +80,8 @@ void main() {
     const uint local = gl_GlobalInvocationID.x;
     if (local >= p.records) return;
     const uint global = p.first_record + local;
-    const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : 3u;
+    const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : (p.kind == 4u ? 7u : 3u);
+    const uint in_words = p.kind <= 1u ? out_words : 3u;  // the D3D12 record's words that are read
     const uint out_base = local * out_words;
 
     const bool counted = (p.flags & 1u) != 0u;
@@ -102,15 +103,15 @@ void main() {
 
     const uint src = local * p.stride_words;
     bool unfilled = true;
-    for (uint i = 0u; i < out_words; ++i)
+    for (uint i = 0u; i < in_words; ++i)
         unfilled = unfilled && p.arguments.data[src + i] == 0xffffffffu;
-    if (unfilled || (p.kind == 3u && p.arguments.data[src] == 0xffffffffu)) {
+    if (unfilled || (p.kind >= 3u && p.arguments.data[src] == 0xffffffffu)) {
         for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = 0u;
         atomicAdd(p.stats.data[0], 1u);
         atomicAdd(p.stats.data[3], 1u);
         return;
     }
-    uint words[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint words[7] = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
     uint cost = 0u;
     uint clamped = 0u;
     if (p.kind <= 1u) {
@@ -134,7 +135,7 @@ void main() {
         const uint asked_x = p.arguments.data[src];
         const uint asked_y = p.arguments.data[src + 1u];
         const uint asked_z = p.arguments.data[src + 2u];
-        if (p.kind == 3u) {
+        if (p.kind >= 3u) {
             // Before the clamp: how many mesh records ask for more than one group in y or z, and the largest y and z
             // asked (stats words 8-11), which y = z = 1 below would cut.
             atomicAdd(p.stats.data[8], 1u);
@@ -144,13 +145,13 @@ void main() {
                 atomicMax(p.stats.data[11], asked_z);
             }
         }
-        const uvec3 limit = p.kind == 3u ? uvec3(max_mesh_dimension, 1u, 1u) : max(uvec3(p.max_x, p.max_y, p.max_z), uvec3(1u));
+        const uvec3 limit = p.kind >= 3u ? uvec3(max_mesh_dimension, 1u, 1u) : max(uvec3(p.max_x, p.max_y, p.max_z), uvec3(1u));
         uint x = min(asked_x, limit.x);
         uint y = min(asked_y, limit.y);
         uint z = min(asked_z, limit.z);
-        if (p.kind == 3u) { y = 1u; z = 1u; }
+        if (p.kind >= 3u) { y = 1u; z = 1u; }
         // A dispatch past the device's limit in some dimension, cut there (stats word 14).
-        const bool past_device = p.kind != 3u && (x != asked_x || y != asked_y || z != asked_z);
+        const bool past_device = p.kind < 3u && (x != asked_x || y != asked_y || z != asked_z);
         const uint groups = p.flags >> 1u;
         if (groups != 0u && x != 0u && y != 0u && z != 0u) {
             x = min(x, groups);
@@ -162,7 +163,7 @@ void main() {
             y = 0u;
             z = 0u;
         }
-        if (p.kind != 3u) {
+        if (p.kind < 3u) {
             // Dispatch records (stats words 12-15): those that run wider than 65 535 groups in x, the widest x that
             // runs, those cut at the device's limits (and still run), and all of them.
             atomicAdd(p.stats.data[15], 1u);
@@ -171,16 +172,25 @@ void main() {
             if (past_device && x != 0u) atomicAdd(p.stats.data[14], 1u);
         }
         clamped = x != asked_x || y != asked_y || z != asked_z ? 1u : 0u;
-        cost = x * y * z * (p.kind == 3u ? 128u : 64u);
+        cost = x * y * z * (p.kind >= 3u ? 128u : 64u);
         words[0] = x;
         words[1] = y;
         words[2] = z;
+        if (p.kind == 4u && x != 0u) {
+            // The vertex draw that follows the mesh pass: x groups of p.reserved vertices, one instance. A count past
+            // 2^24 vertices cuts the groups, as the draw kinds cut theirs.
+            const uint per_group = max(p.reserved, 1u);
+            x = min(x, max_vertices / per_group);
+            words[0] = x;
+            words[3] = x * per_group;
+            words[4] = 1u;
+        }
     }
 
     if (cost != 0u && !charge(cost)) {
         clamped = 1u;
         atomicAdd(p.stats.data[2], 1u);
-        words = uint[5](0u, 0u, 0u, 0u, 0u);
+        words = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
     }
     if (clamped != 0u) {
         atomicAdd(p.stats.data[0], 1u);

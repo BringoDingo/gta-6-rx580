@@ -1557,10 +1557,14 @@ struct PreparedDraw {
     // The draw is dropped at emit: its pipeline, a vertex buffer or its index buffer could not be resolved (see
     // skip_unresolved in prepare).
     bool skipped = false;
+    // An indirect mesh draw on a device without mesh shaders: the clamp pass (kind 4) writes a dispatch record and a draw
+    // record per D3D12 record, and each runs as the mesh compute pass then its vertex draw (the loop in emit_commands).
+    bool mesh_indirect = false;
 
     // Back to a new draw's state, keeping the vectors' storage.
     void reset() {
         skipped = false;
+        mesh_indirect = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
         compile = 0;
@@ -2765,7 +2769,14 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         // independently of the supplied maxDrawCount. On a device with a smaller limit an
         // arbitrary D3D12 count requires a GPU clamp pass; keep that case guarded for now.
         const bool counted = arg.count_buffer != 0;
-        const bool entry_available =
+        // No VK_EXT_mesh_shader: a mesh_compute pipeline (the mesh shader translated as compute, with its generated vertex
+        // shader) takes the indirect records through the clamp pass instead (kind 4) and runs them one at a time.
+        const GraphicsPipeline* mesh_pipeline = draw.mesh && vk.graphics_pipeline ? vk.graphics_pipeline(draw.pipeline) : nullptr;
+        const bool mesh_as_compute = mesh_pipeline && mesh_pipeline->mesh_compute && mesh_pipeline->mesh_max_primitives &&
+                                     mesh_pipeline->mesh_slot_bytes && vk.dispatch_indirect && vk.draw_indirect &&
+                                     leonida::indirect_clamp_enabled() && leonida::mesh_indirect_enabled();
+        if (mesh_as_compute) p.mesh_indirect = true;
+        const bool entry_available = mesh_as_compute ? true :
             draw.mesh ? (counted ? vk.draw_mesh_tasks_indirect_count != nullptr : vk.draw_mesh_tasks_indirect != nullptr)
             : counted ? (draw.indexed ? vk.draw_indexed_indirect_count : vk.draw_indirect_count) != nullptr
                       : (draw.indexed ? vk.draw_indexed_indirect : vk.draw_indirect) != nullptr;
@@ -2778,17 +2789,20 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         };
         // A mesh draw has no topology, first instance or index buffer; its records go through the clamp pass,
         // which bounds x and sets y = z = 1 (the console's mesh dispatch is one-dimensional), or it is not drawn.
-        if (draw.mesh && (!entry_available || !leonida::indirect_clamp_enabled())) return skip(indirect_stats::mesh);
+        if (draw.mesh && !mesh_as_compute && (!entry_available || !leonida::indirect_clamp_enabled()))
+            return skip(indirect_stats::mesh);
         static_assert(indirect_stats::topology_supported(topology_rect_list) &&
                       !indirect_stats::topology_supported(topology_quad_list));
         if (!draw.mesh && !indirect_stats::topology_supported(draw.topology)) return skip(indirect_stats::topology);
         if (!draw.mesh && !vk.draw_indirect_first_instance) return skip(indirect_stats::first_instance);
         if (!entry_available) return skip(indirect_stats::entry);
         if (draw.indexed && !vk.bind_robust_index_view) return skip(indirect_stats::robust_index);
-        if (arg.max_count > vk.max_draw_indirect_count) return skip(indirect_stats::count_limit);
-        if (!counted && arg.max_count > 1 && !vk.multi_draw_indirect) return skip(indirect_stats::multi_draw);
-        if (counted && !vk.draw_indirect_count_enabled) return skip(indirect_stats::count_feature);
-        if (counted && vk.max_draw_indirect_count != UINT32_MAX) return skip(indirect_stats::raw_count_limit);
+        // A mesh draw run as compute issues one plain indirect command per record, and the clamp pass zeroes the records past
+        // the count, so none of the count or multi-draw limits apply to it.
+        if (!mesh_as_compute && arg.max_count > vk.max_draw_indirect_count) return skip(indirect_stats::count_limit);
+        if (!mesh_as_compute && !counted && arg.max_count > 1 && !vk.multi_draw_indirect) return skip(indirect_stats::multi_draw);
+        if (!mesh_as_compute && counted && !vk.draw_indirect_count_enabled) return skip(indirect_stats::count_feature);
+        if (!mesh_as_compute && counted && vk.max_draw_indirect_count != UINT32_MAX) return skip(indirect_stats::raw_count_limit);
         const ResourceBinding* binding = resolve(arg.argument_buffer);
         if (!binding || !binding->buffer) return unresolved_at(__LINE__);
         // Both factors are uint32_t and the cast precedes multiplication; the last
@@ -4370,7 +4384,9 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 const ResourceBinding* count = arg.count_buffer ? resolve(arg.count_buffer) : nullptr;
                 const bool indexed = draw.state->indexed;
                 const bool mesh = draw.state->mesh;
+                const bool mesh_compute_indirect = mesh && prepared_draw.mesh_indirect;
                 const bool clamp_command_available =
+                    mesh_compute_indirect ? true :
                     mesh ? (arg.count_buffer ? vk.draw_mesh_tasks_indirect_count != nullptr
                                              : vk.draw_mesh_tasks_indirect != nullptr)
                     : arg.count_buffer
@@ -4382,7 +4398,8 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     vk.prepare_indirect_clamp(args_of->buffer, args_of->buffer_offset + arg.argument_offset,
                                               count ? count->buffer : VK_NULL_HANDLE,
                                               count ? count->buffer_offset + arg.count_offset : 0,
-                                              static_cast<std::uint32_t>(mesh      ? IndirectKind::dispatch_mesh
+                                              mesh_compute_indirect ? leonida::indirect_clamp_mesh_compute
+                                              : static_cast<std::uint32_t>(mesh      ? IndirectKind::dispatch_mesh
                                                                          : indexed ? IndirectKind::draw_indexed
                                                                                    : IndirectKind::draw),
                                               arg.stride, arg.max_count, p.indirect_clamp);
@@ -4391,6 +4408,15 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     // is the list's (one per command list, shared with the legacy ExecuteIndirect clamps above), and
                     // the prepared draw carries the clamped arguments too.
                     p.indirect_clamp.share_list_budget(indirect_list_budget);
+                    if (mesh_compute_indirect) {
+                        const GraphicsPipeline* mesh_graphics = prepared_draw.graphics;
+                        p.indirect_clamp.mesh_vertices_per_group = mesh_graphics ? mesh_graphics->mesh_max_primitives * 3u : 0u;
+                        p.indirect_clamp.mesh_group_cap = mesh_graphics && mesh_graphics->mesh_slot_bytes
+                            ? std::uint32_t(std::min<std::uint64_t>(
+                                  mesh_graphics->mesh_scratch_bytes / mesh_graphics->mesh_slot_bytes, 0xffffffffu)) : 0u;
+                        if (!p.indirect_clamp.mesh_vertices_per_group || !p.indirect_clamp.mesh_group_cap)
+                            prepared_draw.skipped = true;
+                    }
                     prepared_draw.indirect_buffer = p.indirect_clamp.buffer;
                     prepared_draw.indirect_offset = p.indirect_clamp.offset;
                     prepared_draw.indirect_count_buffer = p.indirect_clamp.count_buffer;
@@ -5617,8 +5643,40 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = graphics.code_base;
+            // An indirect mesh draw run as compute: one pass per D3D12 record (clamp kind 4: {x,1,1} then the vertex draw's
+            // {x * vertices per group, 1, 0, 0}). The scratch slots are shared, so each pass runs its mesh dispatch, then its
+            // draw, before the next one's dispatch. Records past the count are zeroed by the clamp: they run empty.
+            const bool mesh_indirect = d.mesh_indirect && draw->mesh && graphics.mesh_compute &&
+                                       p.indirect_clamp.buffer != VK_NULL_HANDLE;
+            std::uint32_t passes = 1;
+            constexpr VkDeviceSize clamped_record = leonida::indirect_clamp_record_size(leonida::indirect_clamp_mesh_compute);
+            if (mesh_indirect) {
+                passes = std::min(p.indirect_clamp.records, leonida::mesh_indirect_record_cap());
+                leonida::note_mesh_indirect(p.indirect_clamp.records, passes);
+            }
+            for (std::uint32_t pass = 0; pass < passes; ++pass) {
             std::uint32_t mesh_vertices = 0;  // a mesh draw run as compute: the vertices its draw covers
-            if (draw->mesh && graphics.mesh_compute) {
+            if (mesh_indirect) {
+                const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
+                if (!mesh_pass) break;  // the pass could not be built: every record is dropped
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                       VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
+                if (graphics.bindless_set) {
+                    const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, graphics.layout, 0, 1, &set0, 0,
+                                            nullptr);
+                }
+                if (graphics.tail_set)
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, graphics.layout, 1, 1,
+                                            &graphics.tail_set, 0, nullptr);
+                vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
+                                  graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
+                vk.dispatch_indirect(command_buffer, p.indirect_clamp.buffer, p.indirect_clamp.offset + pass * clamped_record);
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+            } else if (draw->mesh && graphics.mesh_compute) {
                 // DispatchMesh on a device without mesh shaders: the mesh shader, translated as compute, fills one slot
                 // of the scratch buffer per thread group; the draw below reads the slots back. Outside a rendering
                 // scope. The scratch buffer is reused by every mesh draw, so each pass waits for the previous draw's
@@ -5742,7 +5800,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
             }
-            if (draw->mesh && graphics.mesh_compute) {
+            if (mesh_indirect) {
+                // The vertex draw of this record: {x * vertices per group, 1, 0, 0}, the dispatch record's 12 bytes on.
+                vk.draw_indirect(command_buffer, p.indirect_clamp.buffer,
+                                 p.indirect_clamp.offset + pass * clamped_record + 3 * sizeof(std::uint32_t), 1,
+                                 std::uint32_t(clamped_record));
+                if (pass == 0) indirect_stats::note(indirect_stats::Event::emitted);
+                if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
+            } else if (draw->mesh && graphics.mesh_compute) {
                 if (mesh_vertices) vk.draw(command_buffer, mesh_vertices, 1, 0, 0);
                 if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
             } else if (raster.arguments) {
@@ -5816,6 +5881,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
             }
             vk.end_rendering(command_buffer);
+            }  // for pass
         }
     }
     // Predication does not carry over to the next command list.

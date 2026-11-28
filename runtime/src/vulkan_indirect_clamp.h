@@ -36,6 +36,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
@@ -59,6 +60,9 @@ inline constexpr std::uint32_t indirect_clamp_draw = 0;
 inline constexpr std::uint32_t indirect_clamp_draw_indexed = 1;
 inline constexpr std::uint32_t indirect_clamp_dispatch = 2;
 inline constexpr std::uint32_t indirect_clamp_mesh = 3;
+// A mesh dispatch the device runs as compute (no VK_EXT_mesh_shader): the same {x, 1, 1} records as kind 3, each followed by
+// the VkDrawIndirectCommand of the vertex draw that reads its slots, {x * vertices per group, 1, 0, 0} (7 words).
+inline constexpr std::uint32_t indirect_clamp_mesh_compute = 4;
 
 // What the pass bounds, as indirect_clamp.comp states them.
 inline constexpr std::uint32_t indirect_clamp_max_vertices = 1u << 24;
@@ -102,9 +106,43 @@ inline bool indirect_clamp_enabled() {
     return enabled;
 }
 
+// An indirect mesh draw on a device without VK_EXT_mesh_shader runs as compute, one pass (mesh dispatch, then vertex draw)
+// per D3D12 record. LEONIDA_MESH_INDIRECT=0 drops those draws, as before; LEONIDA_MESH_INDIRECT_RECORDS=<n> (default 1024)
+// is the most records of one ExecuteIndirect call that run: the rest are dropped, and the log says so.
+inline bool mesh_indirect_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("LEONIDA_MESH_INDIRECT");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+inline std::uint32_t mesh_indirect_record_cap() {
+    static const std::uint32_t cap = [] {
+        const char* v = std::getenv("LEONIDA_MESH_INDIRECT_RECORDS");
+        const long n = v ? std::atol(v) : 0;
+        return n > 0 ? std::uint32_t(n) : 1024u;
+    }();
+    return cap;
+}
+// The largest record count seen and the calls cut at the cap, logged when either grows by a power of two.
+inline void note_mesh_indirect(std::uint32_t records, std::uint32_t run) {
+    static std::atomic<std::uint32_t> largest{0};
+    static std::atomic<std::uint64_t> calls{0}, cut{0};
+    const std::uint64_t n = ++calls;
+    const std::uint64_t c = records > run ? ++cut : cut.load();
+    std::uint32_t seen = largest.load();
+    bool grew = false;
+    while (records > seen && !(grew = largest.compare_exchange_weak(seen, records))) {}
+    if ((n & (n - 1)) == 0 || grew || (records > run && (c & (c - 1)) == 0))
+        std::fprintf(stderr, "[rt] mesh indirect: %llu ExecuteIndirect call(s) run as compute; largest record count %u; %llu "
+                             "cut at LEONIDA_MESH_INDIRECT_RECORDS=%u\n",
+                     static_cast<unsigned long long>(n), std::max(records, seen), static_cast<unsigned long long>(c), run);
+}
+
 // The record size of each kind, as Vulkan's indirect commands define it and D3D12's argument structs match.
 inline constexpr std::uint32_t indirect_clamp_record_size(std::uint32_t kind) {
-    return kind == indirect_clamp_draw ? 4u * 4u : kind == indirect_clamp_draw_indexed ? 5u * 4u : 3u * 4u;
+    return kind == indirect_clamp_draw ? 4u * 4u : kind == indirect_clamp_draw_indexed ? 5u * 4u
+           : kind == indirect_clamp_mesh_compute ? 7u * 4u : 3u * 4u;
 }
 
 // Where a clamped ExecuteIndirect call's arguments are, and what its clamp pass needs to record it.
@@ -117,6 +155,10 @@ struct ClampedIndirect {
     std::uint32_t stride = 0;   // bytes per clamped record: 3, 4 or 5 words by kind
     std::uint32_t records = 0;  // max_command_count
     bool counted = false;
+    // Kind 4 (mesh as compute): the vertices the vertex draw covers per thread group, and the most groups one record may run
+    // (the mesh scratch's slots); set by the replay after prepare, read by emit.
+    std::uint32_t mesh_vertices_per_group = 0;
+    std::uint32_t mesh_group_cap = 0;
 
     // The clamp pass itself (emit_indirect_clamp).
     VkDeviceAddress arguments = 0;  // the application's first record
@@ -563,7 +605,9 @@ inline bool IndirectArgumentClamp::prepare(VkBuffer arguments, VkDeviceSize argu
                                            std::uint32_t max_count, Slot slot, ClampedIndirect& out) {
     out = {};
     const std::uint32_t record_size = indirect_clamp_record_size(kind);
-    if (kind > indirect_clamp_mesh || !arguments || !max_count || stride < record_size || stride % 4 ||
+    // The D3D12 records are 12 bytes whatever the kind (a mesh dispatch run as compute writes 28 bytes of them out).
+    const std::uint32_t source_size = kind == indirect_clamp_mesh_compute ? 3u * 4u : record_size;
+    if (kind > indirect_clamp_mesh_compute || !arguments || !max_count || stride < source_size || stride % 4 ||
         (argument_offset % 4) != 0 || (count && (count_offset % 4) != 0)) {
         fallback("an argument stride or offset this pass does not handle");
         return false;
@@ -648,7 +692,7 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
     const std::uint32_t index_limit = (UINT32_MAX - 4u) / std::max<std::uint32_t>(1u, job.stride_words);
     const VkDeviceSize chunk_limit = std::max<VkDeviceSize>(1, std::min(dispatch_limit, VkDeviceSize(index_limit)));
     const std::uint32_t tags = job.kind <= indirect_clamp_draw_indexed ? (job.kind == indirect_clamp_draw ? 4u : 5u)
-                                                                       : 3u;
+                               : job.kind == indirect_clamp_mesh_compute ? 7u : 3u;
     for (VkDeviceSize first = 0; first < job.max_records;) {
         const std::uint32_t records = std::uint32_t(std::min<VkDeviceSize>(chunk_limit, job.max_records - first));
         // Use local word offsets within each chunk. Only the count comparison needs the global record index.
@@ -663,12 +707,14 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
                                                   records,
                                                   std::uint32_t(first),
                                                   job.max_records,
-                                                  (job.kind == indirect_clamp_dispatch ? indirect_group_budget() << 1 : 0u) |
+                                                  (job.kind == indirect_clamp_dispatch ? indirect_group_budget() << 1
+                                                   : job.kind == indirect_clamp_mesh_compute
+                                                       ? std::min<std::uint32_t>(job.mesh_group_cap, 65535u) << 1 : 0u) |
                                                       (job.counted ? 1u : 0u),
                                                   indirect_clamp_dispatch_limit(limits_, 0),
                                                   indirect_clamp_dispatch_limit(limits_, 1),
                                                   indirect_clamp_dispatch_limit(limits_, 2),
-                                                  0u};
+                                                  job.mesh_vertices_per_group};
         push(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
         dispatch(cb, (records - 1u) / 64u + 1u, 1, 1);
         first += records;
