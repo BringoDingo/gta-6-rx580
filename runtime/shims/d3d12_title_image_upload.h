@@ -35,23 +35,25 @@ public:
         ready_ = VK_NULL_HANDLE;
     }
 
+    // Uploads the mips from `from` on; `tiled` then needs only mip_chain_bytes(layout, from) bytes.
     template<class Device>
     bool write(Device& d, leonida::ResourceId id, const leonida::ResourceBinding& image,
                const xg_xs::Texture& layout, const std::uint8_t* tiled, std::vector<std::uint64_t>& columns,
-               bool inspect, bool& nonzero) {
+               bool inspect, bool& nonzero, unsigned from = 0) {
         const auto block = leonida::copy_block_format(image, VK_IMAGE_ASPECT_COLOR_BIT);
         const auto mips = layout.layout.mips;
         const auto layers = layout.array;
         // An image that left its top `drop` levels out (ResourceBinding::mip_drop) is filled from the title's level
-        // `drop` on, into its own level 0 on.
+        // `drop` on, into its own level 0 on; `from` (the title's level) skips larger levels that are not there yet.
         const unsigned drop = image.mip_drop;
-        if (!block.bytes || block.bytes != layout.format.bytes || !mips || mips <= drop ||
+        const unsigned first = std::max(drop, from);
+        if (!block.bytes || block.bytes != layout.format.bytes || !mips || first >= mips ||
             mips - drop > image.mip_levels || !layers || layers > image.array_layers) return false;
 
         regions_.clear();
         VkDeviceSize bytes = 0;
         for (unsigned layer = 0; layer < layers; ++layer) {
-            for (unsigned level = drop; level < mips; ++level) {
+            for (unsigned level = first; level < mips; ++level) {
                 const auto& mip = layout.layout.plane[0].mips[level];
                 const unsigned target = level - drop;  // the image's own level
                 VkBufferImageCopy copy{};
@@ -85,7 +87,7 @@ public:
                                       [](std::uint8_t c) { return c != 0; });
         }
 
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips - drop, 0, layers};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, first - drop, mips - first, 0, layers};
         const auto result = d.context->write_staged_title_image(id, range, [&](const leonida::ReplayFunctions& replay,
                                                                                const leonida::LayoutPieces& pieces) {
             auto& vk = d.context->vk;
