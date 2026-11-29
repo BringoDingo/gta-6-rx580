@@ -192,6 +192,7 @@ private:
             for (std::uint32_t i = 0; i + 1 < p.used; ++i) {
                 if (!data[2 * i + 1] || !data[2 * (i + 1) + 1]) continue;
                 const std::uint64_t t0 = data[2 * i] & mask, t1 = data[2 * (i + 1)] & mask;
+                if (t1 < t0) continue;  // out of order (seen on AMD between overlapping work): not a duration
                 const Label& l = p.labels[i];
                 auto& t = totals_[Key{p.queue, l.kind, l.a, l.b}];
                 t.ns += double((t1 - t0) & mask) * fn_.period_ns;

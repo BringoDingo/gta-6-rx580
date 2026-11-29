@@ -17,6 +17,9 @@
 #include <thread>
 #include <string>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <unordered_set>
 #include <vector>
 
 namespace rt::d3d12 {
@@ -100,6 +103,28 @@ inline VkPipelineCreateFlags fast_pipeline_flags(bool compute) {
         return m;
     }();
     return (mask & (compute ? 2u : 1u)) ? VkPipelineCreateFlags(VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT) : 0;
+}
+
+// LOCAL FIX: LEONIDA_OPTIMIZE_COMPUTE=<file>, one library entry name a line (as LEONIDA_GPU_PROFILE prints them,
+// "library/lib_cs_01914"): those compute pipelines keep the driver's optimization under LEONIDA_FAST_PIPELINES. In run
+// gpu1 (RX 580) 40 unoptimized library programs took 96 % of the compute time of a world frame, 30-130 ms each.
+// The flag stays part of the journal key: precompile them with the same setting (gta6rt --precompile-pipelines
+// --names-file <file>) so the game finds them.
+inline bool optimize_compute(const std::string& name) {
+    static const std::unordered_set<std::string> names = [] {
+        std::unordered_set<std::string> out;
+        const char* path = std::getenv("LEONIDA_OPTIMIZE_COMPUTE");
+        if (!path || !*path) return out;
+        std::ifstream in(path);
+        for (std::string line; std::getline(in, line);) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\t' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) out.insert(line);
+        }
+        std::fprintf(stderr, "[rt] d3d12: LEONIDA_OPTIMIZE_COMPUTE: %zu compute programs keep driver optimization\n",
+                     out.size());
+        return out;
+    }();
+    return !names.empty() && names.count(name);
 }
 
 // Absolute monotonic timestamps let trace readers distinguish time in the ICD from time queued for the worker.

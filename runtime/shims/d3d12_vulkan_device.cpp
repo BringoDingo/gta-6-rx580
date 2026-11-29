@@ -12061,7 +12061,8 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
     leonida::apply_subgroup_request(subgroup, required_size, pipeline_info.stage);
     pipeline_info.layout = layout;
-    pipeline_info.flags |= fast_pipeline_flags(true);  // before the journal key, which hashes the flags
+    // Before the journal key, which hashes the flags. LEONIDA_OPTIMIZE_COMPUTE names the ones kept optimized.
+    if (!optimize_compute(entry->name)) pipeline_info.flags |= fast_pipeline_flags(true);
     const VkPipelineCache shared = device.pipeline_cache();
     auto& submits = device.context->submit_mutex();
 
