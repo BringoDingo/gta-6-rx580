@@ -70,6 +70,10 @@
     powershell -File too:  ... -Name x LEONIDA_PRESENT_PLANE1=0 "LEONIDA_PEEK=<rva>,<rva>".
     Applied after -SetEnv. KEY= removes the variable for this boot.
 
+.PARAMETER NoD3d12Trace
+    Leave out --trace-d3d12: no [d3d12-trace] line per API call (each takes a global lock and flushes the log; ~28k a
+    world frame). The digest then counts no PresentX; the "submit phases" lines still give frames/s.
+
 .PARAMETER NoCapture
     Do not set LEONIDA_CAPTURE.
 
@@ -120,6 +124,7 @@ param(
     [string]$Stacks = "",
     [hashtable]$SetEnv = @{},
     [switch]$NoCapture,
+    [switch]$NoD3d12Trace,
     [switch]$NoInput,
     [string[]]$ExtraArgs = @(),
     [switch]$FirstRunUi,
@@ -352,7 +357,7 @@ public static class LeonidaFinalPath {
 }
 
 $launchMode = if ($FirstRunUi) { "--first-run-ui" } else { "--run" }
-$gameArgs = @($launchMode, $Exe, "--game-dir", $GameDir, "--overlay", $Overlay, "--trace", $TraceFile, "--trace-d3d12") + $ExtraArgs
+$gameArgs = @($launchMode, $Exe, "--game-dir", $GameDir, "--overlay", $Overlay, "--trace", $TraceFile) + $(if ($NoD3d12Trace) { @() } else { @("--trace-d3d12") }) + $ExtraArgs
 $argLine = ($gameArgs | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join " "
 
 if (-not $DigestOnly) {
