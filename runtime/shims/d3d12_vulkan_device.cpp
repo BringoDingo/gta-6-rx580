@@ -385,6 +385,44 @@ void copy_run(std::uint8_t* to, const std::uint8_t* from, std::size_t bytes, boo
 // tracker may guard). So nothing that holds either lock, or a lock taken under them (title_page_aliases,
 // kernel_writes' pins, title_write_watch's record and journal), touches the process heap: their containers allocate
 // from leonida::host_heap, a heap of the runtime's own, and logging waits until the lock is released.
+// LOCAL DIAGNOSTIC: where ShadowPages::refresh and the write-back spend the submitting thread's time, summed over
+// every tracker (slot-133 shadows, title windows and the console heap's pages) and printed with the slot-133 lines.
+namespace walk_prof {
+enum Part { lock_wait, aliased, pins, ask, query, guard, loop, copy, write_back, heap_fix, count };
+inline const char* name(int p) {
+    static const char* names[] = {"lock-wait", "aliased", "pins", "GetWriteWatch", "VirtualQuery", "guard/unguard",
+                                  "walk-loop(all)", "copies", "write-back", "heap-fix"};
+    return names[p];
+}
+inline std::atomic<std::int64_t> ns[count];
+inline std::atomic<std::uint64_t> calls[count];
+inline std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+struct Scope {
+    int part;
+    std::int64_t start = now_ns();
+    explicit Scope(int p) : part(p) {}
+    ~Scope() {
+        ns[part].fetch_add(now_ns() - start, std::memory_order_relaxed);
+        calls[part].fetch_add(1, std::memory_order_relaxed);
+    }
+};
+inline std::string report(double submissions) {
+    std::string out;
+    char buf[96];
+    for (int p = 0; p < count; ++p) {
+        const std::int64_t t = ns[p].exchange(0, std::memory_order_relaxed);
+        const std::uint64_t n = calls[p].exchange(0, std::memory_order_relaxed);
+        std::snprintf(buf, sizeof buf, "%s%s %.3f ms (%.1f calls)", p ? ", " : "", name(p),
+                      double(t) / 1e6 / submissions, double(n) / submissions);
+        out += buf;
+    }
+    return out;
+}
+}  // namespace walk_prof
+
 class ShadowPages {
     template <class T>
     using Vector = leonida::host_heap::vector<T>;
@@ -644,7 +682,10 @@ public:
         const auto walk_start = std::chrono::steady_clock::now();
         pieces_ = {};
         copy_aliased_ = copy_aliased;
-        update_aliased();
+        {
+            const walk_prof::Scope timed(walk_prof::aliased);
+            update_aliased();
+        }
         jobs_.clear();
         zeroed_.clear();
         copy_bytes_ = {};
@@ -656,7 +697,11 @@ public:
             return getenv_s(&length, value, sizeof(value), "LEONIDA_SHADOW_FULL_WALK") == 0 && length > 1 &&
                    value[0] != '0';
         }();
-        AcquireSRWLockExclusive(&lock_);
+        {
+            const walk_prof::Scope timed(walk_prof::lock_wait);
+            AcquireSRWLockExclusive(&lock_);
+        }
+        const walk_prof::Scope loop_timed(walk_prof::loop);
         // Pages whose mapping, commitment or protection changed since the last walk are queried again (kRequery); the
         // rest keep what is known of them. A tracker that never walked, or whose changes the journal no longer holds,
         // walks everything.
@@ -676,14 +721,22 @@ public:
             for (std::uint8_t& s : state_) s &= ~kPinned;
             pinned_ = false;
         }
-        leonida::kernel_writes::for_each_pin(first_, last_, [&](std::uintptr_t from, std::uintptr_t to) {
-            for (std::uintptr_t p = from & ~(kPage - 1); p < to; p += kPage) state_[(p - first_) / kPage] |= kPinned;
-            pinned_ = true;
-        });
+        {
+            const walk_prof::Scope timed(walk_prof::pins);
+            leonida::kernel_writes::for_each_pin(first_, last_, [&](std::uintptr_t from, std::uintptr_t to) {
+                for (std::uintptr_t p = from & ~(kPage - 1); p < to; p += kPage) state_[(p - first_) / kPage] |= kPinned;
+                pinned_ = true;
+            });
+        }
         // The write-watched pages written since the last asking are no longer clean: asked before the walk, so a write
         // after this is in the next asking.
         refresh_asks_ = refresh_written_ = 0;
-        if (ask_written_locked()) cool();  // a block it guards again leaves the runs at the next refresh
+        bool asked_cool;
+        {
+            const walk_prof::Scope timed(walk_prof::ask);
+            asked_cool = ask_written_locked();
+        }
+        if (asked_cool) cool();  // a block it guards again leaves the runs at the next refresh
         for (std::uintptr_t at = first_; at < last_;) {
             const std::size_t i0 = (at - first_) / kPage;
             if (!cover_[i0]) {  // no copy reads it: left as the title set it
@@ -714,7 +767,12 @@ public:
             std::uintptr_t next = at + kPage;
             Kind kind = Kind::zero;
             ++queries;
-            if (VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region))) {
+            bool queried;
+            {
+                const walk_prof::Scope timed(walk_prof::query);
+                queried = VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) != 0;
+            }
+            if (queried) {
                 next = std::min(last_, reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize);
                 kind = classify(region);
             }
@@ -762,7 +820,7 @@ public:
                         add_job(i, j, streaming, Copy::write_watched);
                         break;
                     case Watch::guard:
-                        if (kind == Kind::writable)
+                        if (const walk_prof::Scope timed(walk_prof::guard); kind == Kind::writable)
                             guard_writable(i, j, region.Protect, streaming);
                         else
                             guard_read_only(i, j, streaming);
@@ -798,6 +856,7 @@ public:
         }();
         const auto copy_start = std::chrono::steady_clock::now();
         pieces_.walk_ms = std::chrono::duration<double, std::milli>(copy_start - walk_start).count();
+        const walk_prof::Scope copy_timed(walk_prof::copy);
         std::size_t copied = 0;
         for (const Job& job : jobs_) {
             if (keep_gpu_writes()) {  // only the pieces whose title bytes changed (src/shadow_keep.h)
@@ -3265,7 +3324,10 @@ struct DeviceState {
         if (!pages) return;
         const leonida::submit_phases::Scope timed(leonida::submit_phases::shadows);
         std::lock_guard lock(shadow_mutex);
-        write_back_titles();  // what the last submission wrote in the copies, before the forward copy below
+        {
+            const walk_prof::Scope timed(walk_prof::write_back);
+            write_back_titles();  // what the last submission wrote in the copies, before the forward copy below
+        }
         if (shadows.empty()) return;
         const auto start = clock::now();
         // LEONIDA_SHADOW_ALIAS_MS (0 by default: every submission): pages xmem maps at two addresses that a write
@@ -3339,6 +3401,8 @@ struct DeviceState {
                      double(shadow_pieces.joinable) / count, double(shadow_pieces.calls) / count,
                      double(shadow_pieces.gpu_calls) / count, shadow_pieces.walk_ms / count,
                      shadow_pieces.copy_ms / count);
+        std::fprintf(stderr, "[rt] d3d12: shadow walk parts a submission (all trackers): %s\n",
+                     walk_prof::report(count).c_str());
         shadow_pieces = {};
         shadow_copy_bytes = {};
         shadow_logged = shadow_submissions;
@@ -5568,6 +5632,7 @@ struct DeviceState {
         heap.fix_over = false;
         heap.fix_count = 0;
         heap.answering = true;
+        const walk_prof::Scope fix_timed(walk_prof::heap_fix);
         heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) { fix_console_slots(heap, offset, bytes); });
         heap.answers.clear();  // the changes below can release what an answer of the pass above named
         // Even an unchanged title slot may name a buffer released since the last submission: the slots the changes
