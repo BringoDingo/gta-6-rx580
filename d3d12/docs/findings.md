@@ -603,7 +603,7 @@ and 82.1 ms). "A/B" means the switch turned every 20 s inside one run (`LEONIDA_
 | What | How measured | Result |
 |---|---|---|
 | `LEONIDA_PLACED_UNDECLARED` (a copy at its place whose destination no flight declares is the title's own) | A/B, 8 phases | 73.9 ms median with it, 88.5 without; the submitting thread's wait for flights 2 to 4 ms a frame against 6 to 21. On by default. |
-| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. |
+| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since.) |
 | `LEONIDA_JOIN_PARTS` (8 against 1), with thin lists off | A/B, 11 phases | 112.3 against 114.0 ms: none. |
 | `LEONIDA_THIN=0` | one run | 117.1 ms at 9,500 draws, against 95 to 104 at 9,000 to 11,000 with thin lists. Worse; the launcher keeps them on. |
 | `LEONIDA_D3D12_BACKGROUND=0` (the driver's background shader work off) | one run | 118.6 ms at 7,200 draws against about 80. Worse: the card keeps the shaders' first versions. |
@@ -919,6 +919,17 @@ the card's own 55 ms.
   and its Alt, `CS_DefragHeap_Defrag`, `_RelocateAllocations`, `_PostDefrag`): they copy overlapping blocks of 1 KB a
   pass, and in 32-lane halves one half stores over what the other has not read yet (white blotches there from about
   130 s into a night walk; none with all six paired, through 174 s, RTX 5080).
+  The two particle programs are taken by it too now, named in the launcher's list: translated alone with their
+  reasons said (`leonida translate --warm`, `LEONIDA_WAVE_WHY=1`, a host of 32-lane waves), the exact LDS regions
+  refuse them (`ds_add_rtn_u32`, `ds_write2st64_b32` and a buffer atomic in their lane-branch regions), and the
+  paired form, never tried for them as they were not named, takes both (60 and 71 branches taken wave-wide). They
+  were dropped in every run since the first log here. In the game (run d66, a tour) no program of the title failed
+  to translate any more.
+- **Switching the submissions' own thread off while the title runs ends the title.** A tour with
+  `LEONIDA_AB=4,LEONIDA_ASYNC_SUBMIT` (run d67, to see whether the floor's one dark frame below follows the line)
+  went from the first phase (off, during loading) to the second (on) and at the end of that one, as it switched back
+  off, the title wrote through a null pointer in its own code, 43 s in. A whole run without the line is the way to
+  ask it: an A/B phase longer than the run, whose first is off.
 
 - **The decoration bake's uploads were the one submission waited for in play.** Lists run synchronously, counted by
   where they were run (diagnostics, `sync_callers`): on a tour only `draw.rs`'s bake pass, 0.17 to 0.22 a frame,
@@ -1020,7 +1031,9 @@ the card's own 55 ms.
   gap of elaboratecl/VIctory-AMD-4K c825a48): with 8 MiB the card's busy time -1.08 +-0.50 and -1.14 +-0.22 ms, the
   frame -0.73 +-0.56 and -0.27 +-0.30, so 8 MiB stays. The copies put back into title memory (`LEONIDA_COPY_BACK`,
   9,216 copies and 52 MB in a run of 8 minutes) cost the frame's median -0.33 +-0.50 and +0.34 +-0.25 ms, the
-  submitting thread +0.06 +-0.33 and +0.28 +-0.17: on.
+  submitting thread +0.06 +-0.33 and +0.28 +-0.17: on. And 16 parts against 8 (runs d49, 147 phases): the frame's
+  median -0.05 +-0.40 and +0.12 +-0.31 ms, the submitting thread -0.43 +-0.31 and -0.40 +-0.21; the frame does not
+  stand at that thread alone, so the launcher keeps 8.
 - **What a frame waits for, from a timeline of three frames standing (run d46, 50 ms a frame; the first start of a
   new translation, so the driver's background thread was still compiling, 39 ms a frame):** the card ran 27.5 ms a
   frame and stood 22.4 ms between submissions, behind a DirectStorage thread (7.6 ms of that idle chain), textures'
@@ -1029,13 +1042,73 @@ the card's own 55 ms.
   write faults of the guards (`a fault looked at`, the longest 9 ms). The runtime's own count agrees: 337 waits a
   frame for the guards' lock, 76 ms of all threads' time (run d43), the faults' waits ended by the submitting thread
   and the heap sync holding that lock. Renderer port #6 (`LEONIDA_PORT_GUARD`, the lock shared by faults, claims by
-  block) was measured only in 22 phases in an older state (no gain then): measured again by turns (runs d50).
+  block) was measured only in 22 phases in an older state (no gain then). In turns of 4 s standing (runs d50, 147
+  phases) with it: the frame's median -0.62 +-0.34 and -0.41 +-0.22 ms, the submitting thread -0.61 +-0.28 and -0.57
+  +-0.12, the card's busy time +0.53 +-0.26 and +0.52 +-0.10 (fed sooner); the launcher sets it now.
+- **The presents' pacing costs nothing.** The smoother holds a present on the submitting thread (11 ms a frame in
+  the timeline of run d51), but in turns of 4 s standing (`LEONIDA_PRESENT_SMOOTH`, runs d52, 144 phases) the frame's
+  median moved -0.14 +-0.42 and -0.33 +-0.34 ms, the card's busy time +0.29 +-0.24 and +0.04 +-0.25, the submitting
+  thread's work +0.16 +-0.26 and -0.01 +-0.24, while the median of the phases' jitter of the title's presents fell
+  from 8.7 ms to 6.6 and 7.5 (about 52 phases each way per run): it stays on. The same phases put the walls where
+  they stand: frames of 58 to 78 ms, the card busy 52 to 64 ms a frame, the submitting thread working 45 to 53.
+- **The frame is the submitting thread's work.** Standing on the launcher's settings (run d54, 300 s): 71.4 ms a
+  frame, the card 87 % busy, and the thread that prepares the title's submissions working 67 to 69 ms a frame with
+  some 21 submissions waiting in its line (63 a frame, 44 of them joined to the one before); the title's threads
+  waited 30 to 32 ms a frame at their presents for it. The eight list threads used 340 ms of processor a frame, over
+  half of the process's 560 ms of user time on the six cores.
+- **The list threads' own costs, cut by four switches, do not move the frame by turns.** Each is off unless set and
+  A/B-able: a per-thread cache of table entries' views checked by generation, and of placed views' shapes
+  (`LEONIDA_VIEW_CACHE`; ReZOnGithub/VIctory-lap 242d0c6); a view of a table read in place that the list brought up
+  to date is left so while the list's epoch stands (`LEONIDA_ENTRY_ONCE`; VIctory-lap 1d52e85; a view of an aliased
+  texture is gone through again, one whose staging was put off is not taken as ready); a placed texture found with
+  nothing the host writes in its memory is found so again without the table's lock while the table is unchanged
+  (`LEONIDA_ALIAS_QUICK`; VIctory-lap 242d0c6, here for the answers that find nothing); and tables made afresh known
+  by their heap and what they hold, not by where they lie in the title's heap, the title's own slots of each place
+  still made a table's (`LEONIDA_CONTENT_TABLES`; the content-addressed tables of crossducking/RAZDA4A-XEN's wave 15
+  notes, written anew). They do what they are for: 98.5 % of entries' views answered from the cache, 96 % of
+  entries read in place found brought up to date, 92 % of placed textures found empty without the lock, 3 % of the
+  fresh tables found again at another place. The sampled list threads (profile `list-d58`, all four on): bringing
+  views up to date 8.8 % of their samples (14.7 in the morning's profile), waits for contended locks 4.4 (8.0), the
+  threads idle 38.8 (35.0); their time 324 ms a frame against 340 (run d54, launcher's settings). By turns of 4 s
+  (run d56): the first run gave the frame's median -0.24 +-0.38, -1.59 +-0.39, -0.65 +-0.48 and -2.87 +-0.58 ms; the
+  second, its phases spoilt by a scan of logs on the PC until five of them were left out, +0.22 +-0.43, +0.50
+  +-0.43, +0.30 +-0.53, +0.49 +-0.67. Repeated on a quiet PC (runs d62, 70 and 77 phases): the view cache +0.16
+  +-0.31 and +0.10 +-0.25, the entries' memo -0.70 +-0.31 and -0.55 +-0.27, the placed textures' answers +0.16 +-0.38
+  and -0.36 +-0.31, the tables by what they hold -1.19 +-0.50 and +1.25 +-0.45 (the card's busy time -0.63 and
+  +1.98: two runs that say opposite things). The frame waits for the submitting thread and the card more than for
+  these threads (as VIctory-lap found, 1d52e85). So the entries' memo, the one gain in all three clean runs, is on
+  now (`LEONIDA_ENTRY_ONCE=0`: off); a tour with all four on (run d60) flagged the same kinds of frames as one
+  without (the deck below, the camera's cuts); the other three stay off.
+- **What the submitting thread does** (profile `submit-d61`, 11,540 samples, standing): 28 % waits; refreshes of
+  copies by span, shared with three helpers, 14 %; copies brought up to date (`Shadow::update`) 9 %; the write
+  watch asked 7 % (the kernel's own walk 6 %); the title's bytes under flights' writes 7 % (`merge_under_writes`);
+  the presents' planes 5.5 %; closing host lists 5 %, 3.6 of it the empty lists given to the title's lists at
+  their submission, which the title's next call resets. Those are now reset and closed by the thread that recycles
+  run lists (`LEONIDA_CLOSED_AHEAD`, on; `=0`: closed by the line's thread, as before). By turns of 4 s with a list
+  keeping its dynamic slots' resources once (`LEONIDA_KEEP_BY_LIST`, VIctory-lap 1641cb6; `keep_ref` was 5.4 % of the
+  list threads' samples), runs d65: the frame's median -1.33 +-0.58 and -0.44 +-0.25 ms for the closed lists,
+  -1.33 +-0.58 and -0.51 +-0.25 for the keeping (the submitting thread -0.51 +-0.28 and -0.53 +-0.15); both on.
+  The list ahead of each frame
+  (its passes over the heap's views, 8 to 10 ms) held the line 0.1 to 0.6 ms a frame in a plain run and 5 to 9 ms
+  in the sampled ones: the sampling's own.
+- **The card's time is the title's programs.** Of a timing run's heaviest commands (run d39) the title's programs are
+  47.2 ms a frame and ours 4.6 (the batches' clamp 2.6, the aliased views' copies 1.6). So the translated programs'
+  own cost is what the card's half of the frame waits for. Two exact rewrites from trustno1-coder/VIctory-NVIDIA
+  d08360e3 (mizzied) make many of them shorter: a float maximum or minimum with a constant that is not a zero leaves
+  out the test for two zeros (`LEONIDA_MINMAX_NONZERO`), and the median of a value and two normal constants is a
+  clamp (`LEONIDA_MED3_CLAMP`); both on, the program stores the same bits (test
+  `float_max_min_and_med3_with_constants_store_the_same_bits_rewritten`, on the card and on WARP over signed zeros,
+  denormals, NaNs and infinities).
 - **Open: a sunlit floor the camera turns onto is black for one frame.** In the standard tour (run d38, frames
   4030 and 4062, the turn back past the house's corner) the deck as it comes out from behind the wall is drawn
   black in the first frame it shows and lit in the next; framescan finds 9 such dips in that tour's 636 frames
   (the other flagged frames are motion). Not the light stand-in (it averages the frame before over cells, so it is
   not black where the frame around is lit): more likely a temporal pass keeping the wall's shadow on the newly
-  shown pixels. Being looked at with every target of the frames around it saved (`LEONIDA_DUMP_TARGETS`).
+  shown pixels. Ruled out with every screen-sized target of 23 frames of the turn saved (`LEONIDA_DUMP_TARGETS`,
+  `LEONIDA_DUMP_SIZE=2560x1440`, run d48, the turn key held while each frame was saved): the motion vectors
+  (R16G16_FLOAT, smooth over the turn, the player apart), and an R8 mask of the view past the railing that dips to
+  half in one frame, which is the title's own frame parity (255 and 127 in turn, every frame). Frames saved seconds
+  apart did not show the black floor itself: what takes it needs frames in time.
 - **A list's prelude no longer uploads a texture from title memory over another list's host write**
   (`LEONIDA_UPLOAD_GUARD`, trustno1 e530c003, aventureroestelar-source: a face in noise or black for a whole scene,
   about one launch in three there). Written down from a reviewed spec: the write is noted at the writing list's

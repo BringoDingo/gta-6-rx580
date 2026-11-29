@@ -2056,6 +2056,70 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Whether what a dynamic slot shows is kept by the list that took the slot, not by the slot. A dynamic slot is a
+/// list's from when its tables take it until the list's submissions have run (`crate::list::recycle` gives it back,
+/// then resets the host list), and a list keeps what it is told to until its reset. Each slot kept its resource
+/// itself instead: its lock, a reference taken and the old one retired, for every slot of every table made afresh
+/// (`keep_ref` 5.4 % of the list threads' samples under `make_listed`, profile `list-d58`, 2026-11-29). A list sees
+/// the same few resources in most of its slots; it keeps each once ([`HostList::keep_once`]). Only while a list binds
+/// on the thread ([`keeping`]). From ReZOnGithub/VIctory-lap (GPL-3.0-or-later), its KEEP_BY_LIST (1641cb6). On since
+/// 2026-11-29: by turns of 4 s standing (runs d65) the frame's median -1.33 +-0.58 and -0.51 +-0.25 ms, the submitting
+/// thread -0.51 +-0.28 and -0.53 +-0.15, 500 million slots a run kept so by 31 million keeps; a tour with it on (run
+/// d66). `LEONIDA_KEEP_BY_LIST=0`: each slot keeps its own, as before; by turns under A/B (a slot keeps what it showed
+/// during a phase without it until it is made again without it).
+#[cfg(windows)]
+fn keep_by_list() -> bool {
+    crate::toggled!("LEONIDA_KEEP_BY_LIST")
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The list that binds on this thread now ([`keeping`]); null: none.
+    static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The resources this thread had a list keep: (the list, its resets), their addresses.
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    static KEEP_BY_LIST_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// While it lives, dynamic slots made on this thread have what they show kept by its list ([`keep_by_list`]).
+#[cfg(windows)]
+pub(crate) struct Keeping(*const crate::host::HostList);
+
+/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots.
+#[cfg(windows)]
+pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+    Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+}
+
+#[cfg(windows)]
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPER.set(self.0);
+    }
+}
+
+/// Dynamic slots whose resource their list keeps ([`keep_by_list`]) since the start: all, and those that were the
+/// list's first of it (added 1,024 at a time per thread).
+#[cfg(windows)]
+pub(crate) static KEEP_BY_LIST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn keep_by_list_counted(first: bool) {
+    KEEP_BY_LIST_LOCAL.with(|local| {
+        let (mut all, mut firsts) = local.get();
+        all += 1;
+        firsts += u32::from(first);
+        if all >= 1024 {
+            use std::sync::atomic::Ordering::Relaxed;
+            KEEP_BY_LIST[0].fetch_add(u64::from(all), Relaxed);
+            KEEP_BY_LIST[1].fetch_add(u64::from(firsts), Relaxed);
+            (all, firsts) = (0, 0);
+        }
+        local.set((all, firsts));
+    });
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `LEONIDA_DYNAMIC_SLOTS`
@@ -3785,6 +3849,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if self.kept_by_list(index, resource.as_ref()) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3809,6 +3876,9 @@ impl HostHeap {
     /// one already, which is most of a list's view slots: two atomic changes of a count that every
     /// recording thread changes, 4 % of the list threads' samples with `keep` itself, 2026-11-29.)
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if self.kept_by_list(index, resource) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3823,6 +3893,36 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// With [`keep_by_list`]: a dynamic slot made while a list binds on this thread ([`keeping`]) has what it shows
+    /// kept by that list, once for all of the list's slots that show it. Whether that was done.
+    fn kept_by_list(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        if index < self.count || index >= self.count + self.dynamic || !keep_by_list() {
+            return false;
+        }
+        let list = KEEPER.get();
+        if list.is_null() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed while its guard lives, on this thread; the guard takes
+            // it back.
+            let list = unsafe { &*list };
+            // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
+            // keeps it keeps until its next reset.
+            let key = (std::ptr::from_ref(list) as usize, list.resets());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            keep_by_list_counted(fresh && list.keep_once(resource));
+        }
+        true
     }
 
     /// For the memory lines (`crate::census::log_slots`): every buffer and

@@ -173,7 +173,11 @@ impl<'a> Lower<'a> {
             if let Some(value) = value {
                 let old = match (new, rmw) {
                     (Some(new), _) => Some(self.s.m.cmpxchg(self.cur, ptr, value, new)),
-                    (None, Some(op)) => Some(self.s.m.atomic(self.cur, op, ptr, value)),
+                    // (a subtract is a compare-exchange loop: `Lower::lds_subtrahend`)
+                    (None, Some(op)) => Some(match self.lds_subtrahend(op, value) {
+                        Some(x) => self.lds_int_sub(ptr, x),
+                        None => self.s.m.atomic(self.cur, op, ptr, value),
+                    }),
                     (None, None) => {
                         self.s.m.store(self.cur, ptr, value);
                         None

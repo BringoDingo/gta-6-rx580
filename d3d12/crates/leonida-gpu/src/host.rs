@@ -1628,6 +1628,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// How often the list was reset: what it keeps ([`HostList::keep_once`]) is kept until the next.
+    resets: std::sync::atomic::AtomicU64,
     /// Leonida: the number of the copy of the picture without the interface the list recorded
     /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
     hudless: std::sync::atomic::AtomicU64,
@@ -1726,17 +1728,13 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 "#;
 const PLANE_STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
 }
 "#;
 const PLANE_FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return twin.Load(int4(int2(p.xy), 0, 0));
 }
@@ -1846,10 +1844,28 @@ impl PlanePass {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         };
-        // SAFETY: the root signature is inside the pixel shader; the
-        // description points at live data and never releases its pointer.
+        // Wine's HLSL compiler leaves RootSignature attributes out of the bytecode.
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let parameter = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        // SAFETY: the range, root signature and bytecode live through the calls.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let root = plane_root_signature(device, &parameter)?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
@@ -1879,6 +1895,34 @@ impl PlanePass {
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
+    }
+}
+
+/// Serializes the single root parameter used by the plane pass or its test draw.
+///
+/// # Safety
+/// Any descriptor ranges referenced by the parameter must live through this call.
+pub(crate) unsafe fn plane_root_signature(
+    device: &ID3D12Device,
+    parameter: &D3D12_ROOT_PARAMETER1,
+) -> windows::core::Result<ID3D12RootSignature> {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: parameter,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob = None;
+    // SAFETY: the description borrows the live parameter and its ranges.
+    unsafe {
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
     }
 }
 
@@ -3296,6 +3340,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The resources [`HostList::keep_once`] kept, by address (the standard hash: COM objects' addresses are spread
+    /// badly by [`AddressHash`]).
+    kept_once: std::collections::HashSet<usize>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3862,7 +3909,7 @@ mod sync_callers {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
@@ -5755,6 +5802,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 gbuffer: Mutex::new(None),
                 gate: std::sync::atomic::AtomicU64::new(0),
@@ -8297,6 +8345,15 @@ impl HostList {
         }
     }
 
+    /// Closes a list nothing was recorded into since its [`HostList::reset`] (`crate::list`'s pool of closed
+    /// lists): the host's `Close` alone, as what [`HostList::close`] does first has nothing to do in it.
+    pub(crate) fn close_empty(&self) {
+        // SAFETY: our list, open and empty.
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!("an empty host command list did not close ({e})"));
+        }
+    }
+
     /// `work` finds, on a thread of ours, refreshes that belong at this
     /// place among the list's steps; they are there when the list is closed.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
@@ -8323,6 +8380,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -9419,6 +9477,22 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many times (what its dynamic descriptor slots
+    /// show, `crate::descriptor::host::keep_by_list`): kept the first time. Whether this was the first.
+    /// How often the list was reset (what [`HostList::keep_once`] kept stays kept until this moves).
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred.kept.push(windows::core::IUnknown::from(resource.clone()));
+        true
     }
 
     /// Leonida: the list recorded copy `id` of the picture without the interface (`crate::fg`).
@@ -12379,6 +12453,27 @@ impl Meter {
                 crate::descriptor::host::QUEUE_SPARED[2].load(Ordering::Relaxed)
             );
             tracing::info!(
+                "views of table entries this thread had read (LEONIDA_VIEW_CACHE), since the start: {} answered so, {} read \
+                 under the lock; entries of tables read in place found brought up to date in their list \
+                 (LEONIDA_ENTRY_ONCE): {} of {}; placed textures found again with nothing in their memory \
+                 (LEONIDA_ALIAS_QUICK): {} of {}; tables made afresh found again by what they hold \
+                 (LEONIDA_CONTENT_TABLES): {} at their place, {} at another; host lists given to the title's lists \
+                 at their submission closed already (LEONIDA_CLOSED_AHEAD): {}, closed by the line's thread: {}; \
+                 dynamic slots whose resource their list keeps (LEONIDA_KEEP_BY_LIST): {}, {} of them its first",
+                crate::descriptor::VIEW_CACHE_COUNTS[0].load(Ordering::Relaxed),
+                crate::descriptor::VIEW_CACHE_COUNTS[1].load(Ordering::Relaxed),
+                crate::draw::ENTRY_ONCE[1].load(Ordering::Relaxed),
+                crate::draw::ENTRY_ONCE[0].load(Ordering::Relaxed) + crate::draw::ENTRY_ONCE[1].load(Ordering::Relaxed),
+                crate::resource::ALIAS_QUICK[0].load(Ordering::Relaxed),
+                crate::resource::ALIAS_QUICK[0].load(Ordering::Relaxed) + crate::resource::ALIAS_QUICK[1].load(Ordering::Relaxed),
+                crate::draw::CONTENT_TABLES[0].load(Ordering::Relaxed),
+                crate::draw::CONTENT_TABLES[1].load(Ordering::Relaxed),
+                crate::list::CLOSED_TAKEN[0].load(Ordering::Relaxed),
+                crate::list::CLOSED_TAKEN[1].load(Ordering::Relaxed),
+                crate::descriptor::host::KEEP_BY_LIST[0].load(Ordering::Relaxed),
+                crate::descriptor::host::KEEP_BY_LIST[1].load(Ordering::Relaxed)
+            );
+            tracing::info!(
                 "slots of textures made while lists sent before them ran, shown once those had run (LEONIDA_SHOW_NEW_LATER={}), since the start: {}",
                 u8::from(crate::descriptor::host::show_new_later()),
                 crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
@@ -12633,6 +12728,8 @@ impl Host {
         if (p.width, p.height, p.format) != (placed.width, placed.height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Leonida: FSR 3 frame generation's context goes with the buffers (made again at the next upscale).
+            crate::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -12890,6 +12987,18 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Leonida: FSR 3 frame generation's prepare dispatch and configuration for this present (crate::fsr),
+            // last on the list before `Present`. Series S's base plane is the colour without the interface.
+            let hudless = (composed && whole).then_some((texture, state_u32));
+            crate::fsr::before_present(
+                &self.device,
+                &p.swap_chain,
+                list,
+                [placed.width, placed.height],
+                format,
+                hudless,
+                &|t: &ID3D12Resource| copy.keep(t),
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -12997,9 +13106,14 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Leonida: with `LEONIDA_FSR_FRAMEGEN=1` (and no Streamline swap chain), FidelityFX's frame interpolation
+            // swap chain (crate::fsr); as before if it cannot be made.
+            let swap_chain = match crate::fsr::swap_chain(&factory, &self.queue, hwnd, &desc) {
+                Some(swap_chain) => swap_chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

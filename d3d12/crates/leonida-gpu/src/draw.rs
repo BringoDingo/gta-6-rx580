@@ -1097,6 +1097,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The views of tables read in place that this list brought up to date for a shader that reads them, by a hash
+    /// of the record's words, the tested depth target and the side ([`entry_once`]): the list's epoch then, whether
+    /// the view was of that depth target, and whether it showed an aliased texture.
+    entry_ready: std::collections::HashMap<u64, (u64, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap number
     /// (`HostHeap::id`: a heap made at the same address is another),
     /// first, count; given back when the list has run, is reset or released.
@@ -1242,6 +1246,7 @@ impl State {
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
         self.fresh_tables.clear();
+        self.entry_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1345,6 +1350,7 @@ impl State {
             _root_uav_slots: std::mem::take(&mut self.root_uav_slots),
         };
         self.fresh_tables.clear();
+        self.entry_ready.clear();
         self.recording = 0;
         self.tables_gone = true;
         Some(held)
@@ -2393,7 +2399,7 @@ impl State {
         // (`crate::fg::gbuffer`). The pass is the one with four or more targets, one of them two 16-bit floats
         // (DXGI format 34), and a depth target of that size.
         const VELOCITY: u32 = 34;
-        if crate::fg::active() && views.len() >= 4 && self.depth != 0 {
+        if crate::fg::collecting() && views.len() >= 4 && self.depth != 0 {
             let velocity = (0..views.len().min(8)).find(|&i| formats[i] == VELOCITY && titles[i] != 0);
             if let (Some(i), Some((depth, _))) = (velocity, dsv.as_ref())
                 && let Some(motion) = views[i].0
@@ -2795,6 +2801,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // What the dynamic slots made from here on show is this list's to keep
+        // (`crate::descriptor::host::keep_by_list`).
+        let _keeping = crate::descriptor::host::keeping(list);
         let l = &list.list;
         // What is drawn or dispatched with it may write through unordered
         // access: the title's next wait for shader writes is one
@@ -5099,8 +5108,8 @@ impl State {
     }
 
     /// (False if the entry's view was not gone through: no table, heap or view of it.)
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -5113,7 +5122,51 @@ impl State {
         let mirrored = host.mirror(index, handle, true);
         let went = mirrored.is_some();
         if let Some(view) = mirrored {
-            readable(list, u.kind, &view);
+            // What the view shows this list brought up to date for a shader that reads it, and nothing changed in
+            // the list since: not again ([`entry_once`]). The host slot is made either way (`mirror` above).
+            let key = (u.kind == ResourceType::Srv && ready_once() && entry_once())
+                .then(|| crate::descriptor::record_at(handle))
+                .flatten()
+                .map(|words| {
+                    let tested = TESTED_DEPTH.get().0 as u64;
+                    let mut h = RecordHash::default();
+                    h.add(words);
+                    h.add([tested as u32, (tested >> 32) as u32, u32::from(compute)]);
+                    h.0
+                });
+            let known = key
+                .and_then(|key| self.entry_ready.get(&key).copied())
+                .filter(|&(epoch, _, aliased)| epoch == list.epoch() && !(aliased && list_alias_exact()));
+            if key.is_some() {
+                entry_once_counted(known.is_some());
+            }
+            match (key, known) {
+                (_, Some((_, depth, _))) => {
+                    if depth {
+                        let tested = TESTED_DEPTH.get();
+                        TESTED_DEPTH.set((tested.0, true));
+                    }
+                }
+                (Some(key), None) => {
+                    let before = TESTED_DEPTH.get();
+                    let _ = crate::residency::take_staging_deferred();
+                    TESTED_DEPTH.set((before.0, false));
+                    let aliased = readable(list, u.kind, &view);
+                    let depth = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((before.0, before.1 || depth));
+                    // (A texture whose staging was put off is not up to date yet: as the views of tables made
+                    // afresh, `Listed::ready`.)
+                    if !crate::residency::take_staging_deferred() {
+                        if self.entry_ready.len() >= 16384 {
+                            self.entry_ready.clear();
+                        }
+                        self.entry_ready.insert(key, (list.epoch(), depth, aliased));
+                    }
+                }
+                (None, None) => {
+                    readable(list, u.kind, &view);
+                }
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -5288,7 +5341,9 @@ impl State {
                 self.views_untold |= untold;
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
+            // table's address (tagged: a heap object is aligned, a table is on 32 bytes).
+            let content = content_tables();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -5301,12 +5356,26 @@ impl State {
                         h.add([u32::MAX, slot.into(), k]);
                     }
                 }
-                (table, n, h.0)
+                (if content { std::ptr::from_ref(heap) as u64 | 1 } else { table }, n, h.0)
             };
+            // The title's own slots of this table.
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
+                // The same table at another place of the title's heap ([`content_tables`]): its own slots there
+                // are a table's as well, as those of the place it was made for were made so below.
+                if content {
+                    let elsewhere = known.title != title_first;
+                    content_counted(elsewhere);
+                    if elsewhere {
+                        known.title = title_first;
+                        if let Some(title) = title_first {
+                            title_slots_tabled(list, host, group, &selected, table, title, n);
+                        }
+                    }
+                }
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
@@ -5381,12 +5450,11 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), aliased: false, title: title_first });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -6931,6 +6999,76 @@ struct FreshTable {
     /// Whether an entry a reader had brought up to date showed an aliased
     /// texture ([`list_alias_exact`]): such a table is never left as it is.
     aliased: bool,
+    /// The first of the title's own slots of the table that were made a table's last ([`content_tables`]).
+    title: Option<u32>,
+}
+
+/// Whether tables made afresh are known by their heap and what they hold, not by where they lie in the title's heap.
+/// The title has a draw's tables at new places in its heap every time, holding the same few views: each was made
+/// afresh again in the list, its slots taken, its descriptors copied and its views brought up to date. Known by what
+/// they hold, the slots made for the first are bound for the others in the list, and the title's own slots of each
+/// place are still made a table's, out of the queue of textures picked by index, and the textures read made in place
+/// ([`title_slots_tabled`]). From crossducking/RAZDA4A-XEN (GPL-3.0), its content-addressed tables (wave 15's notes:
+/// the tables' mirroring 24.8 ms a frame to 4.4-10.6); written here anew. Off unless `LEONIDA_CONTENT_TABLES=1`; by
+/// turns under A/B.
+fn content_tables() -> bool {
+    crate::asked!("LEONIDA_CONTENT_TABLES")
+}
+
+/// Tables made afresh found again by what they hold ([`content_tables`]): at the same place, at another, since the
+/// start (added 256 at a time per thread).
+pub(crate) static CONTENT_TABLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn content_counted(elsewhere: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|local| {
+        let (mut same, mut other) = local.get();
+        if elsewhere {
+            other += 1;
+        } else {
+            same += 1;
+        }
+        if same + other >= 256 {
+            CONTENT_TABLES[0].fetch_add(u64::from(same), Ordering::Relaxed);
+            CONTENT_TABLES[1].fetch_add(u64::from(other), Ordering::Relaxed);
+            (same, other) = (0, 0);
+        }
+        local.set((same, other));
+    });
+}
+
+/// A table made afresh for another place of the title's heap, read at `table` ([`content_tables`]): the title's own
+/// slots there, from `title` on, are made a table's as [`State::tables`] makes those of the place it is made for: all
+/// of them (of a big one only those the shader names), and those of textures out of the queue of textures picked by
+/// index, made in place after the list if the draw reads them.
+fn title_slots_tabled(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    group: &TableGroup,
+    selected: &[u32],
+    table: u64,
+    title: u32,
+    n: u32,
+) {
+    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+        host.slot_tabled(title + k);
+    }
+    for k in 0..n {
+        let handle = table + u64::from(k) * 32;
+        let Some(view) = crate::descriptor::view(handle) else {
+            continue;
+        };
+        if !crate::descriptor::host::is_texture_view(&view) {
+            continue;
+        }
+        let kind = group.entry(k).map(|u| u.kind).or_else(|| selected.binary_search(&k).ok().and_then(|_| view_kind(&view)));
+        host.texture_slot_tabled(title + k, kind.is_some());
+        if kind.is_some() {
+            host.mirror_after(list, title + k, handle);
+        }
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -6938,6 +7076,44 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("LEONIDA_READY_ONCE")
+}
+
+/// Whether a view of a table read in place that the list brought up to date already, for a shader that reads it,
+/// is left at that while nothing in the list changes, as the views of tables made afresh are ([`ready_once`],
+/// `Listed::ready`). The title has a draw's tables at new addresses each time, so every entry of every table it
+/// reads in place looked up its buffer's copy, its texture's host copy and state again at every draw (`readable`
+/// 15 % of the list threads' samples, profile `listdrs`, 2026-11-29). A view of an aliased texture is gone through
+/// again ([`list_alias_exact`]), and one whose staging was put off is not taken as up to date. From
+/// ReZOnGithub/VIctory-lap (GPL-3.0-or-later), its ENTRY_ONCE (1d52e85). On since 2026-11-29: by turns of 4 s
+/// standing (runs d56 and d62, three clean runs) the frame's median -1.59 +-0.39, -0.70 +-0.31 and -0.55 +-0.27 ms,
+/// and a tour with it on (run d60) showed nothing the tours without it do not. `LEONIDA_ENTRY_ONCE=0`: every entry is
+/// brought up to date at every draw, as before; by turns under A/B.
+fn entry_once() -> bool {
+    crate::toggled!("LEONIDA_ENTRY_ONCE")
+}
+
+/// Entries of tables read in place asked about ([`entry_once`]): brought up to date, found so, since the start
+/// (added 256 at a time per thread).
+pub(crate) static ENTRY_ONCE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn entry_once_counted(known: bool) {
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|local| {
+        let (mut done, mut found) = local.get();
+        if known {
+            found += 1;
+        } else {
+            done += 1;
+        }
+        if done + found >= 256 {
+            ENTRY_ONCE[0].fetch_add(u64::from(done), Ordering::Relaxed);
+            ENTRY_ONCE[1].fetch_add(u64::from(found), Ordering::Relaxed);
+            (done, found) = (0, 0);
+        }
+        local.set((done, found));
+    });
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

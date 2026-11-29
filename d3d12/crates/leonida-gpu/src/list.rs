@@ -250,6 +250,55 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Host lists that have run, reset and closed again by the thread that recycles them ([`recycle`]), for
+/// [`detach`] and [`detach_parts`]: the title's list gets a new host list there, closed, as the title's next call on
+/// it is a reset. Taken from [`IDLE`] they were closed by the line's thread, which sends every submission (its
+/// `Close` calls 3.6 % of its samples, profile `submit-d61`, 2026-11-29). `LEONIDA_CLOSED_AHEAD=0`: closed there, as
+/// before.
+#[cfg(windows)]
+static IDLE_CLOSED: std::sync::Mutex<Vec<Closed>> = std::sync::Mutex::new(Vec::new());
+
+/// A list of [`IDLE_CLOSED`].
+#[cfg(windows)]
+struct Closed(crate::host::HostList);
+
+// SAFETY: as [`Idle`]'s: D3D12 objects are free-threaded, and a closed idle list is touched by nobody until it is
+// taken out again.
+#[cfg(windows)]
+unsafe impl Send for Closed {}
+
+/// The most lists [`IDLE_CLOSED`] keeps (a frame detaches some 250, the recycling thread gives back as many).
+#[cfg(windows)]
+const CLOSED_MOST: usize = 96;
+
+#[cfg(windows)]
+fn closed_ahead() -> bool {
+    crate::toggled!("LEONIDA_CLOSED_AHEAD")
+}
+
+/// Since the start: lists [`detach`] and [`detach_parts`] took closed from [`IDLE_CLOSED`], and those they closed
+/// themselves.
+#[cfg(windows)]
+pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A host list for the title's list after its submission: closed, for the reset that comes next.
+#[cfg(windows)]
+fn fresh_closed() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if closed_ahead()
+        && let Some(Closed(list)) = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        CLOSED_TAKEN[0].fetch_add(1, Relaxed);
+        return Some(list);
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which wants it closed.
+    fresh.close();
+    CLOSED_TAKEN[1].fetch_add(1, Relaxed);
+    Some(fresh)
+}
+
 /// How many of the first of `put_by` (when each idle list was put by, the
 /// oldest first) are more than `max_age` old at `now`.
 #[cfg(any(windows, test))]
@@ -296,6 +345,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
+        if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
+            host.reset();
+            host.close_empty();
+            IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Closed(host));
+            continue;
+        }
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -436,12 +492,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -528,12 +581,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -1032,7 +1082,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
             done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
             // Frame generation's inputs from a stretched upscale as well (a DLSS one notes them itself): the
             // title's depth, motion vectors and jitter are the same whoever makes the output.
-            if done && crate::fg::active() {
+            if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
                 let colour = unsafe { from.GetDesc() };
                 crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);

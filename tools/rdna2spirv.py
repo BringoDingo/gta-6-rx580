@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -20837,6 +20838,22 @@ def _run_spirv_tool(cmd, **kwargs):
         raise
 
 
+def _clean_stale_spirv_temps(out):
+    """Remove leftover .spirv-*.tmp staging files in `out` when no shard is running."""
+    if not os.path.isdir(out):
+        return
+    try:
+        with os.scandir(out) as entries:
+            for entry in entries:
+                if entry.name.startswith(".spirv-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
 # Keep resource bindings, specialization constants and stage interfaces used by the runtime linker.
 # Avoid the generic -O/-Os pipelines: they inline the shared typed-buffer and descriptor helpers.
 COMPACT_PASSES = ("--preserve-interface", "--preserve-bindings", "--preserve-spec-constants",
@@ -21040,6 +21057,13 @@ def main():
     ap.add_argument("--opt", action="store_true",
                     help="run basic-block SPIR-V peephole optimization (tools/spirv_opt.py: register store-to-load "
                          "forwarding, OpAccessChain CSE, dead-store elimination, OpSelect/CopyObject folding, DCE)")
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(128 + signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except ValueError:
+            pass
     a = ap.parse_args()
     # A file at --out (or one above it) can never become a folder. Refuse it here, before
     # --merge publishes an index or os.makedirs raises a traceback. Same check as #1607's
@@ -21101,6 +21125,7 @@ def main():
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, merged)
         write_index(os.path.join(a.out, "index.json"), merged)
+        _clean_stale_spirv_temps(a.out)
         print(f"merged {len(merged)} entries")
         return 0
     single_file = os.path.isfile(a.src) and a.src.endswith(".s")
@@ -21235,6 +21260,7 @@ def main():
     if shard is None or not missing_inputs:
         write_index(idx_path, old)
     if shard is None:
+        _clean_stale_spirv_temps(a.out)
         import spirv_stubs
         spirv_stubs.generate_for_index(a.out, old)
     status_label = "assembled (spirv-val skipped)" if a.no_validate else "pass spirv-val"

@@ -1902,6 +1902,44 @@ fn lds_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_LDS_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a float maximum or minimum with a constant whose magnitude bits are
+/// not all zero leaves out the test for two zeros (`Lower::max_min`;
+/// `LEONIDA_MINMAX_NONZERO=0`: as before). The program stores the same bits
+/// either way, with fewer instructions (`max(x, 1.0)`: 19 to 13). After
+/// trustno1-coder/VIctory-NVIDIA d08360e3 (mizzied; GPL-3.0), which checked
+/// every store bit for bit on the card and on WARP over denormals, signed
+/// zeros, NaNs and infinities, and counted 10,440 programs it changes on a host
+/// of 32-lane waves.
+fn minmax_nonzero() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = TEST_FLOAT_REWRITES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MINMAX_NONZERO").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the two exact float rewrites ([`minmax_nonzero`],
+    /// [`med3_clamp_on`]) for this thread's translations, whatever the switches.
+    pub(super) static TEST_FLOAT_REWRITES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the median of a value and two constants that are normal numbers
+/// or infinities is a clamp (`Lower::med3_clamp`; `LEONIDA_MED3_CLAMP=0`: the
+/// general form, as before): the same bits, with fewer instructions (bounds -1
+/// and 2: 20 to 14). After trustno1-coder/VIctory-NVIDIA d08360e3, as
+/// [`minmax_nonzero`].
+fn med3_clamp_on() -> bool {
+    #[cfg(test)]
+    if let Some((_, on)) = TEST_FLOAT_REWRITES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MED3_CLAMP").is_none_or(|v| v != "0"))
+}
+
 /// Whether programs with console lanes in groups of several host waves take their console
 /// threads from a group counter (`ticket`, issue #1243). `LEONIDA_THREAD_TICKET=0`: the flat id
 /// of the wave's first lane rounded down, as before.
@@ -4953,10 +4991,20 @@ impl<'a> Lower<'a> {
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
+    ///
+    /// With one operand a constant whose magnitude bits are not all zero the
+    /// two are never both zeros, so the test for two zeros (on the bits) is
+    /// false whatever the other is and the select after it chooses FMax's own
+    /// result: left out (`LEONIDA_MINMAX_NONZERO`, [`minmax_nonzero`]). A
+    /// denormal or NaN constant counts: its bits are not zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if host_rdna() & super::rdna::MAX_MIN != 0 {
+            return r;
+        }
+        let nonzero = |v: V, m: &super::bitcode::Module| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if minmax_nonzero() && (nonzero(a, &self.s.m) || nonzero(b, &self.s.m)) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -5111,6 +5159,11 @@ impl<'a> Lower<'a> {
                 return self.binary(36, t, high);
             }
         }
+        if med3_clamp_on()
+            && let Some(r) = self.med3_clamp(a, b, third)
+        {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5122,6 +5175,37 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// The median of a value and two constants that are normal numbers or
+    /// infinities, as the clamp `min(max(x, lo), hi)` with `lo` the lesser
+    /// constant ([`med3_clamp_on`]); `None` for any other operands. For an `x`
+    /// that is no NaN the median of three values in one order is the middle
+    /// one, and the host's maximum and minimum each pick one of their
+    /// operands; a NaN `x` gives `lo`, as the general form's least of the
+    /// three does (the host's maximum skips the NaN, and `lo` is not above
+    /// `hi`). A zero bound is left to the general form (a host's maximum of
+    /// -0 and +0 is its own: WARP's depends on the operands' order), and so
+    /// is a denormal one (what a host makes of it is its own too).
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        // (A NaN, a zero or a denormal: exponent bits all ones with a payload, or all zeros.)
+        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+        if odd(c1) || odd(c2) {
+            return None;
+        }
+        // Floats that are no NaN, in order as integers.
+        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -6731,6 +6815,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A subtract on group-shared memory, `ds_sub_u32` or an add of `0 - x`, is a compare-exchange loop
+        // ([`Lower::lds_int_sub`]).
+        if let Some(x) = rmw.and_then(|op| self.lds_subtrahend(op, v0)) {
+            let at = self.begin_guarded(guard);
+            let r = self.lds_int_sub(p, x);
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -6745,6 +6840,40 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// What an LDS atomic `op` with the value `v` takes away from the dword, if it is a subtract: `v` itself for
+    /// `ds_sub_u32`, `x` for an add of `0 - x`. NVIDIA's compiler refuses an atomic subtract on group-shared memory
+    /// in any spelling (driver 621.40: an assertion in nvgpucomp64.dll, then "not enough memory resources" for the
+    /// pipeline of the rain's particles, `weatherParticle:CS_BeginUpdate` 7f61193d2c0e5f22), while the same add to a
+    /// buffer, or of `5 - x`, is made. From voidopcode/vilocity 5c8149f (GPL-3.0-or-later).
+    pub(super) fn lds_subtrahend(&self, op: super::bitcode::Rmw, v: V) -> Option<V> {
+        use super::bitcode::Rmw;
+        match op {
+            Rmw::Sub => Some(v),
+            Rmw::Add => self.s.m.negated(v),
+            _ => None,
+        }
+    }
+
+    /// `ds_sub_u32` on the LDS dword at `p` with `data`, as a compare-exchange loop
+    /// ([`Lower::lds_subtrahend`]): the dword less `data`, wrapping, and the old value back, as the atomic
+    /// gives them.
+    pub(super) fn lds_int_sub(&mut self, p: V, data: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, data);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
