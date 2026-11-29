@@ -119,6 +119,9 @@ using map = std::map<K, V, std::less<K>, Allocator<std::pair<const K, V>>>;
 namespace leonida::title_memory_map {
 
 inline std::atomic<std::uint64_t> map_generation{0};
+inline std::atomic<std::uint64_t> free_changes{0};  // LOCAL DIAGNOSTIC: changes logged by xmem's free_title_block
+inline std::atomic<std::uint64_t> whole_free{0};    // LOCAL DIAGNOSTIC: whole-space changes from a free of size 0
+inline std::atomic<std::uint64_t> whole_commit{0};  // LOCAL DIAGNOSTIC: whole-space changes from a scratch commit
 
 struct Change {
     std::uintptr_t from, to;

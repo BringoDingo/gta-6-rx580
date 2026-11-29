@@ -388,10 +388,15 @@ void copy_run(std::uint8_t* to, const std::uint8_t* from, std::size_t bytes, boo
 // LOCAL DIAGNOSTIC: where ShadowPages::refresh and the write-back spend the submitting thread's time, summed over
 // every tracker (slot-133 shadows, title windows and the console heap's pages) and printed with the slot-133 lines.
 namespace walk_prof {
-enum Part { lock_wait, aliased, pins, ask, query, cached, guard, loop, copy, write_back, heap_fix, count };
+enum Part { lock_wait, aliased, pins, ask, query, cached, guard, loop, copy, write_back, heap_fix, vsharp, tsharp,
+            refused_note, changed_note, slot_changes, retry, records, q_requery, q_zero, q_aliased, q_pinned, q_guarded,
+            q_watched_cold, q_hot, q_other, slots_loop, answers_clear, count };
 inline const char* name(int p) {
     static const char* names[] = {"lock-wait", "aliased", "pins", "GetWriteWatch", "VirtualQuery", "cached-queries", "guard/unguard",
-                                  "walk-loop(all)", "copies", "write-back", "heap-fix"};
+                                  "walk-loop(all)", "copies", "write-back", "heap-fix",
+                                  "vsharp-resolve", "tsharp-bind", "refused-note", "changed-note", "slot-changes",
+                                  "retry", "records", "q:requery", "q:zero", "q:aliased", "q:pinned", "q:guarded",
+                                  "q:watched-cold", "q:hot", "q:other", "slots-loop", "answers-clear"};
     return names[p];
 }
 inline std::atomic<std::int64_t> ns[count];
@@ -411,7 +416,20 @@ struct Scope {
 };
 inline std::string report(double submissions) {
     std::string out;
-    char buf[96];
+    char buf[160];
+    static std::uint64_t last_gen = 0, last_free = 0, last_wf = 0, last_wc = 0;
+    const std::uint64_t gen = leonida::title_memory_map::generation();
+    const std::uint64_t frees = leonida::title_memory_map::free_changes.load(std::memory_order_relaxed);
+    const std::uint64_t wf = leonida::title_memory_map::whole_free.load(std::memory_order_relaxed);
+    const std::uint64_t wc = leonida::title_memory_map::whole_commit.load(std::memory_order_relaxed);
+    std::snprintf(buf, sizeof buf, "map changes %.1f (heap frees %.2f, whole-space by free %.2f, by commit %.2f), ",
+                  double(gen - last_gen) / submissions, double(frees - last_free) / submissions,
+                  double(wf - last_wf) / submissions, double(wc - last_wc) / submissions);
+    out += buf;
+    last_gen = gen;
+    last_free = frees;
+    last_wf = wf;
+    last_wc = wc;
     for (int p = 0; p < count; ++p) {
         const std::int64_t t = ns[p].exchange(0, std::memory_order_relaxed);
         const std::uint64_t n = calls[p].exchange(0, std::memory_order_relaxed);
@@ -790,6 +808,15 @@ public:
                 walk_prof::calls[walk_prof::cached].fetch_add(1, std::memory_order_relaxed);
             } else {
                 ++queries;
+                {  // LOCAL DIAGNOSTIC: why this page is queried (its state before the query)
+                    const std::uint8_t q = state_[i0];
+                    const int why = (q & kRequery) ? walk_prof::q_requery : (q & kZero) ? walk_prof::q_zero
+                                    : (q & kAliased) ? walk_prof::q_aliased : (q & kPinned) ? walk_prof::q_pinned
+                                    : (q & kProtected) ? walk_prof::q_guarded
+                                    : (q & (kWatched | kHot)) == kWatched ? walk_prof::q_watched_cold
+                                    : (q & kHot) ? walk_prof::q_hot : walk_prof::q_other;
+                    walk_prof::calls[why].fetch_add(1, std::memory_order_relaxed);
+                }
                 {
                     const walk_prof::Scope timed(walk_prof::query);
                     queried = VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) != 0;
@@ -5438,7 +5465,11 @@ struct DeviceState {
             ++heap.reused;
             return it->second.result;
         }
-        const VsharpResult result = fix_vsharp(w, path, record);
+        VsharpResult result;
+        {
+            const walk_prof::Scope timed(walk_prof::vsharp);
+            result = fix_vsharp(w, path, record);
+        }
         heap.answers.emplace(key, VsharpAnswer{{w[0], w[1], w[2]}, result, *record});
         return result;
     }
@@ -5473,8 +5504,13 @@ struct DeviceState {
             std::memcpy(words.data(), w, sizeof(words));
             if (leonida::gfx10::is_image(words)) {
                 const char* why = nullptr;
-                const TitleImage result = bind_title_image(*this, words, &why);
+                TitleImage result;
+                {
+                    const walk_prof::Scope timed(walk_prof::tsharp);
+                    result = bind_title_image(*this, words, &why);
+                }
                 if (result == TitleImage::unknown || result == TitleImage::refused) {
+                    const walk_prof::Scope timed(walk_prof::refused_note);
                     note_refused_tsharp(heap, slot * kDescriptorSize, words, why);
                     if (result == TitleImage::refused)
                         ++heap.refused_reasons[why ? why : "?"];
@@ -5493,6 +5529,7 @@ struct DeviceState {
         }
         std::memcpy(heap.copy + slot * kDescriptorSize, w, kDescriptorSize);
         if (heap.resource_heap) {
+            const walk_prof::Scope timed(walk_prof::records);
             if (vsharp)
                 for (unsigned half = 0; half < 2; ++half)
                     heap.records.set(slot, half, halves[half].state, halves[half].base, halves[half].span,
@@ -5554,7 +5591,10 @@ struct DeviceState {
             const std::size_t slot = at / kDescriptorSize;
             if (!std::memcmp(heap.previous + at, heap.input + at, kDescriptorSize)) continue;
             std::memcpy(heap.previous + at, heap.input + at, kDescriptorSize);
-            note_changed_slot(heap, heap.previous + at);
+            {
+                const walk_prof::Scope timed(walk_prof::changed_note);
+                note_changed_slot(heap, heap.previous + at);
+            }
             if (budget_us && !heap.fix_over && !(++heap.fix_count & 15) &&
                 std::chrono::steady_clock::now() - heap.fix_start >= std::chrono::microseconds(budget_us))
                 heap.fix_over = true;
@@ -5590,6 +5630,7 @@ struct DeviceState {
     std::vector<std::uint32_t> slot_change_scratch;  // console_heap_mutex
     void apply_slot_changes(ConsoleHeap& heap, const std::vector<leonida::SlotChange>& changes) {
         if (!heap.resource_heap || changes.empty()) return;
+        const walk_prof::Scope timed(walk_prof::slot_changes);
         const auto start = std::chrono::steady_clock::now();
         const std::uint64_t looked = heap.records.looked_at();
         heap.records.touched(changes.data(), changes.size(), slot_change_scratch);
@@ -5668,8 +5709,14 @@ struct DeviceState {
         heap.fix_count = 0;
         heap.answering = true;
         const walk_prof::Scope fix_timed(walk_prof::heap_fix);
-        heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) { fix_console_slots(heap, offset, bytes); });
-        heap.answers.clear();  // the changes below can release what an answer of the pass above named
+        {
+            const walk_prof::Scope loop_timed(walk_prof::slots_loop);
+            heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) { fix_console_slots(heap, offset, bytes); });
+        }
+        {
+            const walk_prof::Scope clear_timed(walk_prof::answers_clear);
+            heap.answers.clear();  // the changes below can release what an answer of the pass above named
+        }
         // Even an unchanged title slot may name a buffer released since the last submission: the slots the changes
         // touch are fixed again, found by their records.
         if (changes) apply_slot_changes(heap, *changes);
@@ -5677,7 +5724,10 @@ struct DeviceState {
         heap.answers.clear();
         const auto t2 = clock::now();
         // T#s whose texture is not there yet, and slots the fix budget deferred.
-        if (!heap.retries.empty()) retry_console_slots(heap);
+        if (!heap.retries.empty()) {
+            const walk_prof::Scope timed(walk_prof::retry);
+            retry_console_slots(heap);
+        }
         const auto t3 = clock::now();
         heap.pages_ms += ms(t0, t1);
         heap.fix_ms += ms(t1, t2);

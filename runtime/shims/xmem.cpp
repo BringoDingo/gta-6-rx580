@@ -150,6 +150,7 @@ void free_title_block(void* p) {
         const auto from = reinterpret_cast<uintptr_t>(p);
         const size_t bytes = size ? size : 1;
         leonida::title_memory_map::changed(p, bytes);
+        leonida::title_memory_map::free_changes.fetch_add(1, std::memory_order_relaxed);
         leonida::geometry_writes::note_released(from, from + bytes);
     }
 }
@@ -2276,9 +2277,16 @@ BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
     } else {
         result = VirtualFree(address, size, free_type);
     }
-    // A release of size 0 frees the whole reservation, whose extent is not known here: a change anywhere.
+    // A release (or decommit) of size 0 covers the whole reservation: its extent was found before the call
+    // (release_end, decommit_end). LOCAL FIX: that range only, where a change anywhere made every page tracker query
+    // its pages again (run gpu9: 75-190 VirtualQuery calls a submission, ~55 us each). Unknown: a change anywhere.
     if (result && size) leonida::title_memory_map::changed(address, size);
-    else if (result) leonida::title_memory_map::changed();
+    else if (result && std::max(release_end, decommit_end) > start)
+        leonida::title_memory_map::changed(start, std::max(release_end, decommit_end));
+    else if (result) {
+        leonida::title_memory_map::whole_free.fetch_add(1, std::memory_order_relaxed);
+        leonida::title_memory_map::changed();
+    }
     if (result && (free_type & MEM_DECOMMIT)) note_unwatched_change(address, size, 0, true);
     if (result && (free_type & MEM_RELEASE) && !(free_type & MEM_PRESERVE_PLACEHOLDER))
         leonida::title_write_watch::remove(reinterpret_cast<uintptr_t>(address));
@@ -2830,8 +2838,24 @@ static bool commit_pages_locked(const uint64_t* page_array, size_t count) {
         }
         void* const backing = static_cast<uint8_t*>(it->second.section->scratch) + it->second.offset;
         if (!it->second.section->file_backed && !VirtualAlloc(backing, (last - first) * kPhysicalPageSize, MEM_COMMIT, PAGE_READWRITE)) return false;
-        // Committing the scratch backing affects every title alias. Their addresses are unknown here.
-        leonida::title_memory_map::changed();
+        // Committing the scratch backing changes what every title address mapping these pages shows. LOCAL FIX: those
+        // addresses (g_page_addresses, kept under g_phys_mutex, which the caller holds), where a change anywhere made
+        // every page tracker query all its pages again at the next submission (run gpu10: 1-2 such commits a
+        // submission, 100-230 VirtualQuery calls at ~55 us). A page mapped nowhere yet needs nothing: mapping it is a
+        // change of its own. Very many addresses: a change anywhere, as before.
+        std::size_t ranges = 0;
+        for (size_t k = first; k < last; ++k)
+            if (const auto mapped = g_page_addresses.find(page_array[k]); mapped != g_page_addresses.end())
+                ranges += mapped->second.size();
+        if (ranges > 4096) {
+            leonida::title_memory_map::whole_commit.fetch_add(1, std::memory_order_relaxed);
+            leonida::title_memory_map::changed();
+        } else {
+            for (size_t k = first; k < last; ++k)
+                if (const auto mapped = g_page_addresses.find(page_array[k]); mapped != g_page_addresses.end())
+                    for (const uintptr_t address : mapped->second)
+                        leonida::title_memory_map::changed(address, address + kPhysicalPageSize);
+        }
         first = last;
     }
     return true;
