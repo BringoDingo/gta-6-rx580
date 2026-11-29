@@ -127,6 +127,21 @@ inline bool optimize_compute(const std::string& name) {
     return !names.empty() && names.count(name);
 }
 
+// LOCAL FIX: LEONIDA_FAST_COMPUTE_MIN_BYTES=<n>: under LEONIDA_FAST_PIPELINES, compute modules of fewer SPIR-V bytes
+// keep the driver's optimization (on the RX 580 those build in about a second; the 2-6 MiB ones are what took
+// minutes). Unset or 0: every compute module is fast, as before. Run gpu4: library and FSR upscaler programs left
+// unoptimized took 20-105 ms each a frame.
+inline std::size_t fast_compute_min_bytes() {
+    static const std::size_t bytes = [] {
+        const char* v = std::getenv("LEONIDA_FAST_COMPUTE_MIN_BYTES");
+        const std::size_t n = v ? std::size_t(std::strtoull(v, nullptr, 10)) : 0;
+        if (n) std::fprintf(stderr, "[rt] d3d12: LEONIDA_FAST_COMPUTE_MIN_BYTES: compute modules under %zu bytes keep "
+                                    "driver optimization\n", n);
+        return n;
+    }();
+    return bytes;
+}
+
 // Absolute monotonic timestamps let trace readers distinguish time in the ICD from time queued for the worker.
 using CompileClock = std::chrono::steady_clock;
 inline long long compile_us() {

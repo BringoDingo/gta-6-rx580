@@ -388,9 +388,9 @@ void copy_run(std::uint8_t* to, const std::uint8_t* from, std::size_t bytes, boo
 // LOCAL DIAGNOSTIC: where ShadowPages::refresh and the write-back spend the submitting thread's time, summed over
 // every tracker (slot-133 shadows, title windows and the console heap's pages) and printed with the slot-133 lines.
 namespace walk_prof {
-enum Part { lock_wait, aliased, pins, ask, query, guard, loop, copy, write_back, heap_fix, count };
+enum Part { lock_wait, aliased, pins, ask, query, cached, guard, loop, copy, write_back, heap_fix, count };
 inline const char* name(int p) {
-    static const char* names[] = {"lock-wait", "aliased", "pins", "GetWriteWatch", "VirtualQuery", "guard/unguard",
+    static const char* names[] = {"lock-wait", "aliased", "pins", "GetWriteWatch", "VirtualQuery", "cached-queries", "guard/unguard",
                                   "walk-loop(all)", "copies", "write-back", "heap-fix"};
     return names[p];
 }
@@ -445,6 +445,7 @@ public:
         last_ = (end_ + kPage - 1) & ~(kPage - 1);
         state_.assign((last_ - first_) / kPage, 0);
         idle_.assign(state_.size(), 0);
+        protect_.assign(state_.size(), 0);
         sums_.assign(state_.size() * kPieces, 0);
         cover_.assign(state_.size(), 1);
         targets_.push_back({begin_, end_, shadow});
@@ -766,15 +767,37 @@ public:
             MEMORY_BASIC_INFORMATION region{};
             std::uintptr_t next = at + kPage;
             Kind kind = Kind::zero;
-            ++queries;
-            bool queried;
-            {
-                const walk_prof::Scope timed(walk_prof::query);
-                queried = VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) != 0;
-            }
-            if (queried) {
-                next = std::min(last_, reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize);
-                kind = classify(region);
+            // LEONIDA_SHADOW_QUERY_CACHE=1: a hot write-watched page whose mapping, commitment and protection have not
+            // changed since it was queried (no kRequery: the journal marks those) is writable with the protection
+            // found then. Hot pages are never guarded by this tracker, so only the title changes their protection.
+            static const bool query_cache = [] {
+                char value[4] = {};
+                return GetEnvironmentVariableA("LEONIDA_SHADOW_QUERY_CACHE", value, sizeof(value)) == 1 &&
+                       value[0] == '1';
+            }();
+            const auto cached = [&](std::size_t i) {
+                return (state_[i] & (kWatched | kHot | kRequery)) == (kWatched | kHot) && protect_[i];
+            };
+            bool queried = false;
+            if (query_cache && !full_walk && cached(i0)) {
+                const std::uint32_t protect = protect_[i0];
+                std::size_t i = i0 + 1;
+                while (i < state_.size() && cover_[i] && cached(i) && protect_[i] == protect) ++i;
+                next = first_ + i * kPage;
+                region.State = MEM_COMMIT;
+                region.Protect = protect & 0x7fffffffu;
+                kind = Kind::writable;
+                walk_prof::calls[walk_prof::cached].fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ++queries;
+                {
+                    const walk_prof::Scope timed(walk_prof::query);
+                    queried = VirtualQuery(reinterpret_cast<const void*>(at), &region, sizeof(region)) != 0;
+                }
+                if (queried) {
+                    next = std::min(last_, reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize);
+                    kind = classify(region);
+                }
             }
             std::size_t i1 = (next - first_) / kPage;
             for (std::size_t i = i0 + 1; i < i1; ++i)
@@ -835,7 +858,12 @@ public:
                 add_job(i0, i1, streaming, Copy::copy_on_write);
                 break;
             }
-            for (std::size_t i = i0; i < i1; ++i) state_[i] &= std::uint8_t(~kRequery);  // queried now
+            for (std::size_t i = i0; i < i1; ++i) {
+                state_[i] &= std::uint8_t(~kRequery);  // queried now
+                if (queried)
+                    protect_[i] = kind == Kind::writable && (state_[i] & (kWatched | kHot)) == (kWatched | kHot)
+                                      ? (region.Protect | 0x80000000u) : 0u;
+            }
             at = next;
         }
         // Remember the generation from before the walk, so a change during the walk triggers another one.
@@ -913,6 +941,7 @@ public:
             const std::size_t n = (first_ - first) / kPage;
             state_.insert(state_.begin(), n, std::uint8_t(0));
             idle_.insert(idle_.begin(), n, std::uint8_t(0));
+            protect_.insert(protect_.begin(), n, std::uint32_t(0));
             sums_.insert(sums_.begin(), n * kPieces, std::uint64_t(0));
             cover_.insert(cover_.begin(), n, 0u);
             first_ = first;
@@ -920,6 +949,7 @@ public:
         if (last > last_) {
             state_.resize((last - first_) / kPage, 0);
             idle_.resize(state_.size(), 0);
+            protect_.resize(state_.size(), 0);
             sums_.resize(state_.size() * kPieces, 0);
             cover_.resize(state_.size(), 0);
             last_ = last;
@@ -940,6 +970,7 @@ public:
             state_[at + i] |= other.state_[i];
             cover_[at + i] += other.cover_[i];
             idle_[at + i] = other.idle_[i];
+            protect_[at + i] = 0;
             std::copy_n(other.sums_.begin() + std::ptrdiff_t(i * kPieces), kPieces,
                         sums_.begin() + std::ptrdiff_t((at + i) * kPieces));
         }
@@ -1113,6 +1144,7 @@ public:
                 if (!watched[i - i0] || (state_[i] & kProtected)) continue;
                 state_[i] = std::uint8_t((state_[i] | kHot) & ~kClean);
                 idle_[i] = 0;
+                protect_[i] = 0;
                 runs_stale_ = true;
             }
         } else {
@@ -1646,6 +1678,9 @@ private:
     std::uint64_t reader_ = 0;
     std::size_t watched_pages_ = 0, hot_pages_ = 0;  // covered pages write-watched, and hot
     Vector<std::uint8_t> idle_;  // per 4 KiB page: refreshes a hot page went without a write (kCool)
+    // LOCAL FIX (LEONIDA_SHADOW_QUERY_CACHE=1): per page, the protection the last VirtualQuery found for a hot
+    // write-watched writable page, with bit 31 set; 0: unknown. Cleared when a page turns hot again.
+    Vector<std::uint32_t> protect_;
     Vector<std::uint64_t> sums_;  // per 256-byte piece from first_: sum of the bytes copied last, 0: not known
     bool runs_stale_ = false;         // a page became hot or cold: watch_runs_ is rebuilt at the next refresh
     std::uint64_t refresh_asks_ = 0;
@@ -12127,7 +12162,8 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     leonida::apply_subgroup_request(subgroup, required_size, pipeline_info.stage);
     pipeline_info.layout = layout;
     // Before the journal key, which hashes the flags. LEONIDA_OPTIMIZE_COMPUTE names the ones kept optimized.
-    if (!optimize_compute(entry->name)) pipeline_info.flags |= fast_pipeline_flags(true);
+    if (!optimize_compute(entry->name) && bytes >= fast_compute_min_bytes())
+        pipeline_info.flags |= fast_pipeline_flags(true);
     const VkPipelineCache shared = device.pipeline_cache();
     auto& submits = device.context->submit_mutex();
 
