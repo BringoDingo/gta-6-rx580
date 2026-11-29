@@ -286,7 +286,7 @@ class StageValidationAndSequencingTest(unittest.TestCase):
         self.assertIsNotNone(manager.assets.call_args.kwargs["dump_jobs"])
         manager.runtime.assert_called_once_with(
             os.path.abspath(self.game_dir), os.path.abspath(self.out_dir), unittest.mock.ANY, None,
-            unittest.mock.ANY, work=os.path.abspath(self.work_dir))
+            unittest.mock.ANY, work=os.path.abspath(self.work_dir), sdl3=True)
         manager.pipelines.assert_called_once_with(
             os.path.abspath(self.work_dir), os.path.abspath(self.out_dir), unittest.mock.ANY,
             runtime_build=None)
@@ -371,7 +371,7 @@ class JobsHandlingTest(unittest.TestCase):
                                     probe.assert_called_once_with("auto", mesh_compute=False)
                                     mock_preflight.assert_called_once_with(
                                         ["shaders"], os.path.abspath(work), False, None,
-                                        emulate=True, keep_emulated=True, fallbacks=(), jobs=6)
+                                        emulate=True, keep_emulated=True, fallbacks=(), jobs=6, overlap=True)
                                     mock_shaders.assert_called_once_with(os.path.abspath(game), os.path.abspath(work), 6,
                                                                          emulate=True, keep_emulated=True, fallbacks=())
 

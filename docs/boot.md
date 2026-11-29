@@ -28,8 +28,15 @@ DllMain/TLS results, exceptions with their stack frames, the exit, and the D3D12
 per method. When `XboxPresentation` logs its teardown `[rt] present: pacing summary ...` line (BL-6), the D3D12
 summary also reports the frame count, interval count, target interval, mean and drift against target, `p50`/`p95`/`p99`
 frame times, and `p50`/`p95`/`p99` origin-to-present latencies (and includes the numeric `frame_pacing` object in
-`--json` and `--counts-only`). The remaining `[rt]` lines in the same stderr log carry the device parameters, feature
-ids and warnings; the summary leaves them as a count, so grep `^\[rt\]` for those.
+`--json` and `--counts-only`).
+
+The same report counts shader translation lookup failures by stage. For builds with `LEONIDA_STUB_PIPELINES`,
+the highest logged creation milestone gives a lower bound on stub pipelines created. The runtime can create a
+pipeline without ever drawing with it. If the presenter logged capture measurements, the report counts black and
+nonblack readbacks. On older builds, a positive mean establishes color, while three rounded zero means leave the
+capture inconclusive. A successful `PresentX` call alone gives no pixel measurement. To share just the counters,
+run `python -I tools/boot_trace.py --d3d12 d3d12.log --counts-only`. For device parameters, feature IDs and other
+warnings, inspect the original stderr locally.
 
 For `xmem_physical_pages`, the shim records the first request for each distinct attribute word. The text and
 JSON summaries list the API, raw attribute word, requested page count and caller for the first `--limit`
@@ -126,6 +133,13 @@ Useful switches:
   diagnostic).
 * `LEONIDA_DEVICE_FAULT=1` enables Vulkan device-loss diagnostics and checkpoints where available. The first
   observed loss prints a `[rt] device-fault:` report to stderr.
+* `LEONIDA_IO_TRACE=<file>` writes one line for every read the title asks for (`runtime/shims/io_trace.h`):
+  - `ds`: a DirectStorage request, with its file, file offset, source and destination sizes, zlib and BCPack, and the
+    request's name;
+  - `rf`: a ReadFile, ReadFileEx or ReadFileScatter on a disk file, with its path, offset and size.
+
+  Each line starts with the local time, as the `mem-probe` lines do. Each line is flushed at once and the file can be
+  read while the game runs, so the last reads before a crash or a device loss name what the title was loading.
 * `LEONIDA_TITLE_HUD=1` shows live counters in the title bar of the window the title presents in
   (`runtime/shims/title_hud.h`). It updates twice a second with:
   - the frame rate and the average and worst frame time from PresentX, or, when no frame came in that half
@@ -251,7 +265,7 @@ order. It maps each question to the event to look for; it does not answer them.
 
 | # | Question | Signal in the first trace |
 |---|---|---|
-| 1 | `D3D12XboxCreateDevice` 24-word params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the 24 words as an `[rt]` line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags |
+| 1 | `D3D12XboxCreateDevice` 0x50-byte params and flags | first `D3D12XboxCreateDevice` in the D3D12 trace; the shim prints the twenty dwords as an `[rt]` line in the same log, with or without `--trace-d3d12` (grep `^\[rt\]`); accept unknown flags. The struct is 0x50 bytes (20 dwords), not 24 words: at the single retail call site it is a stack local of a `0x228` frame whose saved `xmm6` begins at `+0x200`, and three 32-byte stores zero it up to `+0x4F`. Only `+0x00 = 0x00020004`, `+0x08 = 0x00100000`, `+0x28 = 1` and `+0x3C = 0x20` are fixed; `+0x20` and `+0x24` carry two bytes of launch state and `+0x30`-`+0x4F` stay zero. Adapter is null, the IID is `{5405C344-D457-444E-B4DD-2366E45AEE39}` |
 | 2 | Xbox device/heap/queue/command-list slots | queue, fence and allocator method names in the D3D12 trace; device slots past the PC vtable print an `[rt] d3d12_xs: device slot …` line instead and record nothing; compare with the SDK vtable |
 | 3 | Root signature → `s0..s31` | `CreateRootSignature`, `SetGraphicsRootSignature`, then the shader's user-SGPR reads; mask `0x03000000` on a copy |
 | 4 | Descriptor bytes and heap increments | first `CreateShaderResourceView`/`CreateSampler` and the first draw; dump the heap bytes and compare with the T#/S# parser |
@@ -264,7 +278,7 @@ order. It maps each question to the event to look for; it does not answer them.
 | 11 | `CheckFeatureSupport` answers | the call's `ok`/`failed` and the `[rt]` feature-id line; the answer itself is not logged yet |
 | 12 | Async compute / copy queues | queue creation and cross-queue fences |
 | 13 | 144-byte push constants | device creation `[rt]` line; `push_constants_need_fallback` when the device reports fewer |
-| 14 | Two code-base stages in one PSO | PSO creation log; the index metadata (`uses_code_base`) |
+| 14 | Two code-base stages in one PSO | answered without a trace: the pipeline library pairs the stages, and `tools/pso_code_base_pairs.py` counts 0 of 25,471 (`uses_code_base` per stage comes from the index metadata) |
 | 15 | `ExecuteIndirect` signatures | `CreateCommandSignature` and `ExecuteIndirect` calls |
 | 16 | UAV counters and typed buffer formats | UAV descs and V# format logs; formats outside `Gen.FORMATS` read 0 |
 | 17 | Upload/readback resources reaching shaders | `CreateCommittedResource` heap types and the VB/IB/descriptor that points at one |
@@ -283,7 +297,54 @@ order. It maps each question to the event to look for; it does not answer them.
   does not affect these outcomes.
 * `exit` is the game's own code, not the loader's. A crash after the first frame is the next layer question.
 
-## 6. Limits
+## 6. Which pull requests a stop depends on
+
+A stop is only comparable with someone else's when both name the same base, the same pull requests in the same
+order, and a shader library made by the same translator. `tools/boot_matrix.py` makes that one row per named set:
+
+```powershell
+python -I tools\boot_matrix.py merge --base origin/main --fetch origin --out $matrix `
+    --set main= --set rt5=445 --set rt5-plus=445,565
+# check out or export boot-matrix/rt5 where you build, then, per set:
+python -I tools\boot_matrix.py run $matrix --set rt5 --tree $tree --exe $exe --game-dir $pkg `
+    --shaders $work\shaders\spirv --build
+python -I tools\boot_matrix.py report $matrix
+```
+
+* `merge` only runs git (`merge-tree --write-tree`, `commit-tree`): no checkout, nothing from a pull request runs.
+  A PR that `scripts/merge_check.py` finds already on the base is skipped (also one merged and then reverted there:
+  git merges an ancestor as a no-op, so revert the revert on a branch and give it as `N:REF`); one that conflicts
+  with an earlier PR in the set is skipped too (its files are listed in `matrix.json`, and whether it conflicts with
+  the base itself or only with the PRs before it). Each set becomes the branch `boot-matrix/<set>`; an empty set
+  (`main=`) is the base alone, the row to compare the others with. A set's branch that is checked out in the
+  repository stops the merge before anything is written.
+* `run` first checks that the tree holds the set's head: `merge` writes the blob id of every file of that head to
+  `<matrix>/<set>/files.json`, and a tree that lacks one of them or holds other content stops the run (exit 2) before
+  anything is built. CRLF line ends count as the same file; files the head does not have (a build folder) are not
+  looked at. It then builds `runtime/` in the tree, in a build folder of the head's own
+  (`runtime/build-boot-matrix-<head>`, so an earlier set's binary is never reused), or takes `--gta6rt`: such a run
+  is recorded as built `prebuilt (unverified)`, since nothing shows which source the binary came from. It runs
+  `--run --trace --trace-d3d12` with `LEONIDA_D3D12=vulkan` and stops the process tree at `--timeout` (600 s). Each
+  run gets a fresh `LEONIDA_SAVE_DIR`, and a fresh overlay unless `--overlay` names one, so what an earlier run wrote
+  cannot change it. The traces stay in `<matrix>/<set>/runN/`; `result.json` has the stop, the D3D12 call count, the
+  last call and the run's options (`--env` names, timeout, overlay, configuration).
+* The `Shaders` column compares the library's `translation_sources.sha256` (written by `make_game.py`) with the
+  same digest over the tree: `stale` means the library came from another translator, a common reason a stop does
+  not reproduce.
+* `report` prints the Markdown table (or `--json`), with the newest run of each set's current head. Both pass on
+  only a fixed list of fields, each checked for the form it should have: the base and the heads as commits, set
+  names, each PR's number, status and why it was skipped, the build and shader state, the stop's kind, exit or
+  exception code, module+RVA and access kind, the counts, the run's options (`LEONIDA_*` names, others counted) and
+  the last D3D12 call as number, label and outcome. A label of the shape the runtime writes
+  (`ID3D12Device::CreateFence`, `Xbox CreatePlacedResourceX (device slot 133)`) is shown whole, one with free text
+  after its name is cut to the name, anything else is `(other)`; an outcome, exception code or access kind of
+  another form is `other`, and a location outside every known module is `unmapped`. The refs given for the base and
+  the PRs, merge_check's verdicts, conflicted file names, the access address and the loader's error message (it can
+  name a path) stay in `matrix.json` and `result.json` on your machine. A `last exception` row is the last exception
+  the trace recorded before the process ended; exceptions are logged before handlers run, so it is where to look
+  first, not proof of the cause.
+
+## 7. Limits
 
 The retail executable is not in the package, so this page is untested against it; the tool and the trace formats
 are tested on synthetic fixtures and on `tiny_game` (which has no D3D12 calls). The present slots (Q6) and the
