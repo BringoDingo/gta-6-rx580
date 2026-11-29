@@ -1396,12 +1396,16 @@ private:
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties_(physical_, &memory);
         constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        // Prefer CPU-cached memory: write_capture reads every texel back on the presenting thread, and reads from
+        // write-combined memory (the first host-visible type on AMD) are uncached (measured on an RX 580: the title's
+        // present thread spent its time there, 33-42 frames/s falling to 1.5 with LEONIDA_CAPTURE_EVERY=1).
         std::uint32_t type = UINT32_MAX;
-        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
-            if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) {
-                type = i;
-                break;
-            }
+        for (const VkMemoryPropertyFlags want : {wanted | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, wanted}) {
+            for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
+                if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & want) == want)
+                    type = i;
+            if (type != UINT32_MAX) break;
+        }
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocate.allocationSize = requirements.size;
         allocate.memoryTypeIndex = type;
@@ -1456,9 +1460,12 @@ private:
         const std::uint64_t number = presented_;
         const std::size_t texels = std::size_t(extent.width) * extent.height;
         if (!capture_ptr_ || !texels || texels > capture_size_ / 4) return;
+        const auto started = std::chrono::steady_clock::now();
+        // One bulk copy out of the mapping (wide loads), then the per-texel work on cached memory.
+        const std::vector<std::uint8_t> texel_bytes(capture_ptr_, capture_ptr_ + texels * 4);
         std::vector<std::uint8_t> rgb(texels * 3);
         std::uint64_t sum[3] = {0, 0, 0};
-        const std::uint8_t* src = capture_ptr_;
+        const std::uint8_t* src = texel_bytes.data();
         switch (format) {
         case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_SRGB:
@@ -1531,8 +1538,9 @@ private:
                   << ") extent " << extent.width << 'x' << extent.height << " mean rgb " << std::fixed
                   << std::setprecision(2) << mean[0] << ' ' << mean[1] << ' ' << mean[2] << '\n';
         ++capture_written_;
-        std::fprintf(stderr, "[rt] present: capture %s (%ux%u, mean rgb %.2f %.2f %.2f)\n", name, extent.width,
-                     extent.height, mean[0], mean[1], mean[2]);
+        std::fprintf(stderr, "[rt] present: capture %s (%ux%u, mean rgb %.2f %.2f %.2f, %.1f ms)\n", name, extent.width,
+                     extent.height, mean[0], mean[1], mean[2],
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     }
 
     // (Re)creates the swapchain for the surface's current size. A zero-sized surface (minimised) leaves no
