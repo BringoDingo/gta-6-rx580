@@ -189,6 +189,9 @@ public:
             // LOCAL: LEONIDA_CAPTURE_AFTER=<n> starts capturing at presented frame n, so a long run's limit is not
             // spent on its menus before the world.
             if (const char* after = std::getenv("LEONIDA_CAPTURE_AFTER")) capture_after_ = std::max(0, std::atoi(after));
+            // LOCAL: LEONIDA_CAPTURE_RING=1 never stops at the limit: captures overwrite ring_000..ring_<limit-1>, so the
+            // last frames of a run are on disk however long it ran (index.txt names the real frame).
+            if (const char* ring = std::getenv("LEONIDA_CAPTURE_RING")) capture_ring_ = *ring && *ring != '0';
             std::fprintf(stderr, "[rt] present: capture on: every %d presented frame(s), at most %d, into %s\n",
                          capture_every_, capture_limit_, capture_dir_.c_str());
             // LOCAL DIAGNOSTIC: LEONIDA_CAPTURE_SOURCE=1 also reads back the presented source texture itself.
@@ -549,7 +552,7 @@ private:
 
         // The ordinal counts accepted presents, not submissions or deferred requests. Decide after
         // draining the previous disk sample and any acquire/recreate retry; an unshown attempt consumes no slot.
-        const bool disk_sample = capture_to_disk_ && capture_written_ < capture_limit_ &&
+        const bool disk_sample = capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
                                  presented_ >= std::uint64_t(capture_after_) &&
                                  presented_ % std::uint64_t(capture_every_) == 0;
         const bool inspect = splash_owner_ && capture_ptr_;
@@ -1502,7 +1505,11 @@ private:
         default: return;  // not a format the capture can be written from (recreate() refused the others)
         }
         char name[64];
-        std::snprintf(name, sizeof name, "frame_%05llu.ppm", static_cast<unsigned long long>(number));
+        if (capture_ring_)
+            std::snprintf(name, sizeof name, "ring_%03llu.ppm",
+                          static_cast<unsigned long long>(capture_written_ % std::uint64_t(capture_limit_)));
+        else
+            std::snprintf(name, sizeof name, "frame_%05llu.ppm", static_cast<unsigned long long>(number));
         std::string path = capture_dir_;
         if (path.back() != '/' && path.back() != '\\') path += '/';
         path += name;
@@ -1858,6 +1865,7 @@ private:
     int capture_every_ = 30;  // presented frames between files
     int capture_limit_ = 24;  // files at most
     int capture_after_ = 0;   // the first presented frame that may be captured
+    bool capture_ring_ = false;  // LEONIDA_CAPTURE_RING: overwrite capture_limit_ files in turn
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
 
