@@ -5463,6 +5463,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (clamped) {
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
                 vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
@@ -5666,6 +5667,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
                 vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
@@ -5743,6 +5745,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                             &graphics.tail_set, 0, nullptr);
                 vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
                                   graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
                 vk.dispatch_indirect(command_buffer, p.indirect_clamp.buffer, p.indirect_clamp.offset + pass * clamped_record);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -5783,11 +5786,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                             &graphics.tail_set, 0, nullptr);
                 vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
                                   graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
                 vk.dispatch(command_buffer, gx, gy, gz);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
                 mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
             }
+            if constexpr (Checkpoints)
+                if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer);
             vk.begin_rendering(command_buffer, &rendering);
 
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);

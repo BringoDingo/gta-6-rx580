@@ -112,7 +112,7 @@ struct VulkanDeviceFunctions {
     X(vkCmdResolveImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCreateSampler) X(vkDestroySampler)        \
     X(vkCmdBeginConditionalRenderingEXT) X(vkCmdEndConditionalRenderingEXT) X(vkCreateQueryPool)               \
     X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp)    \
-    X(vkCmdCopyQueryPoolResults) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDrawIndirectCount)    \
+    X(vkGetQueryPoolResults) X(vkCmdCopyQueryPoolResults) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDrawIndirectCount)    \
     X(vkCmdDrawIndexedIndirectCount) X(vkCmdDispatchIndirect) X(vkGetBufferDeviceAddress)                      \
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCreateAccelerationStructureKHR)                             \
     X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureDeviceAddressKHR)                         \
@@ -3203,6 +3203,7 @@ private:
             ~Replayed() {
                 submit_phases::add(submit_phases::replay, std::uint64_t(submit_phases::now_ns() - start));
                 submit_phases::submitted();
+                gpu_profile::Profiler::get().maybe_report();  // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE
             }
         } replayed;
         if (context_.input_probe_)
@@ -3747,10 +3748,21 @@ private:
                                      kind_ == QueueKind::compute ? "compute" : "copy";
             diagnostics = fault.begin_submission(execute_call, queue_, queue_kind, lists.size());
         }
+        // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE timestamps for this submission (gpu_profile.h).
+        gpu_profile::Pool* profile = nullptr;
+        if (execute_call && kind_ != QueueKind::copy && gpu_profile::enabled()) {
+            auto& profiler = gpu_profile::Profiler::get();
+            profiler.set_functions({context_.device(), context_.vk.vkCreateQueryPool, context_.vk.vkDestroyQueryPool,
+                                    context_.vk.vkCmdResetQueryPool, context_.vk.vkCmdWriteTimestamp,
+                                    context_.vk.vkGetQueryPoolResults, context_.timestamp_period()});
+            profile = profiler.acquire(kind_ == QueueKind::compute ? 1 : 0);
+            if (profile) profiler.begin(profile, command_buffer);
+        }
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto& list = prepared[i];
             if (execute_call && i < diagnostics.lists.size()) {
-                const CheckpointRecorder recorder{checkpoint, diagnostics, context_.device_fault()->pipeline_names, i};
+                CheckpointRecorder recorder{checkpoint, diagnostics, context_.device_fault()->pipeline_names, i};
+                recorder.profile = profile;
                 emit_commands<true>(list, command_buffer, replay, &next_tracker, &open_labels, &recorder);
             } else {
                 emit(list, command_buffer, replay, &next_tracker, &open_labels);
@@ -3759,6 +3771,7 @@ private:
             readback_stages |= list.readback_src_stages;
         }
         close_labels(command_buffer, replay, open_labels);
+        if (profile) gpu_profile::Profiler::get().end(profile, command_buffer);
         // Only flush GPU writes to the host domain when this batch actually wrote to a readback buffer.
         if (wrote_readback) {
             const VkPipelineStageFlags2 allowed = queue_supported_stages(kind_);

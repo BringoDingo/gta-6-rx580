@@ -24043,6 +24043,12 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
                                                  {false, true, leonida::aftermath::extra_config_flags()});
         info.device_diagnostics_config = fault.diagnostics_config;
     }
+    // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE records through the checkpoint recorder, which needs the diagnostics
+    // object (no fault extensions are enabled for it).
+    if (!info.device_fault_diagnostics && leonida::gpu_profile::enabled()) {
+        info.device_fault_diagnostics = true;
+        std::fprintf(stderr, "[rt] gpu profile: on, a report every %.0f s\n", leonida::gpu_profile::period_seconds());
+    }
     if (leonida::device_markers_requested() && !info.device_fault_diagnostics)
         std::fprintf(stderr, "[rt] device-markers: unavailable: LEONIDA_DEVICE_MARKERS=1 needs LEONIDA_DEVICE_FAULT=1 "
                              "or 2\n");

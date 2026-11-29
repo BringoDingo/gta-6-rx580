@@ -11,6 +11,7 @@
 #include "address_binding.h"  // LEONIDA_ADDRESS_BINDINGS: the bound object at a fault address
 
 #include "compile_gate_policy.h"
+#include "gpu_profile.h"  // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE
 #include "vulkan_device_markers.h"
 
 #include <algorithm>
@@ -205,9 +206,40 @@ struct CheckpointRecorder {
     CheckpointSubmission& submission;
     const std::unordered_map<std::uintptr_t, CheckpointShaders>& pipeline_names;
     std::size_t list;
+    gpu_profile::Pool* profile = nullptr;  // LEONIDA_GPU_PROFILE: this submission's timestamps
+    mutable gpu_profile::Label last_draw{};
+
+    // LEONIDA_GPU_PROFILE: a helper pass (indirect clamp, mesh shader run as compute) starts here.
+    void helper(VkCommandBuffer buffer, gpu_profile::Kind kind) const {
+        if (profile) gpu_profile::Profiler::get().mark(profile, buffer, {kind, last_draw.a, last_draw.b, last_draw.pipeline});
+    }
+    // LEONIDA_GPU_PROFILE: the draw that the last record() named resumes (after a helper pass of its own).
+    void redraw(VkCommandBuffer buffer) const {
+        if (profile) gpu_profile::Profiler::get().mark(profile, buffer, last_draw);
+    }
 
     void record(VkCommandBuffer buffer, std::size_t command, CheckpointKind kind,
                 VkPipeline pipeline = VK_NULL_HANDLE, std::uintptr_t id = 0) const {
+        if (profile) {
+            gpu_profile::Label label{};
+            switch (kind) {
+            case CheckpointKind::draw: label.kind = gpu_profile::Kind::draw; break;
+            case CheckpointKind::dispatch: label.kind = gpu_profile::Kind::dispatch; break;
+            case CheckpointKind::copy: label.kind = gpu_profile::Kind::copy; break;
+            case CheckpointKind::resolve: label.kind = gpu_profile::Kind::resolve; break;
+            case CheckpointKind::clear: label.kind = gpu_profile::Kind::clear; break;
+            }
+            if (kind == CheckpointKind::draw || kind == CheckpointKind::dispatch) {
+                const auto names = pipeline_names.find(id);
+                if (names != pipeline_names.end()) {
+                    label.a = names->second[0];
+                    label.b = names->second[1];
+                }
+                label.pipeline = id;
+                if (kind == CheckpointKind::draw) last_draw = label;
+            }
+            gpu_profile::Profiler::get().mark(profile, buffer, label);
+        }
         if (!set) return;
         const auto marker = CheckpointMarker::encode(submission.sequence, list, command, kind);
         if (!marker) return;
