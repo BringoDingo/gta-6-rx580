@@ -1,3 +1,6 @@
+> [!NOTE]
+> These translations were written for the upstream project (Leonida Continued) and describe its Direct3D 12 runtime. They are **not** about this fork (gta-6-rx580), which is not Leonida and does not run the game yet. See the [main README](../../README.md).
+
 # Community quickstarts (other languages)
 
 The English documentation ([`README.md`](../../README.md), [`CONTRIBUTING.md`](../../CONTRIBUTING.md), and
