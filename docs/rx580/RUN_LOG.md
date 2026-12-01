@@ -104,3 +104,16 @@ The offline oracle suite (19 tools, 150 programs, seed 7) passed identically at 
 control-flow structure the fuzzers do not generate.
 
 DiffExec was repaired meanwhile (docs/rx580/DIFF_EXEC.md); it has not yet been run on this known pair.
+
+### Study of the unwrap (2026-12-02, offline)
+- What it changes: in the 87 failing-subset modules, translating with and without `unwrap_known_pc_guards` differs only by
+  removed `if (%pc == g) { ... }` wrappers: 4,579 of them (about 50 per module), each one OpLoad, OpIEqual,
+  OpSelectionMerge, OpBranchConditional, OpBranch and two OpLabels. Metadata (control_flow, lds_bytes, capabilities,
+  subgroup size) is identical.
+- Fuzzer search for a counterexample: tools/cf_diff.py (control-flow/EXEC differential fuzzer against a reference model),
+  1,200 programs, wave 32 and 64, two seeds, with the unwrap on and with the call removed: 4,800 passes each, 0 mismatches.
+  So the unwrap is not wrong in the control-flow shapes the fuzzer generates. What it does not generate: workgroup barriers,
+  LDS, wave operations and exec-dependent memory access, which is where the unwrap's purpose (barrier placement) and a
+  Polaris compiler difference would show.
+- Open: which of the 87 modules matter. DiffExec (repaired) on this known pair (main pack with the unwrap, diff pack
+  without it) would name them in one run.
