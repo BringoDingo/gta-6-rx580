@@ -5075,6 +5075,9 @@ if(TARGET Vulkan::Headers)
     add_test(NAME subgroup_size COMMAND subgroup_size_test)
     add_executable(conservative_raster_test test/conservative_raster_test.cpp)
     add_test(NAME conservative_raster COMMAND conservative_raster_test)
+    # The differential-execution verdict (src/diff_exec_verdict.h) from synthetic counters.
+    add_executable(diff_exec_verdict_test test/diff_exec_verdict_test.cpp)
+    add_test(NAME diff_exec_verdict COMMAND diff_exec_verdict_test)
     # The GPU address arena's size from LEONIDA_ARENA_MB and synthetic device buffer limits.
     add_executable(arena_size_test test/arena_size_test.cpp)
     target_link_libraries(arena_size_test PRIVATE Vulkan::Headers)

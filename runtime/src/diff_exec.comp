@@ -1,27 +1,41 @@
 #version 450
-// LOCAL DIAGNOSTIC (differential execution): the two passes that bracket a title dispatch run with an old and a new
-// translation of one shader. See shims/d3d12_vulkan_device.cpp (DiffExec) and docs/rx580/DIFF_EXEC.md.
-//   mode 0, undo:    wherever A differs from B, A takes B's dword (A is the GPU address arena, B the snapshot taken
-//                    before the old translation ran).
-//   mode 1, compare: wherever A differs from B, count it into the result block at `out_`.
-// Both walk dwords [first_dword, first_dword + dwords) of the two buffers.
+// LOCAL DIAGNOSTIC (differential execution): the passes that bracket a title dispatch run with an old and a new
+// translation of one shader. See shims/d3d12_diff_exec.h, src/diff_exec_verdict.h and docs/rx580/DIFF_EXEC.md.
+//   A: the GPU address arena   B: snapshot O1 (after the old module's first run)   C: snapshot P (before any run)
+//   S: a bit per dword, set where the arena equals B (what the old module's second run left)
+//   mode 0, undo:      wherever the arena differs from P, it takes P's dword back.
+//   mode 1, stability: sets S's bit for every dword where the arena (after the old module's second run) equals B.
+//   mode 2, classify:  the arena now holds the new module's result N. Counts, per dword, into the result block:
+//                      wrote (P != O1), unstable (S clear), and, where S is set and N != O1, one of extra (old did
+//                      not write it), missing (old wrote it, N is still P) or value (both wrote it, to different
+//                      values; low8 when they differ only in the low 8 bits). 4 samples are kept per category.
+// All walk dwords [first_dword, first_dword + dwords) of the buffers. Nothing here assumes a dword is a float.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Bits { uint b[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Result {
-    uint count;       // dwords that differ
-    uint first;       // lowest differing dword index (the host starts it at 0xffffffff)
-    uint nsamples;    // differing dwords seen, a sample slot each while there is room
-    uint close;       // of the differing dwords, those whose float values are within 1e-3 relative
-    uint samples[24]; // 8 x {dword index, A, B}
+    uint wrote;
+    uint unstable;
+    uint extra;
+    uint missing;
+    uint value;
+    uint low8;
+    uint first;       // lowest dword index with a real difference (the host starts it at 0xffffffff)
+    uint pad0;
+    uint seen[3];     // real differences met per category (extra, missing, value): the sample slot to take
+    uint pad1;
+    uint samples[36]; // [category 3][slot 4][index, N, O1]
 };
 
 layout(push_constant) uniform Params {
     uint64_t a;
     uint64_t b;
+    uint64_t c;
+    uint64_t s;
     uint64_t out_;
     uint mode;
     uint first_dword;
@@ -33,24 +47,47 @@ void main() {
     if (i >= pc.dwords) return;
     const uint g = pc.first_dword + i;
     Words A = Words(pc.a);
-    Words B = Words(pc.b);
-    const uint va = A.w[g];
-    const uint vb = B.w[g];
-    if (va == vb) return;
     if (pc.mode == 0u) {
-        A.w[g] = vb;
+        Words C = Words(pc.c);
+        const uint vc = C.w[g];
+        if (A.w[g] != vc) A.w[g] = vc;
+        return;
+    }
+    Words B = Words(pc.b);
+    const uint n = A.w[g];
+    const uint o1 = B.w[g];
+    if (pc.mode == 1u) {
+        if (n == o1) atomicOr(Bits(pc.s).b[g >> 5], 1u << (g & 31u));
         return;
     }
     Result r = Result(pc.out_);
-    atomicAdd(r.count, 1u);
-    atomicMin(r.first, g);
-    const uint k = atomicAdd(r.nsamples, 1u);
-    if (k < 8u) {
-        r.samples[k * 3u] = g;
-        r.samples[k * 3u + 1u] = va;
-        r.samples[k * 3u + 2u] = vb;
+    const uint p = Words(pc.c).w[g];
+    const bool old_wrote = p != o1;
+    if (old_wrote) atomicAdd(r.wrote, 1u);
+    const bool stable = (Bits(pc.s).b[g >> 5] & (1u << (g & 31u))) != 0u;
+    if (!stable) {
+        atomicAdd(r.unstable, 1u);
+        return;
     }
-    const float fa = uintBitsToFloat(va);
-    const float fb = uintBitsToFloat(vb);
-    if (abs(fa - fb) <= 1e-3 * max(abs(fa), abs(fb)) + 1e-6) atomicAdd(r.close, 1u);
+    if (n == o1) return;
+    uint category;
+    if (!old_wrote) {
+        category = 0u;
+        atomicAdd(r.extra, 1u);
+    } else if (n == p) {
+        category = 1u;
+        atomicAdd(r.missing, 1u);
+    } else {
+        category = 2u;
+        atomicAdd(r.value, 1u);
+        if (((n ^ o1) & 0xffffff00u) == 0u) atomicAdd(r.low8, 1u);
+    }
+    atomicMin(r.first, g);
+    const uint k = atomicAdd(r.seen[category], 1u);
+    if (k < 4u) {
+        const uint at = (category * 4u + k) * 3u;
+        r.samples[at] = g;
+        r.samples[at + 1u] = n;
+        r.samples[at + 2u] = o1;
+    }
 }
