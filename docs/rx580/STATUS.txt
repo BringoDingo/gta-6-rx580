@@ -89,6 +89,17 @@ WHAT WOULD HELP MOST (if I could choose)
    candidate modules in halves (about 10 runs, 5 hours), or bisect translator
    commits (about 6 runs, 4 hours).
 
+UPDATE 2026-12-01
+- Valid bisect results (runs that reached the take-control prompt): half A fails, the 87-module subset fails twice, and
+  the six suspects from the first differential run (bis20) do not break the world on their own. Earlier "narrowed to
+  14 modules" claims came from runs that skipped the first 3D scene and are withdrawn.
+- The runtime now has a differential-execution mode (LEONIDA_DIFF_PACK, docs/rx580/DIFF_EXEC.md) that runs the old
+  and new translation of each library program on the same memory and reports differences. It works, but its list is
+  noisy and no culprit module is confirmed yet.
+- The old translator (commit 559731325) is reproduced byte for byte, so a full old-translator pack is possible.
+- The three open problems are unchanged: the missing gameplay world with the new pack, the 64-row banding, and the
+  overexposure against the dark reference clip.
+
 SAFE NEXT STEPS THAT NEED NO DECISION
 - Keep the old pack as the working pack until the translator regression is
   found.

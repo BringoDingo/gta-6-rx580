@@ -884,6 +884,8 @@ struct QueryPool {
     std::uint32_t streams = 0;
 };
 
+struct ReplayFunctions;
+
 // A compute pipeline as replay needs it. code_base is the console VA of the shader's FSSM blob (push-constant
 // dwords 34-35), 0 when the shader does not read it.
 struct ComputePipeline {
@@ -911,6 +913,14 @@ struct ComputePipeline {
     // one). Null: nobody is told. Called while a submission is prepared: it must never block or allocate (the only lock it may take is a non-blocking try_lock, on the first request of a pipeline and of a variant).
     void (*requested)(void*, std::uint32_t variant) = nullptr;
     void* request_context = nullptr;
+    // LOCAL DIAGNOSTIC (differential execution, LEONIDA_DIFF_PACK; see docs/rx580/DIFF_EXEC.md): called at a dispatch
+    // of this pipeline once it is built. `run(pipeline)` records the title's dispatch (bind, set 0, push constants,
+    // dispatch) with the pipeline it is given. A hook that returns true recorded the dispatch itself, as the title's
+    // pipeline's run among others; false: replay records it as usual. Null: no twin pipeline.
+    bool (*diff)(void* context, VkCommandBuffer command_buffer, const ReplayFunctions& vk,
+                 VkPipeline pipeline, const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y,
+                 std::uint32_t z) = nullptr;
+    void* diff_context = nullptr;
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -5684,18 +5694,24 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = p.pipeline.code_base;
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
-            if (p.pipeline.bindless_set) {
-                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
-                                        &set0, 0, nullptr);
-            }
-            if (p.pipeline.tail_set)
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 1, 1,
-                                        &p.pipeline.tail_set, 0, nullptr);
-            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                              p.pipeline.push_bytes ? p.pipeline.push_bytes : sizeof(data), &data);
-            vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+            const auto record = [&](VkPipeline pipeline) {
+                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                if (p.pipeline.bindless_set) {
+                    const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
+                                            &set0, 0, nullptr);
+                }
+                if (p.pipeline.tail_set)
+                    vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 1, 1,
+                                            &p.pipeline.tail_set, 0, nullptr);
+                vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                  p.pipeline.push_bytes ? p.pipeline.push_bytes : sizeof(data), &data);
+                vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+            };
+            if (!(p.pipeline.diff &&
+                  p.pipeline.diff(p.pipeline.diff_context, command_buffer, vk, p.pipeline.pipeline, record,
+                                  dispatch->x, dispatch->y, dispatch->z)))
+                record(p.pipeline.pipeline);
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (raster.state) {
             const Draw* draw = raster.state;

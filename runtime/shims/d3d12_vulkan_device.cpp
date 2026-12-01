@@ -31,6 +31,7 @@
 #include "d3d12_xs_native_pso.h"
 #include "dxgi_com.h"
 #include "../src/arena_size.h"
+#include "../src/diff_exec_spv.h"
 #include "../src/command_list_epochs.h"
 #include "../src/value_write_sink.h"
 #include "../src/address_guard.h"
@@ -12122,6 +12123,385 @@ private:
     VkResult result_ = VK_SUCCESS;
 };
 
+// LOCAL DIAGNOSTIC (differential execution, docs/rx580/DIFF_EXEC.md). LEONIDA_DIFF_PACK=<shader pack> names a second pack
+// whose library compute modules are the "old" translation of the programs the main pack (LEONIDA_SHADERS) holds. At a
+// sampled dispatch of a program that exists in both, replay records, on the title's own memory:
+//   1. a snapshot P of the live part of the GPU address arena,
+//   2. the old module's dispatch, and a snapshot O1 of the arena after it,
+//   3. an undo (arena := P wherever they differ), the old module's dispatch again, and a compare of the arena with O1
+//      (what the old module does differently from itself: atomics order, timing, the CPU writing meanwhile),
+//   4. an undo, then the title's dispatch with the main pack's module (the memory ends as without the diagnostic),
+//      and a compare of the arena with O1 (old against new), and of P with O1 (what the old module wrote).
+// The result lines are printed by a poller thread as the GPU finishes them. Both packs must use the same descriptor
+// hash and table layout (the runtime picks one for the whole run), or the old module reads another set 0.
+// The descriptor heaps the CPU keeps rewriting are left out. Only the arena is compared: writes to title memory outside
+// it are not seen. The undo copies the snapshot back over what the old module changed, so a dword the CPU writes
+// there during the few milliseconds of a job can be lost; this is a diagnostic, not for play.
+class DiffExec {
+public:
+    static DiffExec* get(DeviceState& device) {
+        static DiffExec* instance = [&device]() -> DiffExec* {
+            char dir[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_DIFF_PACK", dir, sizeof(dir));
+            if (!n || n >= sizeof(dir)) return nullptr;
+            auto* d = new DiffExec(device, dir);
+            if (!d->setup()) {
+                std::fprintf(stderr, "[diff] could not set up differential execution; it is off\n");
+                return nullptr;
+            }
+            return d;
+        }();
+        return instance;
+    }
+
+    // Is this library program a candidate at all.
+    bool wants(const std::string& name) const {
+        if (name.rfind("library/", 0) != 0) return false;
+        if (only_.empty()) return true;
+        for (const auto& part : only_)
+            if (name.find(part) != std::string::npos) return true;
+        return false;
+    }
+
+    std::vector<std::uint32_t> read_alt(const leonida::ShaderEntry& entry) const {
+        for (const std::string& file : {entry.name + ".spv", entry.spv_file}) {
+            if (file.empty()) continue;
+            std::ifstream in(alt_dir_ / file, std::ios::binary | std::ios::ate);
+            if (!in) continue;
+            const auto size = std::size_t(in.tellg());
+            if (size < 20 || size % 4) continue;
+            std::vector<std::uint32_t> words(size / 4);
+            in.seekg(0);
+            if (!in.read(reinterpret_cast<char*>(words.data()), std::streamsize(size))) continue;
+            if (words[0] == 0x07230203u) return words;
+        }
+        return {};
+    }
+
+    void note_skip(const std::string& name, const char* why) {
+        std::fprintf(stderr, "[diff] %s: %s\n", name.c_str(), why);
+    }
+
+    // Per-program sampling: a job at the first dispatch after the twin is built, then every `every_` dispatches, at
+    // most `runs_` times, and no sooner than LEONIDA_DIFF_AFTER seconds into the process.
+    bool due(const std::atomic<unsigned>& jobs, const std::atomic<unsigned>& next_due, unsigned seen) {
+        if (GetTickCount64() < after_ms_) return false;
+        if (!armed()) return false;
+        if (jobs.load() >= runs_ || seen < next_due.load()) return false;
+        if (slots_used_.load() >= kSlots) return false;
+        return true;
+    }
+    unsigned every() const { return every_; }
+
+    // LEONIDA_DIFF_ARM=<file>: jobs only run while that file exists (checked twice a second), so an outside watcher can
+    // start them when the scene it cares about is on screen.
+    bool armed() {
+        if (arm_path_.empty()) return true;
+        const std::uint64_t now = GetTickCount64();
+        if (now - arm_checked_ms_.load() >= 500) {
+            arm_checked_ms_.store(now);
+            armed_.store(GetFileAttributesA(arm_path_.c_str()) != INVALID_FILE_ATTRIBUTES);
+        }
+        return armed_.load();
+    }
+
+    // Records one job. false: nothing was recorded (the title's dispatch is then recorded by replay as usual).
+    bool record(VkCommandBuffer cb, const leonida::ReplayFunctions& vk, VkPipeline normal, VkPipeline old_pipeline,
+                const std::function<void(VkPipeline)>& run, const std::string& name, unsigned occurrence, std::uint32_t x,
+                std::uint32_t y, std::uint32_t z) {
+        if (!vk.copy_buffer || !vk.fill_buffer || !vk.pipeline_barrier || !vk.bind_pipeline || !vk.push_constants ||
+            !vk.dispatch)
+            return false;
+        const std::vector<Span> spans = live_spans();
+        if (spans.empty()) return false;
+        const unsigned slot = slots_used_.fetch_add(1);
+        if (slot >= kSlots) return false;
+        std::uint8_t* base = res_map_ + std::size_t(slot) * kSlotBytes;
+        std::memset(base, 0, kSlotBytes);
+        for (unsigned part = 0; part < 3; ++part)
+            *reinterpret_cast<std::uint32_t*>(base + kHeader + part * kResultBytes + 4) = 0xffffffffu;  // `first`
+        VkDeviceSize bytes = 0;
+        for (const auto& s : spans) bytes += s.end - s.begin;
+        {
+            std::lock_guard lock(jobs_mutex_);
+            jobs_.push_back({slot, name, occurrence, x, y, z, bytes});
+        }
+        const VkBuffer arena = dev_.arena.buffer;
+        const VkDeviceAddress arena_addr = dev_.arena.address;
+        const VkDeviceAddress out_addr = res_addr_ + VkDeviceAddress(slot) * kSlotBytes + kHeader;
+        const auto barrier = [&] {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                                nullptr, 0, nullptr);
+        };
+        const auto copy_out = [&](VkBuffer to) {
+            std::vector<VkBufferCopy> regions;
+            regions.reserve(spans.size());
+            for (const auto& s : spans) regions.push_back({s.begin, s.begin, s.end - s.begin});
+            vk.copy_buffer(cb, arena, to, std::uint32_t(regions.size()), regions.data());
+        };
+        struct Params {
+            std::uint64_t a, b, out;
+            std::uint32_t mode, first_dword, dwords;
+        };
+        const auto pass = [&](std::uint32_t mode, VkDeviceAddress a, VkDeviceAddress b, VkDeviceAddress out) {
+            vk.bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_);
+            for (const auto& s : spans) {
+                Params params{a, b, out, mode, std::uint32_t(s.begin / 4), std::uint32_t((s.end - s.begin) / 4)};
+                vk.push_constants(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+                const std::uint64_t groups = (std::uint64_t(params.dwords) + 255) / 256;
+                vk.dispatch(cb, std::uint32_t(std::min<std::uint64_t>(groups, 65535)),
+                            std::uint32_t((groups + 65534) / 65535), 1);
+            }
+        };
+        const VkDeviceAddress p_addr = snap_addr_[0], o_addr = snap_addr_[1];
+        barrier();
+        copy_out(snap_[0]);                                 // P
+        barrier();
+        run(old_pipeline);                                  // old
+        barrier();
+        copy_out(snap_[1]);                                 // O1
+        barrier();
+        pass(0, arena_addr, p_addr, 0);                     // undo
+        barrier();
+        run(old_pipeline);                                  // old again
+        barrier();
+        pass(1, arena_addr, o_addr, out_addr + 0 * kResultBytes);  // noise: old again vs old
+        barrier();
+        pass(0, arena_addr, p_addr, 0);                     // undo
+        barrier();
+        run(normal);                                        // the title's dispatch, the main pack's module
+        barrier();
+        pass(1, arena_addr, o_addr, out_addr + 1 * kResultBytes);  // new vs old
+        pass(1, p_addr, o_addr, out_addr + 2 * kResultBytes);      // what old wrote
+        barrier();
+        vk.fill_buffer(cb, res_buf_, VkDeviceSize(slot) * kSlotBytes, 4, kDone);
+        barrier();
+        return true;
+    }
+
+private:
+    static constexpr unsigned kSlots = 4096, kSlotBytes = 512, kHeader = 16, kResultBytes = 128;
+    static constexpr std::uint32_t kDone = 0xd00df00du;
+    struct Span {
+        VkDeviceSize begin, end;
+    };
+    struct Job {
+        unsigned slot;
+        std::string name;
+        unsigned occurrence;
+        std::uint32_t x, y, z;
+        VkDeviceSize bytes;
+    };
+
+    DiffExec(DeviceState& device, std::string dir) : dev_(device), alt_dir_(std::move(dir)) {}
+
+    static unsigned env_unsigned(const char* name, unsigned fallback) {
+        char v[32] = {};
+        const DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
+        return n && n < sizeof(v) ? unsigned(std::strtoul(v, nullptr, 10)) : fallback;
+    }
+
+    bool setup() {
+        auto& vk = dev_.context->vk;
+        if (!dev_.arena.buffer || !dev_.arena.size || !vk.vkGetBufferDeviceAddress) return false;
+        runs_ = env_unsigned("LEONIDA_DIFF_RUNS", 3);
+        every_ = std::max(1u, env_unsigned("LEONIDA_DIFF_EVERY", 100));
+        after_ms_ = GetTickCount64() + std::uint64_t(env_unsigned("LEONIDA_DIFF_AFTER", 0)) * 1000;
+        char arm[MAX_PATH] = {};
+        if (const DWORD n = GetEnvironmentVariableA("LEONIDA_DIFF_ARM", arm, sizeof(arm)); n && n < sizeof(arm))
+            arm_path_ = arm;
+        char only[512] = {};
+        if (const DWORD n = GetEnvironmentVariableA("LEONIDA_DIFF_ONLY", only, sizeof(only)); n && n < sizeof(only)) {
+            std::string text(only);
+            for (std::size_t at = 0; at < text.size();) {
+                const std::size_t end = std::min(text.find(',', at), text.size());
+                if (end > at) only_.push_back(text.substr(at, end - at));
+                at = end + 1;
+            }
+        }
+        cap_bytes_ = VkDeviceSize(env_unsigned("LEONIDA_DIFF_WINDOW_MB", 768)) << 20;
+        cap_bytes_ = std::min<VkDeviceSize>(cap_bytes_, dev_.arena.size);
+        const VkDevice device = dev_.info.device;
+        const auto make_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags required,
+                                     VkMemoryPropertyFlags preferred, VkBuffer& buffer, VkDeviceMemory& memory,
+                                     VkDeviceAddress& address, void** mapped) {
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = size;
+            info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            dev_.share(info);
+            if (vk.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
+            VkMemoryRequirements requirements{};
+            vk.vkGetBufferMemoryRequirements(device, buffer, &requirements);
+            memory = dev_.allocate(requirements, required, preferred, nullptr, true);
+            if (!memory || vk.vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) return false;
+            VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            bda.buffer = buffer;
+            address = vk.vkGetBufferDeviceAddress(device, &bda);
+            if (mapped && vk.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS) return false;
+            return true;
+        };
+        for (int i = 0; i < 2; ++i)
+            if (!make_buffer(cap_bytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                             0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, snap_[i], snap_mem_[i], snap_addr_[i], nullptr)) {
+                std::fprintf(stderr, "[diff] cannot allocate two %llu MiB snapshot buffers\n",
+                             static_cast<unsigned long long>(cap_bytes_ >> 20));
+                return false;
+            }
+        void* mapped = nullptr;
+        if (!make_buffer(VkDeviceSize(kSlots) * kSlotBytes,
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, res_buf_, res_mem_,
+                         res_addr_, &mapped))
+            return false;
+        res_map_ = static_cast<std::uint8_t*>(mapped);
+        std::memset(res_map_, 0, std::size_t(kSlots) * kSlotBytes);
+        VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 40};
+        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push;
+        if (vk.vkCreatePipelineLayout(device, &layout_info, nullptr, &layout_) != VK_SUCCESS) return false;
+        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        module_info.codeSize = sizeof(leonida::diff_exec_spirv);
+        module_info.pCode = leonida::diff_exec_spirv;
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (vk.vkCreateShaderModule(device, &module_info, nullptr, &module) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pipeline_info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pipeline_info.stage.module = module;
+        pipeline_info.stage.pName = "main";
+        pipeline_info.layout = layout_;
+        if (vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &pipe_) != VK_SUCCESS)
+            return false;
+        std::thread([this] { poll(); }).detach();
+        std::fprintf(stderr, "[diff] differential execution on: old modules from %s; %u job(s) per program, one per %u "
+                             "dispatches; window up to %llu MiB of the arena\n",
+                     alt_dir_.string().c_str(), runs_, every_, static_cast<unsigned long long>(cap_bytes_ >> 20));
+        return true;
+    }
+
+    // The arena's live part, minus the descriptor heaps the CPU rewrites all the time.
+    std::vector<Span> live_spans() {
+        std::vector<Span> out;
+        const VkDeviceSize begin = (dev_.arena.first + 3) & ~VkDeviceSize(3);
+        const VkDeviceSize end = std::min<VkDeviceSize>(
+            {(dev_.arena.peak_end + 4095) & ~VkDeviceSize(4095), cap_bytes_, dev_.arena.size});
+        if (end <= begin) return out;
+        {
+            std::unique_lock lock(dev_.console_heap_mutex, std::try_to_lock);
+            if (lock.owns_lock()) {
+                excluded_.clear();
+                for (const auto& heap : dev_.console_heaps)
+                    if (heap && heap->shader_va < dev_.arena.size)
+                        excluded_.push_back({heap->shader_va, heap->shader_va + heap->bytes + heap->guard});
+                std::sort(excluded_.begin(), excluded_.end(),
+                          [](const Span& a, const Span& b) { return a.begin < b.begin; });
+            }
+        }
+        VkDeviceSize at = begin;
+        for (const Span& hole : excluded_) {
+            if (hole.end <= at) continue;
+            if (hole.begin >= end) break;
+            if (hole.begin > at) out.push_back({at, std::min(hole.begin, end)});
+            at = std::max(at, hole.end);
+        }
+        if (at < end) out.push_back({at, end});
+        for (Span& s : out) {
+            s.begin &= ~VkDeviceSize(3);
+            s.end &= ~VkDeviceSize(3);
+        }
+        out.erase(std::remove_if(out.begin(), out.end(), [](const Span& s) { return s.end <= s.begin; }), out.end());
+        return out;
+    }
+
+    void poll() {
+        FILE* log = nullptr;
+        char path[MAX_PATH] = {};
+        if (const DWORD n = GetEnvironmentVariableA("LEONIDA_DIFF_LOG", path, sizeof(path)); n && n < sizeof(path))
+            log = std::fopen(path, "ab");
+        for (;;) {
+            Sleep(250);
+            std::vector<Job> finished;
+            {
+                std::lock_guard lock(jobs_mutex_);
+                for (auto it = jobs_.begin(); it != jobs_.end();) {
+                    const volatile std::uint32_t* done =
+                        reinterpret_cast<const volatile std::uint32_t*>(res_map_ + std::size_t(it->slot) * kSlotBytes);
+                    if (*done == kDone) {
+                        finished.push_back(std::move(*it));
+                        it = jobs_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (const Job& job : finished) report(job, log);
+        }
+    }
+
+    void report(const Job& job, FILE* log) {
+        const std::uint8_t* base = res_map_ + std::size_t(job.slot) * kSlotBytes + kHeader;
+        struct R {
+            std::uint32_t count, first, nsamples, close, samples[24];
+        };
+        const R noise = *reinterpret_cast<const R*>(base + 0 * kResultBytes);
+        const R diff = *reinterpret_cast<const R*>(base + 1 * kResultBytes);
+        const R wrote = *reinterpret_cast<const R*>(base + 2 * kResultBytes);
+        // Mismatch: the new module's memory differs from the old module's by more than the old module's own noise.
+        const char* verdict = diff.count == 0 ? (wrote.count ? "same" : "no-arena-writes")
+                              : diff.count > noise.count ? "MISMATCH" : "noisy";
+        std::fprintf(stderr,
+                     "[diff] %s #%u grid %ux%ux%u window %llu MiB: %s: old wrote %u dwords, old-vs-old differs %u "
+                     "(%u close), old-vs-new differs %u (%u close)",
+                     job.name.c_str(), job.occurrence, job.x, job.y, job.z,
+                     static_cast<unsigned long long>(job.bytes >> 20), verdict, wrote.count, noise.count, noise.close,
+                     diff.count, diff.close);
+        if (diff.count) {
+            std::fprintf(stderr, "; first at arena+0x%llx", static_cast<unsigned long long>(std::uint64_t(diff.first) * 4));
+            for (unsigned k = 0; k < std::min(diff.nsamples, 8u); ++k)
+                std::fprintf(stderr, " [+0x%llx old=%08x new=%08x]",
+                             static_cast<unsigned long long>(std::uint64_t(diff.samples[k * 3]) * 4), diff.samples[k * 3 + 2],
+                             diff.samples[k * 3 + 1]);
+        }
+        std::fprintf(stderr, "\n");
+        if (log) {
+            std::fprintf(log,
+                         "{\"name\":\"%s\",\"occurrence\":%u,\"grid\":[%u,%u,%u],\"verdict\":\"%s\",\"wrote\":%u,"
+                         "\"noise\":%u,\"noise_close\":%u,\"diff\":%u,\"diff_close\":%u,\"first\":%llu}\n",
+                         job.name.c_str(), job.occurrence, job.x, job.y, job.z, verdict, wrote.count, noise.count,
+                         noise.close, diff.count, diff.close,
+                         static_cast<unsigned long long>(diff.count ? std::uint64_t(diff.first) * 4 : 0));
+            std::fflush(log);
+        }
+    }
+
+    DeviceState& dev_;
+    std::filesystem::path alt_dir_;
+    unsigned runs_ = 3, every_ = 100;
+    std::uint64_t after_ms_ = 0;
+    std::vector<std::string> only_;
+    std::string arm_path_;
+    std::atomic<std::uint64_t> arm_checked_ms_{0};
+    std::atomic<bool> armed_{false};
+    VkDeviceSize cap_bytes_ = 0;
+    VkBuffer snap_[2] = {};
+    VkDeviceMemory snap_mem_[2] = {};
+    VkDeviceAddress snap_addr_[2] = {};
+    VkBuffer res_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory res_mem_ = VK_NULL_HANDLE;
+    VkDeviceAddress res_addr_ = 0;
+    std::uint8_t* res_map_ = nullptr;
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;
+    VkPipeline pipe_ = VK_NULL_HANDLE;
+    std::atomic<unsigned> slots_used_{0};
+    std::mutex jobs_mutex_;
+    std::vector<Job> jobs_;
+    std::vector<Span> excluded_;
+};
+
 // What one compute pipeline build did (build_compute_pipeline).
 struct ComputeBuild {
     VkPipeline pipeline = VK_NULL_HANDLE;  // the caller's from here on
@@ -12147,6 +12527,8 @@ struct ComputeBuildOptions {
     std::uint64_t helper_priority = 0;       // the request's urgency: 0 a dispatch, else the warm-up's module size
     bool mark_building = false;              // precompile, helper: claim the entry, skip it when another process has it
     bool key_only = false;                   // only name the journal file (journal_path), build nothing
+    // LOCAL DIAGNOSTIC (DiffExec): build from these words, not the library's module for the entry.
+    const std::vector<std::uint32_t>* words_override = nullptr;
 };
 
 // A compute pipeline from a library entry: what a PSO's first dispatch, the warm-up worker and gta6rt
@@ -12197,7 +12579,7 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     // PipelineState::enter_build); LEONIDA_SERIAL_BIG_COMPILES=1 compiles them one at a time here instead.
     static std::mutex big_compile;
     std::unique_lock<std::mutex> big_lock(big_compile, std::defer_lock);  // taken below, only for a compile here
-    auto words = library->spirv(*entry);
+    auto words = options.words_override ? *options.words_override : library->spirv(*entry);
     if (words.empty()) {
         std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
         return out;
@@ -13907,6 +14289,13 @@ public:
             if (!pipeline_.tail_set) return E_FAIL;
             pipeline_.push_bytes = DeviceState::kTailPushBytes;
         }
+        // LOCAL DIAGNOSTIC (DiffExec): a library program the old pack also holds gets a twin to run beside it.
+        if (!pipeline_.skipped)
+            if (DiffExec* diff = DiffExec::get(device_); diff && diff->wants(entry->name)) {
+                diff_alt_ = std::make_shared<DiffAlt>();
+                pipeline_.diff = &PipelineState::diff_thunk;
+                pipeline_.diff_context = this;
+            }
         if (!pipeline_.skipped) order_install(pipeline_.requested, pipeline_.request_context, 'c', entry->name);
         device_.context->add_pipeline(id(), pipeline_,
                                       device_.info.device_fault_diagnostics ? entry->name.c_str() : nullptr);
@@ -14597,6 +14986,76 @@ private:
 
     DeviceState& device_;
     leonida::ComputePipeline pipeline_;
+    // LOCAL DIAGNOSTIC (DiffExec): the old pack's twin of this program, built on a background thread.
+    struct DiffAlt {
+        std::atomic<int> state{0};  // 0 not asked, 1 building, 2 ready, 3 none (no old module, identical, or build failed)
+        std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};
+        std::atomic<unsigned> seen{0}, jobs{0}, next_due{0};
+    };
+    std::shared_ptr<DiffAlt> diff_alt_;
+
+    static bool diff_thunk(void* self, VkCommandBuffer cb, const leonida::ReplayFunctions& vk, VkPipeline normal,
+                           const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+        return static_cast<PipelineState*>(self)->diff_dispatch(cb, vk, normal, run, x, y, z);
+    }
+
+    bool diff_dispatch(VkCommandBuffer cb, const leonida::ReplayFunctions& vk, VkPipeline normal,
+                       const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+        DiffExec* const diff = DiffExec::get(device_);
+        const std::shared_ptr<DiffAlt> alt = diff_alt_;
+        if (!diff || !alt || !normal || !compute_entry_) return false;
+        const unsigned seen = ++alt->seen;
+        int state = alt->state.load();
+        if (state == 0) {
+            if (alt->state.compare_exchange_strong(state, 1)) start_diff_alt(*diff, alt);
+            return false;
+        }
+        if (state != 2 || !diff->due(alt->jobs, alt->next_due, seen)) return false;
+        const VkPipeline twin = alt->pipeline.load();
+        if (!twin || !diff->record(cb, vk, normal, twin, run, compute_entry_->name, seen, x, y, z)) return false;
+        ++alt->jobs;
+        alt->next_due = seen + diff->every();
+        return true;
+    }
+
+    void start_diff_alt(DiffExec& diff, const std::shared_ptr<DiffAlt>& alt) {
+        const leonida::ShaderEntry* entry = compute_entry_;
+        std::vector<std::uint32_t> words = diff.read_alt(*entry);
+        const leonida::ShaderLibrary* library = device_.library();
+        if (words.empty()) {
+            diff.note_skip(entry->name, "not in the old pack");
+            alt->state = 3;
+            return;
+        }
+        if (!library || library->spirv(*entry) == words) {
+            diff.note_skip(entry->name, "same module in both packs");
+            alt->state = 3;
+            return;
+        }
+        DeviceState* const device = &device_;
+        const VkPipelineLayout layout = pipeline_.layout;
+        const leonida::SubgroupRequest subgroup = leonida::decide_subgroup_size(*entry, device_.info.subgroup);
+        std::thread([device, entry, layout, subgroup, alt, words = std::move(words)]() mutable {
+            try {
+                static std::mutex one_at_a_time;  // hundreds of programs ask at load; the driver gets one twin at a time
+                std::lock_guard serial(one_at_a_time);
+                ComputeBuildOptions options;
+                options.trigger = "diff-alt";
+                options.use_helper = false;
+                options.words_override = &words;
+                const ComputeBuild built = build_compute_pipeline(*device, *entry, layout, subgroup, options);
+                if (built.result == VK_SUCCESS && built.pipeline) {
+                    alt->pipeline = built.pipeline;
+                    alt->state = 2;
+                } else {
+                    alt->state = 3;
+                }
+            } catch (...) {
+                alt->state = 3;
+            }
+        }).detach();
+    }
+
     leonida::GraphicsPipeline graphics_;
     bool mesh_compute_ = false;                              // graphics: a mesh shader run as compute (create_graphics)
     const leonida::ShaderEntry* mesh_entry_ = nullptr;       // graphics: that mesh shader's translated compute module

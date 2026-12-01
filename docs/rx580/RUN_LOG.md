@@ -57,3 +57,22 @@ Update 2026-11-27 (run world1, adaptive gate, all async, captures every 15 frame
 2026-11-30 idea from a Reddit post the user found (unverified, about a private VIctory/D3D12 build on a stronger PC): "the gap to 30 fps in the city is the copy-back" - the runtime copies GPU-written game buffers back to title memory in case the CPU reads them; with copy-back off the game's 30 fps cap held. Their detector: remove those buffers' pages from the working set and poll twice a second which came back (a returned page = touched); 64 of 105 watched buffers were never touched after startup. Relevance to us: our Vulkan runtime has a similar per-submission shadow write-back (log "write-back 3-35 ms (1 call)" in the shadow walk parts line, plus "copies"). Park for the performance phase AFTER the world renders: first measure whether the title ever reads those pages, then skip write-back for never-read buffers. Treat the post as a hint, not as fact.
 
 2026-11-30 module bisect after arm D (hybrid packs = old pack spirv_fnv1a + the 82 hot modules new/plain/fnv1a + a named subset of the 691 executed non-hot library modules, same subsets taken from spirv_bisectD; lists in tools/rx580/candidates/): bis5 = half A (345 lowest-numbered candidates) -> FAIL (black, then flat grey 43.8/46.7/52.66, no striped world; indirect emitted 1.05M, pending 5.5k). Static analysis of old vs new index.json meta and opcode histograms (scratchpad opdelta.py): index meta differs only in control_flow ('barrier rounds' -> 'structured', 5 candidates, 37 modules overall, with lds_bytes 2060 -> 2048) and capabilities (Int64 dropped, 12 candidates: the translator now lowers 64-bit address math to 32-bit pairs; `--int64-addresses` restores it); only lib_cs_01952 changes an opcode no hot module changes. bis6 = the 12 int64-capability modules -> PASS (world renders with stripes), so 64-bit address lowering is NOT the culprit. bis7 = 10 modules that behaved oddly in the GPU profile of the failing run (00934 01217 01887 01114 01009 00933 00863 01196 01838 01474) -> PASS. So the culprit is in the other 325 half-A modules (none of the barrier-structured 5 are in half A). 147 of those 325 share a float-math change (FMul/FNegate/Decorate deltas: NoContraction markers, denormal/f16 constants) that only 17 of the 104 known-good modules have -> next run bis8 = pack spirv_bisectL = old + hot82 + those 147 (tools/rx580/candidates/A_prime_float_changes_147.txt). Caveat: ring captures only show the last ~120 frames and game load time varies 800-1490 s while the input script presses A every 120 s until 1230 s, so a cutscene skip could in theory mimic a fail; failures so far correlate with the module set, not with timing. Housekeeping: deleting a hard-linked 16 GB pack tree (45k files) takes 10+ minutes on the D: HDD and slows a concurrent run, so delete between runs.
+
+## 2026-12-01 update: method correction, old translator reproduced, differential execution
+
+- Method correction: only runs that reach the "Move around / Move the camera" prompt count. The input script presses A
+  every 120 s and skips the first 3D cutscene, and load time varies from about 790 s to never, so earlier "pass" runs
+  (bis8-bis15) only showed the cutscene drawing. The "culprit narrowed" claims built on them are withdrawn.
+- Old translator reproduced byte for byte: commit 559731325 with `--descriptor-hash fnv1a` and no descriptor-table option.
+  A worktree of it can re-translate any module with the old behaviour.
+- Valid results so far: half A of the executed non-hot modules fails (bis5), the 87-module subset fails twice (bis16,
+  bis18), `lib_cs_01213`+`01216` pass (bis14). bis17 and bis19 never reached the prompt: inconclusive.
+- Differential execution tool added (docs/rx580/DIFF_EXEC.md). Runs diff1/diff2 compared old and new library modules on
+  the game's own memory inside one run. diff2 reproduced the failing scene (white flash, then flat grey) and ran 1,025
+  jobs inside it.
+- bis20 (old pack + 82 hot new + six diff1 suspects new): reached the prompt with a coloured striped world: those six
+  (01050, 01428, 01449, 01455, 01041, 01535) are not sufficient to break the world.
+- bis21 (nine diff2 suspects new: 00031, 02108, 01009, 01840, 00932, 01126, 02113, 02114, 01460): running when this was
+  written.
+- Caveat on the tool: in some jobs the old module changes nothing on its first run and something on its second, so the
+  snapshots do not fully reproduce what the module sees (descriptor heaps are left out). Its list is a lead, not proof.

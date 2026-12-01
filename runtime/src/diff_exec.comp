@@ -1,0 +1,56 @@
+#version 450
+// LOCAL DIAGNOSTIC (differential execution): the two passes that bracket a title dispatch run with an old and a new
+// translation of one shader. See shims/d3d12_vulkan_device.cpp (DiffExec) and docs/rx580/DIFF_EXEC.md.
+//   mode 0, undo:    wherever A differs from B, A takes B's dword (A is the GPU address arena, B the snapshot taken
+//                    before the old translation ran).
+//   mode 1, compare: wherever A differs from B, count it into the result block at `out_`.
+// Both walk dwords [first_dword, first_dword + dwords) of the two buffers.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Result {
+    uint count;       // dwords that differ
+    uint first;       // lowest differing dword index (the host starts it at 0xffffffff)
+    uint nsamples;    // differing dwords seen, a sample slot each while there is room
+    uint close;       // of the differing dwords, those whose float values are within 1e-3 relative
+    uint samples[24]; // 8 x {dword index, A, B}
+};
+
+layout(push_constant) uniform Params {
+    uint64_t a;
+    uint64_t b;
+    uint64_t out_;
+    uint mode;
+    uint first_dword;
+    uint dwords;
+} pc;
+
+void main() {
+    const uint i = (gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.dwords) return;
+    const uint g = pc.first_dword + i;
+    Words A = Words(pc.a);
+    Words B = Words(pc.b);
+    const uint va = A.w[g];
+    const uint vb = B.w[g];
+    if (va == vb) return;
+    if (pc.mode == 0u) {
+        A.w[g] = vb;
+        return;
+    }
+    Result r = Result(pc.out_);
+    atomicAdd(r.count, 1u);
+    atomicMin(r.first, g);
+    const uint k = atomicAdd(r.nsamples, 1u);
+    if (k < 8u) {
+        r.samples[k * 3u] = g;
+        r.samples[k * 3u + 1u] = va;
+        r.samples[k * 3u + 2u] = vb;
+    }
+    const float fa = uintBitsToFloat(va);
+    const float fb = uintBitsToFloat(vb);
+    if (abs(fa - fb) <= 1e-3 * max(abs(fa), abs(fb)) + 1e-6) atomicAdd(r.close, 1u);
+}
