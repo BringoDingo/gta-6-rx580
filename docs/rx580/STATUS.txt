@@ -37,6 +37,20 @@ WHAT THE BISECT HAS FOUND (same settings every run, only the pack changes)
           cache was cold, so this run alone is weaker evidence).
   So the missing world comes from the current translator's output for the
   ~2,600 non-hot library compute modules (691 of them actually ran).
+- Narrowing the 691 executed non-hot modules (hybrid packs: old pack + the 82
+  hot modules re-translated + a named subset; lists in tools/rx580/candidates/):
+    bis5 half A (345 lowest-numbered): FAIL - the culprit is in these.
+    bis6 the 12 modules that lost the Int64 capability (the translator now
+         lowers 64-bit address math to 32-bit pairs): PASS.
+    bis7 10 modules that behaved oddly in the failing run's GPU profile: PASS.
+  The 5 modules whose control flow changed from "barrier rounds" to
+  "structured" are not in half A, so they are cleared for this failure.
+  Remaining: 325 modules of half A. Next test: the 147 of them that share a
+  float-math change (NoContraction, denormal and f16 constants), then halve.
+- Caveat: capture rings keep only the last ~120 frames, load time varies from
+  800 to 1,490 s, and the input script presses A every 120 s until 1,230 s, so
+  a cutscene skip could in theory mimic a failure. So far the failures follow
+  the module set, not the timing.
 - Run logs, capture rings and guard files are kept locally and are not
   published (captures contain game frames).
 

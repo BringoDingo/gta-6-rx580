@@ -2,10 +2,13 @@
 
   make_hybrid_pack.py <base pack> <new pack> --library-dir <translate_library.sh output>
   make_hybrid_pack.py <base pack> <new pack> --per-module-dir <translate_modules.sh output> --names names.txt
+  make_hybrid_pack.py <base pack> <new pack> --from-library <translate_library.sh output> --names names.txt
 
 --library-dir     a translate_library.sh output: its whole library (index.json + .spv) replaces the base pack's library.
 --per-module-dir  one folder per module (translate_modules.sh): only the names in --names are swapped in, and their
                   index entries replace the base pack's.
+--from-library    like --per-module-dir, but the new modules come from one translated library folder; only the
+                  names in --names are swapped in.
 The base pack is never modified (its files are hard-linked; a replaced file's link is removed, never written through).
 """
 import argparse
@@ -18,12 +21,13 @@ ap.add_argument("base")
 ap.add_argument("new")
 ap.add_argument("--library-dir")
 ap.add_argument("--per-module-dir")
+ap.add_argument("--from-library")
 ap.add_argument("--names")
 a = ap.parse_args()
-if bool(a.library_dir) == bool(a.per_module_dir):
-    ap.error("give exactly one of --library-dir or --per-module-dir")
-if a.per_module_dir and not a.names:
-    ap.error("--per-module-dir needs --names")
+if sum(bool(x) for x in (a.library_dir, a.per_module_dir, a.from_library)) != 1:
+    ap.error("give exactly one of --library-dir, --per-module-dir or --from-library")
+if (a.per_module_dir or a.from_library) and not a.names:
+    ap.error("--per-module-dir and --from-library need --names")
 
 LIB = "library"
 linked = 0
@@ -51,14 +55,21 @@ else:
     index_path = os.path.join(lib, "index.json")
     with open(index_path, encoding="utf-8") as f:
         index = json.load(f)
+    if a.from_library:
+        with open(os.path.join(a.from_library, "index.json"), encoding="utf-8") as f:
+            new_index = json.load(f)
     for k in names:
-        src = os.path.join(a.per_module_dir, k)
         dst = os.path.join(lib, k + ".spv")
         if os.path.exists(dst):
             os.remove(dst)
-        shutil.copy(os.path.join(src, k + ".spv"), dst)
-        with open(os.path.join(src, "index.json"), encoding="utf-8") as f:
-            index[k] = json.load(f)[k]
+        if a.from_library:
+            shutil.copy(os.path.join(a.from_library, k + ".spv"), dst)
+            index[k] = new_index[k]
+        else:
+            src = os.path.join(a.per_module_dir, k)
+            shutil.copy(os.path.join(src, k + ".spv"), dst)
+            with open(os.path.join(src, "index.json"), encoding="utf-8") as f:
+                index[k] = json.load(f)[k]
     os.remove(index_path)
     with open(index_path, "w", encoding="utf-8") as f:
         json.dump(index, f)
