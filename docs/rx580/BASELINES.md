@@ -32,6 +32,9 @@ a separate worktree at that commit.
 - Not the cause on their own: the 12 modules with 64-bit address lowering (bis6); 10 modules that behaved oddly in the
   GPU profile (bis7); `lib_cs_01213` + `01216` (bis14); the six first differential suspects (bis20).
 
+- **Cause found (2026-12-02):** the translator's `cfg_structure.unwrap_known_pc_guards` (commit `0681b9d28`) breaks the
+  world for the failing 87-module subset: today's translator without that one call draws it (bis25). See RUN_LOG.md.
+
 Withdrawn: the "narrowed to 14 modules" result, built on runs that skipped the first 3D scene.
 
 ## Wanted configuration (untested)

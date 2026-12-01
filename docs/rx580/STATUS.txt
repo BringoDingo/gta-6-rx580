@@ -1,107 +1,37 @@
-GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-11-30
+GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-02
 ===========================================================================
+
+CONFIRMED
+- The game boots, loads (about 12 minutes), plays the intro and reaches the take-control prompt ("Move around / Move
+  the camera") on this RX 580. No crashes in recent runs; HUD and menus render.
+- With the old shader pack (translator 559731325) the 3D world draws, covered by 64-row horizontal stripes.
+- With the current translator the world does not draw (flat grey behind the prompt).
+- CAUSE of the missing world: the translator's control-flow change `cfg_structure.unwrap_known_pc_guards` (upstream commit
+  0681b9d28, merged 2026-11-25, applied in `capped_tree`). With that one call removed from today's translator, the 87
+  modules of the failing subset draw the world (bis25, valid run). Method and runs: RUN_LOG.md, 2026-12-01 to 12-02.
+- The tagged descriptor-table layout is what makes library compute 3 to 20 times slower; the plain layout does not.
+  The fnv1a_fmix32 hash keeps the bindless table at 262k slots instead of 8.4M. Neither is the cause of the missing world.
+
+NOT YET KNOWN
+- Whether the unwrap is wrong for some control flows or exposes a runtime limit, and which of the 87 modules matter.
+- Whether removing it for the whole library (not only the 87 modules) draws the same world, and whether the preferred
+  configuration (fnv1a_fmix32 + plain + this fix) works end to end.
+- The 64-row banding, the overexposure against the dark reference clip (confirm it appears on the old pack too), and
+  about 30k to 100k indirect draws skipped per run (no robust index binding on this driver).
+
+OPEN PROBLEMS
+1. Turn the finding into a working shader pack: translator without the unwrap (or with it fixed), fnv1a_fmix32 + plain,
+   all stages translated together, then one valid full run.
+2. Understand why the unwrap breaks the world, so the fix is not a blind removal (it was added to stop an AMD driver
+   crash in a mesh shader's pipeline; our mesh shaders run as compute).
+3. Rendering defects that also exist in the old pack: banding, exposure, skipped indirect draws.
+4. Slow test loop: about 12 minutes of loading plus the intro before the scene is reached, and every new pack needs a cold
+   pipeline compile.
 
 SETUP
 - Game: Xbox Series 1.0.2.1 dump on a local hard drive (not included here).
-- Runtime: D:\Dev\ubiq\leonida, branch ours-local, runtime\build\gta6rt.exe (Vulkan).
-- PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 16 GB RAM.
-- Test runs are kept under 45 minutes. The usual run is 30-40 minutes.
-- Run log: docs/rx580/RUN_LOG.md. Helper scripts: tools/rx580/ (see its README).
-  Per-exe addresses are not published; measure them from your own dump.
-
-WHERE WE ARE
-- The game boots, loads (about 12 minutes), plays the intro and reaches the
-  take-control prompt ("Move around / Move the camera"). No crashes in the
-  recent runs; the HUD and menus render.
-- The OLD shader pack (D:\Dev\work\shaders\spirv_fnv1a, translated 2026-11-24)
-  draws the 3D world: dusk sky, coloured lights, covered by horizontal stripes
-  (64-row bands). Indirect draws emitted: 4.19M.
-- The NEW shader pack (D:\Dev\work\shaders\spirv, translated 2026-11-29 with the
-  fmix32 hash and the tagged table layout) does not: the 3D world is black or
-  flat grey, and library compute passes run 3-20x slower. Indirect draws
-  emitted: 211k.
-- Nothing has been reverted. The default pack is still the new one (spirv).
-  The old pack is still spirv_fnv1a. Switching = two folder renames.
-
-WHAT THE BISECT HAS FOUND (same settings every run, only the pack changes)
-- The old pack's real cost is the bindless table growing to 8.4M slots
-  (320 MiB) because of the fnv1a hash. The fmix32 hash fixes that (262k slots).
-- The hash is NOT the cause of the regression (bis1: current translator + fnv1a
-  on the whole library was still slow and still not drawing the world).
-- The tagged table layout IS the cause of the slow compute (bis2: plain layout
-  on the 82 hottest library modules brought them back to old-pack speed).
-- The tagged layout is NOT the cause of the missing world:
-    bis2 (82 hot modules plain, rest new tagged): flat grey world.
-    bis3 (old pack + only the 82 hot modules new/plain): world draws with stripes.
-    bis4 (whole library new/plain): world not drawn (black/white; the pipeline
-          cache was cold, so this run alone is weaker evidence).
-  So the missing world comes from the current translator's output for the
-  ~2,600 non-hot library compute modules (691 of them actually ran).
-- Narrowing the 691 executed non-hot modules (hybrid packs: old pack + the 82
-  hot modules re-translated + a named subset; lists in tools/rx580/candidates/):
-    bis5 half A (345 lowest-numbered): FAIL - the culprit is in these.
-    bis6 the 12 modules that lost the Int64 capability (the translator now
-         lowers 64-bit address math to 32-bit pairs): PASS.
-    bis7 10 modules that behaved oddly in the failing run's GPU profile: PASS.
-  The 5 modules whose control flow changed from "barrier rounds" to
-  "structured" are not in half A, so they are cleared for this failure.
-  Remaining: 325 modules of half A. Next test: the 147 of them that share a
-  float-math change (NoContraction, denormal and f16 constants), then halve.
-- Caveat: capture rings keep only the last ~120 frames, load time varies from
-  800 to 1,490 s, and the input script presses A every 120 s until 1,230 s, so
-  a cutscene skip could in theory mimic a failure. So far the failures follow
-  the module set, not the timing.
-- Run logs, capture rings and guard files are kept locally and are not
-  published (captures contain game frames).
-
-CURRENT HURDLES
-1. Finding which translator change (about 62 commits since 2026-11-24) or which
-   library module breaks the world. Nearly every module differs byte-for-byte
-   between old and new (2,671 of 2,683), so file comparison cannot narrow it.
-   Each test costs one 30-40 minute run; halving 691 modules is about 10 runs,
-   bisecting commits about 6 runs plus a re-translation each.
-2. Slow test loop. The scene we need takes ~12 minutes of loading plus the
-   intro to reach, and every new pack needs a cold pipeline compile.
-3. The old pack's 64-row stripes over the world are an unexplained bug that was
-   never traced to a pass.
-4. Known runtime gaps on this GPU: indirect mesh draws and robust-index
-   binding are skipped or partly emulated (about 30k-100k draws skipped per
-   run); the boot launcher fails at the very end of some runs with a log-lock
-   error (the run itself completes).
-5. Untested: whether the take-control scene's 3D world in the old pack is fully
-   correct, since the stripes cover it.
-
-WHAT WOULD HELP MOST (if I could choose)
-1. Differential execution in the runtime, which turns ~10 runs into 1.
-   Load both the old and the new SPIR-V for each library compute program, run
-   both on copies of the same inputs for a few frames, compare the output
-   buffers and log the first mismatching program names. That points straight at
-   the broken module(s) in a single run instead of a bisect.
-2. A per-module override switch (for example LEONIDA_LIBRARY_OVERRIDE_DIR plus a
-   names file) so a pack can mix old and new modules without building a hard-
-   linked copy of 16 GB each time.
-3. A faster way to reach the world: a saved state or a trimmed intro so a test
-   needs minutes, not 30. Even a replay of one captured world frame against
-   different packs would be enough.
-4. A second GPU or another machine with mesh shader support to compare against
-   (a known-good reference render of the world scene).
-5. If the above are too much, the fallback is the plain bisect: split the 691
-   candidate modules in halves (about 10 runs, 5 hours), or bisect translator
-   commits (about 6 runs, 4 hours).
-
-UPDATE 2026-12-01
-- Valid bisect results (runs that reached the take-control prompt): half A fails, the 87-module subset fails twice, and
-  the six suspects from the first differential run (bis20) do not break the world on their own. Earlier "narrowed to
-  14 modules" claims came from runs that skipped the first 3D scene and are withdrawn.
-- The runtime now has a differential-execution mode (LEONIDA_DIFF_PACK, docs/rx580/DIFF_EXEC.md) that runs the old
-  and new translation of each library program on the same memory and reports differences. It works, but its list is
-  noisy and no culprit module is confirmed yet.
-- The old translator (commit 559731325) is reproduced byte for byte, so a full old-translator pack is possible.
-- The three open problems are unchanged: the missing gameplay world with the new pack, the 64-row banding, and the
-  overexposure against the dark reference clip.
-
-SAFE NEXT STEPS THAT NEED NO DECISION
-- Keep the old pack as the working pack until the translator regression is
-  found.
-- A pack with the fmix32 hash and the plain layout should keep the table-growth
-  fix and the compute speed (untested together with a good translator).
+- Runtime: branch publish/ours-local, runtime/build/gta6rt.exe (Vulkan).
+- PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 16 GB RAM. Test runs stay under 45 minutes.
+- Docs: RUN_LOG.md (every run), EXPERIMENTS.md (method), BASELINES.md (known packs), ARCHITECTURE.md, DIFF_EXEC.md.
+  Helper scripts: tools/rx580/. Per-exe addresses are not published; measure them from your own dump.
+- A valid run reaches the take-control prompt. Runs that do not are inconclusive.

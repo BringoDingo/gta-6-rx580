@@ -76,3 +76,31 @@ Update 2026-11-27 (run world1, adaptive gate, all async, captures every 15 frame
   written.
 - Caveat on the tool: in some jobs the old module changes nothing on its first run and something on its second, so the
   snapshots do not fully reproduce what the module sees (descriptor heaps are left out). Its list is a lead, not proof.
+
+## 2026-12-01 to 12-02: commit bisect finds the cause (bis21 to bis25)
+
+Method: translator states were enumerated offline (tools/rx580/commit_prefilter.sh): on the old-to-HEAD line the translator
+has four output states (old, B from the 11-25 merge of upstream's 455 commits, C from the 11-27 merge, HEAD from the 11-29
+merge). Each in-game test put the 87-module failing subset (candidates/v2_S_first.txt) at one state into the old pack
+(hot 82 new), everything else old, same input script and length.
+
+| run | the 87 modules translated by | at the take-control prompt |
+| --- | --- | --- |
+| bis21 | HEAD, nine other diff-run suspects only | 3D scenes draw (prompt not confirmed) |
+| bis22 | state C (merge c6ae47b56) | world missing (flat grey 52.66): valid fail |
+| bis23 | state B (merge d17a64036) | world missing: valid fail |
+| bis24 | M1 = upstream PR #808 merged (fe1553456) | failing signature, prompt not in the ring: inconclusive |
+| bis25 | today's translator with the one call `cfg_structure.unwrap_known_pc_guards(tree, out_pcs)` removed from `capped_tree` | **world drawn (striped, lit) with the prompt: valid pass** |
+
+Offline check: the old-output base (384abe5b0) plus only commit 0681b9d28 reproduces M1's bytes for all 87 modules; the
+other three commits of PR #808 change nothing in them (tools/rx580/translate_patched_state.sh).
+
+Conclusion: `unwrap_known_pc_guards` (upstream commit 0681b9d28, 2026-11-25, "unwrap tautological %pc guards in structured
+CFGs", added to stop an AMD LLPC crash in the MeshEXT pipeline of `ms_wave_info_s3`) is what breaks the world for the
+translated library modules. Not yet known: whether the unwrap is wrong for some control flows or exposes a runtime
+limit, which of the 87 modules matter, and whether the rest of the library needs it removed.
+
+The offline oracle suite (19 tools, 150 programs, seed 7) passed identically at 559731325 and at HEAD, so the change is in
+control-flow structure the fuzzers do not generate.
+
+DiffExec was repaired meanwhile (docs/rx580/DIFF_EXEC.md); it has not yet been run on this known pair.
