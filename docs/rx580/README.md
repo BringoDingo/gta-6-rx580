@@ -1,0 +1,20 @@
+# docs/rx580
+
+Notes for this fork's goal: running the game on an RX 580-class GPU (no mesh shaders, Polaris) through the Vulkan
+runtime. Upstream's own documentation is in [`docs/`](../README.md); start there for formats and the translator's
+runtime contract ([`docs/design.md`](../design.md)).
+
+| File | What it is for | Read it when |
+| --- | --- | --- |
+| [STATUS.txt](STATUS.txt) | The current state, the open problems and what would help | you want to know where things stand |
+| [RUN_LOG.md](RUN_LOG.md) | Every run, in order, with settings and results | you need the evidence behind a claim |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | What this fork adds to the runtime and translator, where it lives, its switches | you are changing or debugging the RX 580 path |
+| [EXPERIMENTS.md](EXPERIMENTS.md) | How a valid experiment is run, recorded and judged | you are planning or reading a run |
+| [BASELINES.md](BASELINES.md) | Known shader packs and configurations, and what each one does | you need a reference to compare against |
+| [DIFF_EXEC.md](DIFF_EXEC.md) | The differential-execution diagnostic and its known limits | you use `LEONIDA_DIFF_PACK` |
+| [REVIEW_2026-12-01.txt](REVIEW_2026-12-01.txt) | An engineering review of the project and a prioritised plan | you are deciding what to work on next |
+
+Helper scripts are in [`tools/rx580/`](../../tools/rx580/README.md).
+
+Rule of thumb: STATUS says what is true now; RUN_LOG says how we know; nothing else should carry its own version of
+the current state.

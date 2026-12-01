@@ -1,0 +1,54 @@
+# Baselines: known packs and configurations
+
+Reference configurations to compare against. Paths are the test machine's; shader packs are built from the user's
+own copy of the game and are never published. Evidence for each line is in RUN_LOG.md.
+
+Test machine: Radeon RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 16 GB RAM, Windows 10,
+game on a hard drive.
+
+## Shader packs
+
+| Pack | Translator | Hash | Table | World at take-control | Library compute speed | Indirect draws emitted |
+| --- | --- | --- | --- | --- | --- | --- |
+| Old, `spirv_fnv1a` (2026-11-24) | `559731325` | `fnv1a` | none (option did not exist) | drawn, covered by 64-row horizontal stripes | normal | 4.19M |
+| New, `spirv` (2026-11-29) | current | `fnv1a_fmix32` | `tagged` | black or flat grey | 3 to 20 times slower | 211k |
+| Current translator, whole library | current | `fnv1a` | `plain` | not drawn (bis4; cold pipeline cache) | normal | 1.06M |
+
+The old pack is the working pack until the translator regression is found. Switching packs is two folder renames.
+
+## Reproducing the old translator
+
+Commit `559731325` of `tools/rdna2spirv.py`, run with `--descriptor-hash fnv1a` and no `--descriptor-table` option,
+reproduces the old pack byte for byte (checked on several modules, including `lib_cs_01372` and `lib_cs_01050`). Use
+a separate worktree at that commit.
+
+## What is established
+
+- The `fnv1a` hash grows the bindless table to 8.4M slots (320 MiB); `fnv1a_fmix32` keeps it at 262k. The hash is
+  not the cause of the missing world (bis1).
+- The tagged table layout is the cause of the slow library compute, not of the missing world (bis2, bis3).
+- The missing world comes from the current translator's output for non-hot library compute modules: half A of the
+  691 executed non-hot modules fails (bis5); an 87-module subset fails twice (bis16, bis18).
+- Not the cause on their own: the 12 modules with 64-bit address lowering (bis6); 10 modules that behaved oddly in the
+  GPU profile (bis7); `lib_cs_01213` + `01216` (bis14); the six first differential suspects (bis20).
+
+Withdrawn: the "narrowed to 14 modules" result, built on runs that skipped the first 3D scene.
+
+## Wanted configuration (untested)
+
+`fnv1a_fmix32` hash + `plain` layout with a translator that draws the world. It should keep both the table-size fix
+and the compute speed.
+
+## Open defects present in the old pack too
+
+These do not depend on the translator regression and can be worked on with the old pack:
+
+- 64-row horizontal banding over the world, not traced to a pass.
+- About 30k to 100k indirect draws skipped per run (no robust index binding on this driver).
+- Overexposure against the dark reference clip (confirm which pack it was seen with).
+- Whether the world under the stripes is otherwise correct is untested.
+
+## Performance reference
+
+World phase: about 1 to 2 frames a second (1.6 to 2.0 after the page-commit logging fix, run gpu11). Loading: 14 to
+50 frames a second, about 12 minutes. Not meaningful as a target until the world renders correctly.

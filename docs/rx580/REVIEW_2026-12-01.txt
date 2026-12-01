@@ -1,0 +1,504 @@
+GTA 6 RX 580 — Project Cohesion and Engineering Review (revision 2)
+Review date: 2026-12-01
+Repository: https://github.com/BringoDingo/gta-6-rx580
+Reviewed at commit: 9be3758 (differential execution mode)
+
+PURPOSE
+This review evaluates the repository as an ongoing compatibility and performance engineering project, rather than judging isolated optimizations. It focuses on architectural cohesion, shader translation, descriptor and memory management, performance engineering, experimental methodology, regression prevention, repository organization, and a prioritized roadmap.
+
+IMPORTANT SCOPE NOTE
+This assessment draws on the repository at commit 9be3758, including docs/rx580/STATUS.txt (body dated 2026-11-30 with a 2026-12-01 update), docs/rx580/RUN_LOG.md, docs/rx580/DIFF_EXEC.md, and the DiffExec implementation in runtime/shims/d3d12_vulkan_device.cpp and runtime/src/diff_exec.comp. It is an engineering assessment, not a complete line-by-line audit of every source file or a guarantee that every recommendation has been validated on hardware.
+
+WHAT CHANGED IN REVISION 2
+- Added: DiffExec builds the old module with the new pack's metadata (section 4A).
+- Added: the repository already contains offline differential translator oracles; use them before building new Level 1 tests (sections 3 and 7).
+- Added: a translator-commit bisect plan made possible by the byte-for-byte old translator (section 3).
+- Added: the slow test loop as a priority in its own right (section 8).
+- Added: memory placement, unified memory, and why the "leakage" is a coverage problem (section 4E).
+- Sharpened: DiffExec window truncation, count-only verdicts, leaked writes, slot exhaustion (section 4).
+- Downgraded: GPU-to-CPU completion synchronization from "early correction" to "cheap fix, low expected impact".
+- Corrected: STATUS is STATUS.txt, and STATUS.txt itself is internally stale.
+- Adjusted: commit-prefix advice to build on the repository's existing conventions.
+- Removed: numeric scores, which were impressionistic and not backed by evidence.
+
+1. OVERALL ASSESSMENT
+
+The repository is substantially more organized than a typical experimental fork, particularly given the amount of reverse engineering and hardware-specific experimentation involved. Its run log is unusually honest: it withdraws earlier conclusions when the method turns out to be flawed (the December 1 method correction is a good example).
+
+The central risk is that experimental infrastructure is becoming almost as complicated as the compatibility work itself. Capture rings, shader-pack comparison tools, profiling, memory guards, and differential execution are useful investments, but diagnostic systems can accumulate assumptions and bugs of their own. DiffExec in particular currently has defects that can produce false leads (section 4).
+
+A major architectural rewrite is not recommended. The better course is to consolidate existing work around clearly defined subsystems and stronger validation contracts.
+
+The project's core direction is coherent:
+- Keep the Vulkan runtime (gta6rt) inherited from upstream Leonida, which this fork extends for cards without mesh shaders.
+- Introduce a compute-based replacement for hardware mesh-shader functionality.
+- Adapt descriptor and memory management to Polaris hardware.
+- Translate the game's shader library into something the RX 580 can execute.
+- Optimize the runtime after correctness is established.
+
+Milestones (kept distinct, replacing numeric scores):
+- Demonstrated: the game boots, loads, plays the intro and reaches the take-control prompt with working HUD and menus.
+- Demonstrated: partial world rendering (64-row striped) with the older shader pack.
+- Not demonstrated: correct gameplay-world rendering with the newer translator.
+- Not demonstrated: playable performance (world phase is about 1 to 2 frames per second).
+
+2. ARCHITECTURE AND SUBSYSTEM COHESION
+
+The main conceptual subsystems are:
+- Game loader and compatibility layer: executable mapping, imports, console APIs.
+- D3D12-to-Vulkan translation: resource state, descriptors, commands, synchronization.
+- Shader translation: RDNA2 shader code translated to SPIR-V (tools/rdna2spirv.py).
+- Mesh emulation: compute-based replacement and conversion to graphics work.
+- RX 580 execution: Vulkan, AMD driver behavior, Polaris GPU.
+- Experimental infrastructure: profiling, capture, regression testing, differential execution, and run manifests.
+
+The experimental infrastructure should observe and validate execution rather than become another required execution layer.
+
+2A. Runtime versus experimental code
+
+The runtime should contain functionality required to execute the game correctly. Experimental functionality should be independently enabled, observable, and removable.
+
+Commit 9be3758 introduces differential execution through the DiffExec class, placed in runtime/shims/d3d12_vulkan_device.cpp with a hook in vulkan_replay.h. That file is already 25,376 lines, which makes separation more pressing, not less. The placement is understandable because replay has access to dispatch and memory state, but it puts a substantial diagnostic inside a sensitive part of the runtime.
+
+Recommended adjustments:
+- Keep the actual dispatch interception point in the replay layer.
+- Move diagnostic orchestration into its own implementation file.
+- Keep comparison shaders separate (already true: diff_exec.comp).
+- Put diagnostic configuration into one dedicated configuration structure.
+- Make diagnostic initialization and shutdown explicit.
+- Ensure disabled diagnostics have effectively zero execution overhead.
+
+The existing DiffExec class is a useful starting point. The goal is to isolate responsibilities, not rewrite it unnecessarily.
+
+2B. Shader translator versus runtime assumptions
+
+The translator generates SPIR-V and per-module metadata (index.json). The runtime interprets that metadata and constructs pipelines and descriptors. These components must agree on:
+- Descriptor hashing.
+- Descriptor table layout.
+- Address calculation.
+- Buffer access bounds.
+- Integer capabilities.
+- Subgroup behavior.
+- LDS size.
+- Memory barriers.
+- Control-flow semantics.
+
+The tagged-versus-plain descriptor investigation demonstrates why this boundary matters. The tagged layout increased library compute time 3 to 20 times, while plain layout restores performance. Separately, newer translator output causes the world-rendering regression. These are distinct problems and should remain distinct in implementation and documentation.
+
+The same boundary matters inside DiffExec (section 4A): pairing an old module with new metadata is exactly the kind of untested combination this contract should reject.
+
+Establish an explicit translator/runtime compatibility contract. Every translated shader pack should have a manifest describing:
+- Exact translator revision.
+- Translator options.
+- Metadata version.
+- Descriptor layout.
+- Hash algorithm.
+- Relevant runtime revision.
+- Validation results.
+
+The runtime should validate the manifest rather than silently accepting untested combinations.
+
+3. SHADER TRANSLATION PROBLEM
+
+This is the highest-priority correctness issue.
+
+Findings recorded in STATUS.txt and RUN_LOG.md:
+- The old translator was reproduced byte-for-byte at commit 559731325 using FNV-1a and no descriptor-table option.
+- Current translator output with FNV-1a still regressed (bis1), so the hash alone does not explain the rendering failure.
+- Plain descriptor layout restored compute performance (bis2).
+- Half A of the executed non-hot modules fails (bis5); the 87-module subset failed twice (bis16, bis18).
+- The 12 modules whose 64-bit address math is now lowered to 32-bit pairs pass on their own (bis6).
+- The six suspects from the first differential run are not sufficient on their own (bis20).
+- Earlier "narrowed to 14 modules" claims came from runs that skipped the first 3D scene and are withdrawn.
+- About 62 translator commits touching rdna2spirv.py landed since 2026-11-24.
+- The old shader pack remains a partial known-good rendering baseline.
+
+Treat translator behavior as a collection of independently testable transformations, not one indivisible component.
+
+3A. Start offline: the existing differential oracles
+
+The repository already contains offline differential tests for the translator that need no game and no GPU:
+- tools/shader_diff.py: seeded ALU programs run through an ISA reference model (tools/cpu_ref.py) and through rdna2spirv plus a SPIR-V interpreter, compared bit-exactly.
+- tools/mem_diff.py, cf_diff.py, wave_diff.py, f16misc_diff.py, fmisc_diff.py, cvt_diff.py, mode_diff.py and others: the same idea per instruction family.
+
+Recommended first step: run the whole suite with the translator at 559731325 and at HEAD and compare the results. Any family that passes at the old commit and fails at HEAD is a direct lead, found in minutes rather than 40-minute runs.
+
+Known coverage gap: mem_diff.py states that swizzled buffers are not generated. The most common old-versus-new change seen in the run log is a new 64-bit range check on swizzled buffer byte offsets ANDed into the access-valid mask. Hot modules carry the same check and render correctly, so this is not proof of the culprit, but it is a cheap gap to close. Likewise, the run log identifies 147 candidate modules sharing a float-math change (NoContraction markers, denormal and f16 constants); fmisc_diff.py and f16misc_diff.py should be checked for coverage of exactly those cases.
+
+3B. Translator-commit bisect
+
+Reproducing the old translator byte-for-byte makes a commit bisect practical. About 62 commits means about 6 full-game runs, plus a re-translation each. Pre-filter offline first:
+1. Translate only the 87 failing modules at each translator commit.
+2. Skip any commit that does not change their SPIR-V.
+3. Bisect over the remaining commits.
+
+This is likely fewer runs than continuing to halve modules, and it answers the more useful question: which transformation is wrong, not only which module exposes it.
+
+3C. Controlled configurations
+
+Suggested configurations:
+A. Historical translator, FNV-1a, historical metadata.
+B. Current translator, FNV-1a, plain layout.
+C. Current translator, fmix32, plain layout.
+D. Current translator, same hash, tagged versus plain layout.
+
+Each comparison should change one variable and use equivalent shader inputs and execution conditions.
+
+The objective is to determine:
+1. Which translator transformation changes behavior.
+2. Which modules are affected.
+3. Whether the change is incorrect or produces different but valid output.
+4. Whether the runtime correctly implements the semantics expected by the translated output.
+
+Do not automatically revert translator optimizations just because output changes. 64-bit address lowering, floating-point contraction, and denormal handling may produce valid but numerically different results. Distinguish:
+- Semantically incorrect translations.
+- Semantically valid translations with different numerical behavior.
+- Correct translations that expose an existing runtime or driver limitation.
+
+This distinction prevents unnecessary compatibility workarounds.
+
+4. DIFFERENTIAL EXECUTION
+
+Differential execution is one of the most valuable additions to the project. Comparing old and new translations against equivalent inputs in one execution session is much faster than repeatedly launching the full game. However, the current implementation has defects that can produce both false leads and false clearances. Its output should be treated as a lead, not as evidence, until they are fixed. In rough order of importance:
+
+4A. The old module runs with the new module's metadata
+
+start_diff_alt reads only the old pack's .spv file. The twin pipeline is built with the new pack's pipeline layout and with a subgroup size decided from the new pack's entry. The run log shows that per-module metadata did change between packs (control_flow "barrier rounds" to "structured", lds_bytes 2060 to 2048, dropped Int64 capability). For any such module the old twin runs under the wrong contract, which can produce MISMATCH verdicts that have nothing to do with a translator bug. This may be part of why the list is noisy.
+
+Fix: load the old pack's index entry alongside its SPIR-V and build the twin from it. If the old and new metadata are not compatible with one pipeline layout, report the module as "not comparable" instead of comparing it.
+
+4B. The comparison window is silently truncated
+
+live_spans() ends the comparison at min(arena high-water mark, LEONIDA_DIFF_WINDOW_MB, arena size), measured from the start of the arena. Anything the module writes above 768 MiB is neither snapshotted, restored, nor compared, and nothing in the output says so. A module can therefore receive a "same" verdict while its real writes were never looked at.
+
+An incomplete comparison must never produce a confident "same" verdict. Report the arena high-water mark against the window for every job, and add an "incomplete" verdict.
+
+4C. Writes outside the window leak into later runs and into the game
+
+The undo step restores only the snapshotted spans. Writes the old module makes outside them (above the window, in descriptor heaps, or in title memory outside the arena) are not undone. They are visible to the second old run, which inflates measured noise, and to the new module's run, which then starts from different inputs. They also persist into the real game state.
+
+This is a coverage problem, not a question of where memory physically lives (see 4E). Recommended direction:
+- Capture inputs and relevant resources for an individual dispatch.
+- Execute each translation against separate scratch resources, or snapshot exactly the regions the module is known to write.
+- Compare resulting write regions.
+- Report incomplete capture explicitly.
+
+The run log's own caveat (an old module sometimes changes nothing on its first run and something on its second) is consistent with this.
+
+4D. The verdict compares counts, not locations
+
+A job is MISMATCH when the number of differing dwords exceeds the old-versus-old noise count, and "noisy" otherwise. A genuinely wrong write that touches fewer dwords than unrelated atomic jitter elsewhere is classified as noise. Compare the sets of differing addresses, not their counts: a dword that differs old-versus-new but is stable old-versus-old is a real difference regardless of how much noise exists elsewhere.
+
+The "close" test in diff_exec.comp applies a 1e-3 relative float tolerance to every dword, including integers and pointers. A bit pattern interpreted as a float is not necessarily a meaningful floating-point value. Improve reporting to include:
+- Differing dwords and bytes.
+- Float-close differences, only where the data is known to be float.
+- Integer differences.
+- Differences by memory region.
+- Old write coverage.
+- Repeatability across repeated executions.
+
+4E. Diagnostic memory consumption and placement
+
+The default window is 768 MiB, with two snapshot buffers, meaning about 1.5 GiB of additional allocation before other diagnostic resources. On an 8 GB RX 580 this is a significant intervention. The buffers only prefer device-local memory; they are not required to be, so they can silently land in system RAM on a 16 GB machine that already needs a guard script.
+
+On unified memory: the Xbox Series X shares one memory pool between CPU and GPU, and the game is written for that. The RX 580 is a discrete card: its 8 GB of VRAM runs at about 256 GB/s, while system RAM reaches it over PCIe 3.0 at roughly 16 GB/s. A shared CPU/GPU pool cannot be created on this hardware without moving GPU work onto the slow side. The runtime already emulates unified memory with shadow copies and write-back, which is where the measured 3 to 35 ms write-back cost comes from. Unified memory is therefore not a fix for 4C.
+
+What is worth doing:
+- Make snapshot placement explicit: device-local by default, or deliberately host-visible system memory as an opt-in to keep VRAM free for the game, at the cost of slower jobs. Log which one was obtained.
+- Better still, replace broad arena snapshots with identified writable regions and a configurable maximum capture size. This shrinks memory use and fixes the leakage in 4C at the same time.
+
+4F. Resource lifetime and limits
+
+Detached threads are expedient for experimentation, but a permanent runtime component needs explicit ownership:
+- The poller is an infinite loop on a detached thread with no exit condition; it must stop before Vulkan resources are destroyed.
+- Twin pipeline-build workers are detached and cannot be joined; they must not outlive their device.
+- Snapshot and result buffers, the comparison pipeline and its layout are never released.
+- DiffExec is a process-wide static bound to the first DeviceState it sees.
+- Result slots are never reused. After 4,096 jobs, sampling stops silently; it should log when it does.
+- Device loss and partial initialization failure should clean up.
+
+4G. GPU-to-CPU result synchronization
+
+The poller reads a completion marker from host-visible, host-coherent memory. The final barrier has no host stage or host-read access, and no fence or timeline semaphore is waited on, so host visibility is not guaranteed by the Vulkan specification. In practice the marker is written after a full barrier that orders it behind the result writes, so stale reads are unlikely and this is probably not a source of the noise. It is still worth a cheap fix: add a host-stage barrier, or wait on the submission's fence or a timeline semaphore before reading results.
+
+Verdict: keep and improve differential execution. Fix 4A to 4D before acting on its suspect lists.
+
+5. PERFORMANCE ENGINEERING
+
+The performance work is generally measurement-driven. Useful examples include:
+- Shadow page-query caching.
+- Reduced address-space re-querying.
+- Asynchronous texture refresh.
+- GPU timestamp profiling.
+- Selective compute optimization.
+- Bindless descriptor hash improvements (fmix32 shrank the table from 8.4M slots to 262k).
+- Capture-ring changes intended to avoid slowing presentation.
+
+Preserve:
+- fmix32 descriptor hashing, subject to validation with the chosen layout.
+- Plain descriptor layout as the preferred configuration given the compute measurements.
+- Shadow query caching.
+- GPU profiling.
+
+Defer:
+- GPU-to-CPU copy-back elimination.
+- Broad optimization campaigns while world rendering remains incorrect.
+
+The copy-back idea is worth investigating because shadow write-back costs have been observed, but it introduces correctness risk. First establish which buffers are actually read by the CPU, then determine whether write-back can safely be skipped for specific allocations. The run log rightly treats the outside report that prompted this as a hint, not a fact.
+
+Separate performance targets into three stages:
+1. Compatibility: correct rendering and behavior.
+2. Stability: no memory corruption, device loss, or crashes.
+3. Optimization: reduce CPU and GPU frame time.
+
+Each stage should be a prerequisite for advancing to the next.
+
+6. REPOSITORY ORGANIZATION AND DOCUMENTATION
+
+The repository's separation between runtime, tools, docs, tests, and GPU test results is a sensible foundation. The dedicated tools/rx580 directory is appropriate.
+
+6A. STATUS and README synchronization
+
+The documentation problem is in STATUS.txt as well as the README. STATUS.txt is headed "status as of 2026-11-30". Its body still says 325 half-A modules remain with the 147 float-change modules as the next test, and lists differential execution as a wish, while the 2026-12-01 update appended at the end withdraws earlier conclusions and reports DiffExec as implemented. A reader has to reconcile the two.
+
+The README is accurate about the high-level state, but does not mention differential execution, the reproduced old translator, or the withdrawn results.
+
+Recommended:
+- Rewrite STATUS so that its body reflects only the current confirmed state and remaining blockers. Move superseded content into RUN_LOG.md.
+- Have the README summarize STATUS and link to it, rather than carrying a separate explanation of the same regression.
+
+6B. Suggested documentation structure
+
+docs/rx580/
+    STATUS.txt (or .md)
+    RUN_LOG.md
+    ARCHITECTURE.md
+    EXPERIMENTS.md
+    DIFF_EXEC.md
+    BASELINES.md
+
+Responsibilities:
+- STATUS: current confirmed state and remaining blockers.
+- RUN_LOG.md: chronological experiments.
+- ARCHITECTURE.md: RX 580-specific implementation details.
+- EXPERIMENTS.md: methodology and experiment matrix.
+- DIFF_EXEC.md: differential diagnostic documentation, including its known limitations from section 4.
+- BASELINES.md: known-good configurations and reproducible reference results.
+
+Historical information should remain in the run log. Current status should not require reading pages of history to understand what is known.
+
+6C. Commit organization
+
+Recent commits are generally understandable and reasonably focused. The repository already uses area prefixes (rx580:, tests:, xmem:) and bracketed task tags. Build on that rather than introducing a second scheme: keep the area prefix and add a short kind tag where useful, for example "rx580(diag):" or "rx580(perf):". Continue separating:
+- Shader-pack tooling.
+- Run documentation.
+- Runtime performance changes.
+- Differential execution.
+
+6D. AI-assisted development
+
+Recent commits disclose AI co-authorship, and CONTRIBUTING.md and AGENTS.md already require AI disclosure, tests, and GPU/driver reporting in pull requests. Preserve that, and add one rule:
+
+Every AI-assisted runtime modification should have a corresponding explanation of its invariants and a test demonstrating those invariants.
+
+This is particularly important for memory management, descriptor handling, and Vulkan synchronization. DiffExec currently has no tests; the defects in section 4 are the kind such tests would catch.
+
+7. TESTING AND REGRESSION PREVENTION
+
+The largest long-term improvement is connecting existing testing tools into a formal validation system.
+
+Level 1: Translator tests
+Fast, automated, no game required. Much of this already exists (tools/*_diff.py, tests/test_*_diff.py, tests/spirv_interp.py, tools/conformance). The work is:
+- Run the existing differential oracles routinely against every translator change.
+- Close known coverage gaps (swizzled buffers in mem_diff.py; the float-math changes seen in the failing modules).
+- Add regression fixtures for any translator bug found.
+
+Level 2: Runtime tests
+Synthetic Vulkan and memory-management tests:
+- Descriptor allocation.
+- Bindless indexing.
+- Memory mapping.
+- Resource barriers.
+- Indirect dispatch generation.
+- Robust-index fallback.
+- Mesh-to-compute execution.
+- DiffExec self-tests: a known-identical module pair must report "same"; a deliberately broken one must report MISMATCH; a write above the window must report "incomplete".
+
+Level 3: Shader-pack tests
+Every shader pack should have a machine-readable manifest recording translator revision, options, hash, layout, module count, runtime revision, and validation results.
+
+Illustrative manifest:
+{
+  "translator_commit": "559731325",
+  "descriptor_hash": "fnv1a",
+  "descriptor_table": "plain",
+  "shader_count": 2683,
+  "runtime_commit": "REPLACE_WITH_ACTUAL_SHA",
+  "validation": {
+    "spirv_valid": true,
+    "pipeline_creation": true,
+    "world_render": "partial"
+  }
+}
+
+This is an example only. Runtime SHA and validation results must be populated from actual runs.
+
+Level 4: Full-game integration tests
+Expensive runs should validate:
+- Successful boot.
+- Intro progression.
+- Take-control prompt.
+- Correct world rendering.
+- HUD and menu rendering.
+- No device loss.
+- Memory stability.
+- Frame timing.
+
+Reaching the same take-control scene should be mandatory for a valid comparison. A run that never reaches the required scene is inconclusive, not passed or failed. The repository already adopted this rule on December 1; keep it explicit in EXPERIMENTS.md.
+
+8. SPECIFIC CHANGES AND PRIORITIES
+
+Priority 0 — Stabilize the current investigation
+1. Preserve the historical translator and old shader pack.
+2. Run the existing offline differential oracles at 559731325 and at HEAD (section 3A).
+3. Fix DiffExec's metadata pairing, window truncation reporting, and count-only verdict (4A, 4B, 4D) before acting on its suspect lists.
+4. Use plain descriptor layout for subsequent experiments.
+5. Require the same take-control scene before accepting an experiment.
+6. Record each run's translator, runtime, driver, and shader-pack configuration.
+
+Objective: make every result trustworthy.
+
+Priority 1 — Shorten the test loop
+1. Pre-filter translator commits offline, then bisect them (section 3B).
+2. Pursue a faster route to the world scene: a saved state, a trimmed intro, or replay of one captured world frame against different packs.
+3. Keep pipeline caches warm across packs where modules are unchanged, to avoid cold-compile confounds.
+
+Objective: turn 30 to 40 minute experiments into minutes where possible.
+
+Priority 2 — Consolidate the architecture
+1. Separate diagnostic orchestration from Vulkan replay.
+2. Formalize translator/runtime compatibility metadata.
+3. Establish a shader-pack manifest format.
+4. Make diagnostic resource ownership and shutdown explicit (4F).
+5. Separate experimental features from required runtime functionality.
+
+Objective: prevent experimentation from destabilizing the runtime.
+
+Priority 3 — Resolve rendering correctness
+1. Isolate the translator regression using controlled configurations.
+2. Narrow responsible transformations and modules.
+3. Validate the first incorrect output rather than only comparing final frames.
+4. Investigate 64-row banding independently.
+5. Investigate exposure differences against reference images.
+6. Implement missing robust-index and indirect-draw behavior (30k to 100k draws skipped per run).
+
+Objective: obtain a correct gameplay-world frame.
+
+Priority 4 — Performance optimization
+1. Optimize hot library compute modules.
+2. Retain fmix32 with plain descriptors if validated together.
+3. Reduce descriptor update and slot-fixing costs.
+4. Investigate shadow write-back and copy-back.
+5. Optimize mesh emulation and indirect execution.
+6. Establish repeatable frame-time benchmarks.
+
+Objective: improve performance without sacrificing compatibility.
+
+Priority 5 — Long-term maintainability
+1. Rewrite STATUS to reflect only current state; synchronize README with it.
+2. Consolidate experiment documentation.
+3. Add synthetic regression tests for diagnostic functionality.
+4. Automate shader-pack manifest validation.
+5. Keep upstream integration separate from RX 580-specific changes.
+
+Objective: make the project maintainable as complexity grows.
+
+9. WHAT NOT TO CHANGE
+
+Do not replace the Vulkan runtime. It is the only path in this family of projects aimed at cards without mesh shaders, and replacing it would discard considerable useful work.
+
+Do not merge large upstream changes merely because they contain performance improvements. An optimization that works on an RTX 4060 or RDNA2 GPU may not work on Polaris. Import upstream fixes selectively and validate them against the target.
+
+Do not discard the old shader pack. It remains the most useful partial rendering baseline. Striped rendering is imperfect, but it demonstrates that a substantial portion of the rendering pipeline can function.
+
+Do not prematurely optimize mesh emulation. Correctness of generated indirect draws, descriptors, and resulting graphics operations must be established first.
+
+Do not try to build a shared CPU/GPU memory pool to solve diagnostic or performance problems. The hardware does not support it efficiently (section 4E).
+
+10. LONG-TERM OPPORTUNITY: A REPRODUCIBLE EXECUTION LABORATORY
+
+Consider making a unified experimental framework around the existing tools, rather than continuing to develop isolated debugging scripts.
+
+Proposed components:
+
+Experiment manager
+- Creates experiment IDs, configurations, and manifests.
+
+Pack builder
+- Historical and current translators.
+- Hybrid packs.
+- Descriptor settings.
+
+Runtime controller
+- Launch configuration.
+- Memory guard.
+- Run control.
+
+Capture system
+- Screenshots.
+- Frame identification.
+- GPU profiling.
+
+Comparison engine
+- Offline translator oracles (existing *_diff.py tools).
+- SPIR-V and metadata comparison.
+- Memory-output comparison.
+- Performance differences.
+
+Experiment results database
+- Configuration manifest.
+- Run validity.
+- First divergence.
+- GPU timings.
+- Rendering evidence.
+- Reproducibility information.
+- Conclusions and confidence.
+
+This could answer:
+- Which translator revision last produced a visible world?
+- Which descriptor configuration produced the lowest GPU time?
+- Which modules changed between two successful runs?
+- Which optimizations are independently validated?
+- Which regression was introduced by an upstream merge?
+
+Much of the infrastructure already exists. This is primarily an organizational improvement.
+
+11. FINAL ASSESSMENT
+
+The project is heading in the right direction, but it is approaching a point where engineering discipline will matter more than the number of new features being added.
+
+Its strongest aspect is the experimental process around a technically unusual target. The project measures memory consumption, profiles individual compute programs, reconstructs historical translator behavior, withdraws conclusions when the method proves flawed, and builds tools to isolate shader regressions.
+
+Its weakest aspect is that some experimental tools are now complex enough to need their own validation. DiffExec is the clearest case: its current defects can point at the wrong modules or clear the right ones.
+
+RECOMMENDED IMMEDIATE DIRECTION
+
+Spend the next development cycle on four things:
+1. Run the existing offline translator oracles at the old and new translator commits.
+2. Fix DiffExec's metadata pairing, truncation reporting, and verdict logic.
+3. Isolate the translator regression with a pre-filtered commit bisect, changing one variable at a time.
+4. Establish a reproducible, correctly rendered take-control scene.
+
+Do not start another broad performance optimization campaign until those are resolved.
+
+The most valuable recent achievement may be reproducing the old translator byte-for-byte. That provides something more useful than another performance improvement: a way to establish causality, both offline through the existing oracles and in-game through a commit bisect. Build the next phase around that capability.
+
+REPOSITORY REFERENCES
+- Repository: https://github.com/BringoDingo/gta-6-rx580
+- Latest differential-execution commit: https://github.com/BringoDingo/gta-6-rx580/commit/9be3758d3c4825672e78fcdcd8fa27e51bb171a4
+- RX 580 documentation: https://github.com/BringoDingo/gta-6-rx580/tree/main/docs/rx580
+- RX 580 tooling: https://github.com/BringoDingo/gta-6-rx580/tree/main/tools/rx580
+- DiffExec implementation: runtime/shims/d3d12_vulkan_device.cpp (class DiffExec), runtime/src/diff_exec.comp
+- Offline translator oracles: tools/shader_diff.py, tools/mem_diff.py and the other tools/*_diff.py
+
+Suggested next concrete task: run the offline oracle suite at 559731325 and HEAD, then fix DiffExec's metadata pairing (4A). Together they offer the best chance of reducing debugging time without introducing another layer of uncertainty.

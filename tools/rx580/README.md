@@ -8,5 +8,10 @@ Helpers used while bisecting shader packs on an RX 580 (see `docs/rx580/STATUS.t
 - `translate_modules.sh` translates a named subset, one module per process.
 - `make_hybrid_pack.py` hard-links a base pack and swaps in the new library (or a subset of it), so each comparison
   pack costs seconds and almost no extra disk.
+- `set_pack_modules.py` re-points single modules of an existing comparison pack at the old or new translation, so a
+  bisect step does not rebuild the whole pack. Run it only while `gta6rt` is not running.
+- `candidates/` holds the module lists used by the bisect runs (named after the run or split they belong to).
+
+How the helpers fit into an experiment: `docs/rx580/EXPERIMENTS.md`.
 
 Nothing here contains game data; all inputs are the user's own dump and its translations.
