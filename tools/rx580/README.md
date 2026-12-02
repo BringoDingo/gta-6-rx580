@@ -10,6 +10,8 @@ Helpers used while bisecting shader packs on an RX 580 (see `docs/rx580/STATUS.t
   pack costs seconds and almost no extra disk.
 - `set_pack_modules.py` re-points single modules of an existing comparison pack at the old or new translation, so a
   bisect step does not rebuild the whole pack. Run it only while `gta6rt` is not running.
+- `translate_full_pack.sh` translates every stage into one pack (one descriptor hash, plain table) and adds what the
+  pack needs on a GPU without mesh shaders (`mesh_vs` stages, native pipeline index, stage facts).
 - `candidates/` holds the module lists used by the bisect runs (named after the run or split they belong to).
 
 How the helpers fit into an experiment: `docs/rx580/EXPERIMENTS.md`.
