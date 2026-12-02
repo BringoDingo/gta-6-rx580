@@ -1,32 +1,30 @@
-GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-02
+GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-02 (evening)
 ===========================================================================
 
 CONFIRMED
 - The game boots, loads (about 12 minutes), plays the intro and reaches the take-control prompt ("Move around / Move
   the camera") on this RX 580. No crashes in recent runs; HUD and menus render.
-- With the old shader pack (translator 559731325) the 3D world draws, covered by 64-row horizontal stripes.
-- With the current translator the world does not draw (flat grey behind the prompt).
-- CAUSE of the missing world: the translator's control-flow change `cfg_structure.unwrap_known_pc_guards` (upstream commit
-  0681b9d28, merged 2026-11-25, applied in `capped_tree`). With that one call removed from today's translator, the 87
-  modules of the failing subset draw the world (bis25, valid run). Method and runs: RUN_LOG.md, 2026-12-01 to 12-02.
-- The tagged descriptor-table layout is what makes library compute 3 to 20 times slower; the plain layout does not.
-  The fnv1a_fmix32 hash keeps the bindless table at 262k slots instead of 8.4M. Neither is the cause of the missing world.
+- CAUSE of the missing world with the current translator: `cfg_structure.unwrap_known_pc_guards` (upstream commit
+  0681b9d28). `rdna2spirv.py --no-unwrap-pc-guards` turns it off.
+- WORKING PACK: spirv_nounwrap_B (old-pack graphics + the whole library freshly translated with the current translator,
+  --no-unwrap-pc-guards, fnv1a hash, plain table). It draws the world (bis29), with the same 64-row stripes as the old
+  pack.
+- The tagged descriptor-table layout makes library compute 3 to 20 times slower; the plain layout does not.
+- The 11-29 default pack `spirv` has no mesh vertex stages (make_game.py does not run tools/mesh_compute_vs.py), so it
+  cannot draw mesh geometry. tools/rx580/translate_full_pack.sh builds a complete pack.
 
 NOT YET KNOWN
-- Whether the unwrap is wrong for some control flows or exposes a runtime limit, and which of the 87 modules matter.
-- Whether removing it for the whole library (not only the 87 modules) draws the same world, and whether the preferred
-  configuration (fnv1a_fmix32 + plain + this fix) works end to end.
-- The 64-row banding, the overexposure against the dark reference clip (confirm it appears on the old pack too), and
-  about 30k to 100k indirect draws skipped per run (no robust index binding on this driver).
+- Why a complete fresh pack with the fnv1a_fmix32 hash (pack A) draws a black world, cold and warm cache: the hash, the
+  freshly translated graphics stages, or its pipelines that were never ready in time.
+- Why the unwrap breaks the world, and which of the 87 modules matter (nine instance-culling-led modules alone are not
+  enough, bis26b).
+- The 64-row banding, the overexposure against the dark reference clip, and the indirect draws skipped per run.
 
 OPEN PROBLEMS
-1. Turn the finding into a working shader pack: translator without the unwrap (or with it fixed), fnv1a_fmix32 + plain,
-   all stages translated together, then one valid full run.
-2. Understand why the unwrap breaks the world, so the fix is not a blind removal (it was added to stop an AMD driver
-   crash in a mesh shader's pipeline; our mesh shaders run as compute).
-3. Rendering defects that also exist in the old pack: banding, exposure, skipped indirect draws.
-4. Slow test loop: about 12 minutes of loading plus the intro before the scene is reached, and every new pack needs a cold
-   pipeline compile.
+1. Get the fmix32 hash (262k-slot descriptor table instead of 8.4M) working: separate hash from graphics stages.
+2. Fix the unwrap itself rather than opting out (narrow with the reverse test; suitable for upstream).
+3. Rendering defects shared with the old pack: banding, exposure, skipped indirect draws.
+4. Slow test loop (about 40 minutes a run); runs commit up to 41 GB on 16 GB RAM (page file).
 
 SETUP
 - Game: Xbox Series 1.0.2.1 dump on a local hard drive (not included here).

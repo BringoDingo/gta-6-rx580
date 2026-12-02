@@ -131,3 +131,27 @@ DiffExec was repaired meanwhile (docs/rx580/DIFF_EXEC.md); it has not yet been r
   FAIL: reached the take-control prompt and went on into the prison scene's objectives, the world stayed flat grey. So
   removing the unwrap from those nine alone is not enough; at least one of the other 78 modules is also needed (50 of the
   87 never produced a comparison). It does not clear the nine.
+
+## 2026-12-02: whole packs without the unwrap
+
+- A new switch, `rdna2spirv.py --no-unwrap-pc-guards`, reproduces the bis25 modules byte for byte (87 of 87).
+- Found: the 11-29 default pack had no `mesh_vs` files for its 9,282 mesh-as-compute shaders (make_game.py does not run
+  tools/mesh_compute_vs.py), so it could not draw mesh geometry whatever else was wrong. tools/rx580/translate_full_pack.sh
+  builds a complete pack including them.
+- Pack A (spirv_nounwrap_fmix): every stage translated fresh, fnv1a_fmix32 + plain, the unwrap off in the library pass
+  only. Checked against the old working pack (counts, a mesh_vs for every mesh shader, one hash and layout, sample
+  library modules).
+  - bis27, cold pipeline cache: reached the take-control prompt, world black. 927,737 of 6.1M indirect draws skipped
+    for pipelines not yet compiled. Not conclusive on its own.
+  - bis28, warm cache: reached the prompt, world black again. 196,559 of 2.4M skipped for pending pipelines, and that
+    count kept rising to the end of both runs (in earlier packs it stops rising early), so some of pack A's pipelines are
+    not ready in time. VALID FAIL. About 8% missing draws does not by itself explain a fully black world.
+- Pack B (spirv_nounwrap_B): bis4's makeup (old-pack graphics, fnv1a) with only the unwrap changed: the whole library
+  translated fresh with --no-unwrap-pc-guards, plain table. Its 87 failing-subset modules equal the bis25 ones; the rest
+  of the pack equals bis4's.
+  - bis29: VALID PASS. Prompt on black, then within a few hundred frames the world draws (lit, striped scene), as with
+    the old pack. So the unwrap opt-out works across the whole library. First time the current translator's library draws
+    this title's world.
+
+So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or the freshly translated graphics stages
+(all plain table), possibly with its pipelines that were never ready in time. Not yet separated.
