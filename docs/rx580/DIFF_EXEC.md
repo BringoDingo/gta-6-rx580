@@ -55,6 +55,9 @@ Verdicts: `same`; `no-arena-writes` (old wrote nothing inside the window: says n
 `LEONIDA_DIFF_LOG=<file>` adds one JSON line per job with the counters, `window_mib`, `live_mib`, `excluded_mib` and
 `truncated`.
 
+No old-module twin is built until a job could run (after `LEONIDA_DIFF_AFTER`, and while the `LEONIDA_DIFF_ARM` file
+exists): a twin compile makes the game's submissions wait on the driver, and loads are slow enough already.
+
 ## Settings
 
 | variable | default | meaning |

@@ -14631,6 +14631,7 @@ private:
         const unsigned seen = ++alt->seen;
         int state = alt->state.load();
         if (state == 0) {
+            if (!diff->active()) return false;  // no twin is built (no driver compile) before jobs may start
             if (alt->state.compare_exchange_strong(state, 1)) start_diff_alt(*diff, alt);
             return false;
         }

@@ -109,6 +109,12 @@ public:
     }
     unsigned every() const { return every_; }
 
+    // False until a job could run (after LEONIDA_DIFF_AFTER, and while LEONIDA_DIFF_ARM exists). Until then no twin is built:
+    // a twin compile makes the title's submissions wait on the driver, and the load is slow enough already.
+    bool active() {
+        return GetTickCount64() >= after_ms_ && armed();
+    }
+
     // LEONIDA_DIFF_ARM=<file>: jobs only run while that file exists (checked twice a second), so an outside watcher can
     // start them when the scene it cares about is on screen.
     bool armed() {
