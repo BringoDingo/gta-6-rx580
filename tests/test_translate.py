@@ -2046,3 +2046,14 @@ def test_ms_without_misc_outputs_keeps_plain_primitive_block(make_shader):
     assert "%ms_cull_blk = OpTypeStruct %bool\n" in spvasm
     assert "BuiltIn Layer" not in spvasm and "BuiltIn ViewportIndex" not in spvasm
     assert "OpCapability ShaderLayer" not in spvasm
+
+
+def test_unwrap_pc_guards_can_be_turned_off(monkeypatch):
+    # --no-unwrap-pc-guards: capped_tree keeps the guard that cfg_structure.unwrap_known_pc_guards would remove from the
+    # join block of a single-arm if-then.
+    succ = [[2, 1], [2], []]
+    on, _ = rdna2spirv.capped_tree(succ)
+    assert on == [("block", 0), ("guard", 1, [("block", 1)]), ("block", 2)]
+    monkeypatch.setattr(rdna2spirv, "UNWRAP_PC_GUARDS", False)
+    off, _ = rdna2spirv.capped_tree(succ)
+    assert off == [("block", 0), ("guard", 1, [("block", 1)]), ("guard", 2, [("block", 2)])]

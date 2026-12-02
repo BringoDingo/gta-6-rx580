@@ -46,6 +46,10 @@ import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
 STRUCTURED = True     # False (--dispatch-loop): every shader with branches as one loop around a switch
+# False (--no-unwrap-pc-guards): capped_tree keeps every `if %pc == g` guard that cfg_structure.structure() emits,
+# without cfg_structure.unwrap_known_pc_guards. A workaround: with the unwrap on, this title's world was not drawn on
+# an RX 580 (docs/rx580/RUN_LOG.md, bis25); why is not yet known.
+UNWRAP_PC_GUARDS = True
 # Deeper structured trees are emitted in the flat dispatch-loop form instead (--max-structured-depth, 0 = never).
 # `spirv-val`'s selection/loop checking cost grows with the nesting depth, and before cfg_structure hoisted tails
 # (#1904) the 1.0.2.1 corpus nested up to 118 deep, where the flat form validates 2.3x (depth 50-64) to 10x (118)
@@ -20060,7 +20064,8 @@ def capped_tree(succ, out_pcs=None):
     tree = cfg_structure.structure(succ, out_pcs=out_pcs) if STRUCTURED else None
     if tree is None:
         return None, None
-    tree = cfg_structure.unwrap_known_pc_guards(tree, out_pcs)
+    if UNWRAP_PC_GUARDS:
+        tree = cfg_structure.unwrap_known_pc_guards(tree, out_pcs)
     nesting = cfg_structure.depth(tree)
     if MAX_STRUCTURED_DEPTH and nesting > MAX_STRUCTURED_DEPTH:
         return None, nesting                         # too deep to validate cheaply: use the flat form
@@ -21052,6 +21057,10 @@ def main():
                     help="a shader whose structured control flow nests deeper than N is emitted in the dispatch-loop "
                          "form instead (default %(default)s; 0 = never): that form validates faster at great depth "
                          "but compiles 1.7-2x slower on NVIDIA (SHADER-427, docs/design.md \"Control flow\")")
+    ap.add_argument("--no-unwrap-pc-guards", action="store_true",
+                    help="keep every %%pc guard of the structured control flow instead of removing those proven "
+                         "always true (docs/rx580/RUN_LOG.md: with them removed this title's world was not drawn "
+                         "on an RX 580)")
     ap.add_argument("--compact-spirv", action="store_true",
                     help="remove redundant local loads, repeated values and dead instructions with spirv-opt")
     ap.add_argument("--opt", action="store_true",
@@ -21095,6 +21104,8 @@ def main():
     SHADER_CLOCK = a.shader_clock == "khr"
     FMA_EXACT = a.fma == "exact"
     STRUCTURED = not a.dispatch_loop
+    global UNWRAP_PC_GUARDS
+    UNWRAP_PC_GUARDS = not a.no_unwrap_pc_guards
     global FLOAT_CONTROLS
     FLOAT_CONTROLS = not a.no_float_controls
     WAVE64_EMULATE = a.wave64_emulate
