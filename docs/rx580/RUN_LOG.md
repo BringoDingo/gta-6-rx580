@@ -117,3 +117,17 @@ DiffExec was repaired meanwhile (docs/rx580/DIFF_EXEC.md); it has not yet been r
   Polaris compiler difference would show.
 - Open: which of the 87 modules matter. DiffExec (repaired) on this known pair (main pack with the unwrap, diff pack
   without it) would name them in one run.
+
+## 2026-12-02: DiffExec on the unwrap pair, and the culling-module test
+
+- unwrap4: DiffExec with the current translator's pack as the main pack (unwrap on) and the 87 failing-subset modules
+  translated without the unwrap as the other pack, armed as the world load began (unwrap1 to unwrap3 never got jobs:
+  slow loads; twins are no longer built before jobs may start). 218 jobs over 37 of the 87 programs; six always matched.
+  Largest mismatches are dwords the unwrap-on module writes and the unwrap-off one does not: tree instance culling
+  (lib_cs_01411, 34,291), slod instance culling (01422, 22,429), slice copy (01007, 6,051), ambient light map (00874,
+  5,936), prop instance culling (01405, 3,334); smaller: 01406, 01050, 01854, 01057. Leads only.
+- bis26: stopped by the memory guard at 689 s (C: nearly full after the page file moved to C: only). No result.
+- bis26b: the 87 modules with the unwrap on, except those nine with it off (candidates/unwrap4_mismatch_9.txt). VALID
+  FAIL: reached the take-control prompt and went on into the prison scene's objectives, the world stayed flat grey. So
+  removing the unwrap from those nine alone is not enough; at least one of the other 78 modules is also needed (50 of the
+  87 never produced a comparison). It does not clear the nine.
