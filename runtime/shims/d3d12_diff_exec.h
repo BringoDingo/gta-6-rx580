@@ -129,7 +129,14 @@ public:
             !vk.dispatch)
             return false;
         const Window window = live_window();
-        if (window.spans.empty()) return false;
+        if (window.spans.empty()) {
+            if (!empty_logged_.exchange(true))
+                std::fprintf(stderr, "[diff] no job can run: the compared window (arena up to %llu MiB, cap %llu MiB) holds "
+                                     "nothing outside the descriptor heaps; raise LEONIDA_DIFF_WINDOW_MB\n",
+                             static_cast<unsigned long long>(window.window_end >> 20),
+                             static_cast<unsigned long long>(cap_bytes_ >> 20));
+            return false;
+        }
         unsigned slot = 0;
         {
             std::lock_guard lock(jobs_mutex_);
@@ -265,11 +272,25 @@ private:
             return false;
         }
         for (const leonida::ShaderEntry* e : alt_lib_.stage_entries("cs")) alt_by_name_.emplace(e->name, e);
+        // The runtime has one descriptor hash and one table layout for the whole run (the main pack's vote, or the
+        // LEONIDA_DESCRIPTOR_* overrides). An old module must probe with that hash, and may be a plain module under any
+        // layout (it ignores the kind word) but not a tagged one under a plain table. The old pack's own census says which
+        // kinds it holds; it need not equal the main pack's overall vote.
         if (const leonida::ShaderLibrary* main = dev_.library()) {
-            if (main->descriptor_hash_kind() != alt_lib_.descriptor_hash_kind() ||
-                main->descriptor_table_layout() != alt_lib_.descriptor_table_layout()) {
-                std::fprintf(stderr, "[diff] the old pack uses another descriptor hash or table layout than the main "
-                                     "pack: its modules would read another set 0. Translate both the same way.\n");
+            leonida::DescriptorHashKind hash = main->descriptor_hash_kind();
+            leonida::descriptor_hash_kind_from_env(std::getenv("LEONIDA_DESCRIPTOR_HASH"), &hash);
+            leonida::DescriptorTableLayout table = main->descriptor_table_layout();
+            leonida::descriptor_table_layout_from_env(std::getenv("LEONIDA_DESCRIPTOR_TABLE"), &table);
+            const auto& old_hash = alt_lib_.descriptor_hash_census();
+            const auto& old_table = alt_lib_.descriptor_table_census();
+            const bool hash_ok = hash == leonida::DescriptorHashKind::fnv1a ? old_hash.fnv1a_fmix32 == 0 : old_hash.fnv1a == 0;
+            const bool table_ok = table == leonida::DescriptorTableLayout::tagged || old_table.tagged == 0;
+            if (!hash_ok || !table_ok) {
+                std::fprintf(stderr, "[diff] the old pack has modules the runtime's descriptor setup (hash %s, table %s) "
+                                     "cannot serve (%zu fnv1a_fmix32 / %zu fnv1a, %zu tagged / %zu plain): they would read "
+                                     "another set 0. Translate both packs the same way.\n",
+                             leonida::descriptor_hash_kind_name(hash), leonida::descriptor_table_layout_name(table),
+                             old_hash.fnv1a_fmix32, old_hash.fnv1a, old_table.tagged, old_table.plain);
                 return false;
             }
         }
@@ -498,7 +519,7 @@ private:
     std::uint8_t* res_map_ = nullptr;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipe_ = VK_NULL_HANDLE;
-    std::atomic<bool> slots_logged_{false}, stop_{false};
+    std::atomic<bool> slots_logged_{false}, empty_logged_{false}, stop_{false};
     std::mutex jobs_mutex_;
     std::vector<unsigned> free_slots_;
     std::vector<Job> jobs_;

@@ -21,8 +21,9 @@ At a sampled dispatch of a library program that both packs hold, replay records,
    dword. The memory ends as in a run without the diagnostic.
 
 The old module is built from the **old pack's own index entry** (binding use, code base, subgroup size). If it cannot
-share a pipeline layout with the new one the program is logged `not comparable` and skipped. Both packs must use the same
-descriptor hash and table layout (the runtime picks one for the whole run); setup refuses a pair that does not.
+share a pipeline layout with the new one the program is logged `not comparable` and skipped. The runtime has one descriptor hash and one table layout for the whole run (the main pack's vote, or the
+`LEONIDA_DESCRIPTOR_*` overrides). The old pack's modules must probe with that hash, and may be plain under any layout
+(a plain module ignores the kind word) but not tagged under a plain table; setup refuses a pack that breaks this.
 
 ## Reading a result
 
@@ -69,6 +70,36 @@ Verdicts: `same`; `no-arena-writes` (old wrote nothing inside the window: says n
 | `LEONIDA_DIFF_LOG` | none | JSON-lines file of the results |
 
 Setup logs where the snapshots were placed. By default they must be in video memory, or the diagnostic stays off.
+
+## Self-test (known answers)
+
+`tools/rx580/make_diffexec_selftest_pack.py` builds a small "old pack" from the main pack's own modules with answers known
+in advance, so the tool can be checked in a real run:
+
+| variant | how it is made | expected |
+| --- | --- | --- |
+| `--same` | the module plus one `OpSource` instruction: other bytes, same behaviour | `same` |
+| `--broken` | every `OpFMul` turned into `OpFAdd` | `MISMATCH` (or `unstable` if the module is not repeatable) |
+| `--not-comparable` | the `same` variant with `bindings` emptied in its index entry | logged `not comparable`, skipped |
+| `--identical` | the same bytes | logged `same module in both packs`, skipped |
+
+Run with `LEONIDA_SHADERS=<main pack>`, `LEONIDA_DIFF_PACK=<that pack>`, `LEONIDA_DIFF_ONLY=<the module names>`,
+`LEONIDA_DIFF_EVERY=3`, and a time limit long enough for the modules to dispatch (about 1,050 s into the load for the
+small ones used here; big modules also wait their turn at the one-at-a-time twin compile, so pick modules under 60k words).
+A module that never dispatches proves nothing. Run once more with `LEONIDA_DIFF_WINDOW_MB=64`: the `same` variants must then
+report `incomplete` and say the window was cut.
+
+Result at the commit that added this section (2026-12-02, main pack = the current translator's library, RX 580):
+
+- `same` variants (`lib_cs_01212`, `01839`, `01091`, `01095`): `same` at all three samples each.
+- `broken` variants: `lib_cs_01609` and `lib_cs_01610` report `MISMATCH` (missing 13,375 plus value 6,686, and value 6,686);
+  `lib_cs_02058` reports `unstable` (its old module disagrees with itself on what it writes).
+- `not-comparable` and `identical` were logged and skipped as expected.
+- Found and fixed by this test: setup refused an old pack whose overall descriptor vote differed from the main pack's.
+- Window cut (`LEONIDA_DIFF_WINDOW_MB=300`, arena 844 MiB live): every job, including the broken modules, reported
+  `incomplete` with "CUT: the arena is larger than the window"; none reported `same`.
+- Also found: a window that lies entirely inside the descriptor heaps (64 MiB here) ran no jobs and said nothing. It now logs
+  "no job can run" and asks for a larger `LEONIDA_DIFF_WINDOW_MB`.
 
 ## Limits that remain
 
