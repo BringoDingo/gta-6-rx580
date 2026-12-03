@@ -155,3 +155,42 @@ DiffExec was repaired meanwhile (docs/rx580/DIFF_EXEC.md); it has not yet been r
 
 So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or the freshly translated graphics stages
 (all plain table), possibly with its pipelines that were never ready in time. Not yet separated.
+
+- Pack C (spirv_nounwrap_C), to separate them: every stage translated fresh as in A, but with the old fnv1a hash; the
+  unwrap off in the library pass, on in the graphics stages. Checked: library byte-identical to B (2684 of 2684), every
+  other entry equal to A apart from the hash.
+  - Pipelines before the run: `--precompile-pipelines` builds compute only (21 built, 616 already journaled, 0 failed,
+    244 left out by LEONIDA_SKIP_COMPUTE). For graphics the in-game warm-up budget was raised
+    (LEONIDA_PIPELINE_PREWARM_BUDGET_MS=3600000): 884 of 884 selected, against 543 (341 over budget) in bis27-29.
+  - bis30: NOT VALID, says nothing about pack C. The title stopped on a breakpoint (int3) of its own,
+    233 s in, long before the prompt (no indirect draws yet). The failed check is a bounded append: a 98,304-byte
+    buffer, 96,768 used, 1,728 more asked for. The buffer held 56 copies of one 1,728-byte parameter block, identical
+    except a fade value stepping by 0.0042 (0.720 to 0.951) and its complement, so whatever drains it had not done so
+    for 56 appends. Why is not known. No earlier run since 11-24 faulted at this address (Windows event log). Compared
+    with bis29: another pack, and the larger warm-up, with about 32 frames/s against 46 until some 205 s in, a dip
+    to 9 to 22, then 48 from about 218 s; the crash came about 15 s after that recovery, at a submission count bis27-29
+    passed. Neither is shown to be the cause. A Windows dialog stayed up while the runtime presented black frames until
+    the process was ended by hand.
+    Dumps and the buffer are kept with the run data.
+  - bis31: the same command again. Passed the point where bis30 stopped (no crash in the whole run; about 49 frames/s
+    early, so the warm-up was served from cache). Reached the prompt at about frame 28156 and stayed black to the end,
+    frame 28621; in bis29 the world drew about 180 frames after its prompt first showed. Valid by the prompt rule:
+    black. Not clean: pipelines beyond the warm-up were still being built all through the run (368 slow builds past
+    the offline cache, against 1 in bis29), and the indirect draws skipped for pending pipelines were still rising at
+    the end (210,084 of 2.38M, against 117,011 of 4.45M and level in bis29). Also seen, not yet checked: the "Nine
+    months ago" card of bis29 is in none of bis31's captures, and the prompt's box is lighter.
+  - bis32: pack C a third time, with bis31's builds in the cache. VALID PASS. "Nine months ago" card, prompt at
+    about frame 24406, world from frame 24556, drawn in every capture to the end (frame 25786, 2640 s), with the same
+    stripes. No crash. 162 slow builds past the offline cache (bis31: 368); 196,832 of 4.52M indirect draws skipped for
+    pending pipelines.
+  - Correction to the bis31 entry: bis29's skipped count was not level in the sense meant there. It stood at 370 until
+    the 3D scene began and then rose to 117,011, level only over its last two log lines. A rising count alone does not
+    spoil a run.
+  - So the freshly translated graphics stages work with the fnv1a hash. bis31's black screen was the same pack with
+    fewer pipelines ready (its card is also missing); that readiness caused it is the likely reading, not a proven one.
+    Pack A's black runs (bis27, bis28) may have had the same trouble and no longer count against fnv1a_fmix32; A needs
+    running again with its pipelines cached.
+  - With freshly translated graphics the prompt's backing box is a little lighter (bis28, bis31, bis32) than with the
+    old ones (bis29). Not examined.
+  - Memory in bis32: peak commit 36.2 GB, page file 25.2 GB, lowest free space on C: 14.4 GB (bis31: 41.5, 28.8,
+    11.2).

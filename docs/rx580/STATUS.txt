@@ -3,25 +3,27 @@ GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-0
 
 CONFIRMED
 - The game boots, loads (about 12 minutes), plays the intro and reaches the take-control prompt ("Move around / Move
-  the camera") on this RX 580. No crashes in recent runs; HUD and menus render.
+  the camera") on this RX 580. HUD and menus render. One crash in recent runs: bis30 (pack C), the title's own int3
+  on a full 96 KiB buffer about 4 minutes in; cause unknown, did not recur in bis31 or bis32.
+- WORKING PACK, complete and fresh: spirv_nounwrap_C (every stage translated with the current translator, fnv1a hash,
+  plain table, --no-unwrap-pc-guards for the library only). It draws the world (bis32), with the same 64-row stripes.
+  Its run before that (bis31) stayed black, most likely because too few of its new pipelines were ready.
 - CAUSE of the missing world with the current translator: `cfg_structure.unwrap_known_pc_guards` (upstream commit
   0681b9d28). `rdna2spirv.py --no-unwrap-pc-guards` turns it off.
-- WORKING PACK: spirv_nounwrap_B (old-pack graphics + the whole library freshly translated with the current translator,
-  --no-unwrap-pc-guards, fnv1a hash, plain table). It draws the world (bis29), with the same 64-row stripes as the old
-  pack.
+- Also working: spirv_nounwrap_B (old-pack graphics + the fresh library of pack C), bis29.
 - The tagged descriptor-table layout makes library compute 3 to 20 times slower; the plain layout does not.
 - The 11-29 default pack `spirv` has no mesh vertex stages (make_game.py does not run tools/mesh_compute_vs.py), so it
   cannot draw mesh geometry. tools/rx580/translate_full_pack.sh builds a complete pack.
 
 NOT YET KNOWN
-- Why a complete fresh pack with the fnv1a_fmix32 hash (pack A) draws a black world, cold and warm cache: the hash, the
-  freshly translated graphics stages, or its pipelines that were never ready in time.
+- Whether the fnv1a_fmix32 hash works. The complete fresh pack with it (pack A) drew a black world twice, but so did
+  pack C in bis31, before bis32 drew it with more pipelines cached; A needs the same chance.
 - Why the unwrap breaks the world, and which of the 87 modules matter (nine instance-culling-led modules alone are not
   enough, bis26b).
 - The 64-row banding, the overexposure against the dark reference clip, and the indirect draws skipped per run.
 
 OPEN PROBLEMS
-1. Get the fmix32 hash (262k-slot descriptor table instead of 8.4M) working: separate hash from graphics stages.
+1. Test the fmix32 hash (262k-slot descriptor table instead of 8.4M) again with pack A's pipelines cached.
 2. Fix the unwrap itself rather than opting out (narrow with the reverse test; suitable for upstream).
 3. Rendering defects shared with the old pack: banding, exposure, skipped indirect draws.
 4. Slow test loop (about 40 minutes a run); runs commit up to 41 GB on 16 GB RAM (page file).
