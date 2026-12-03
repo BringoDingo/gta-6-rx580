@@ -899,6 +899,7 @@ struct ShaderEntry {
     bool mesh_compute = false;
     std::uint32_t mesh_slot_bytes = 0;
     std::uint32_t mesh_tail_output_dword = 0;
+    std::uint32_t mesh_vertex_stride = 0, mesh_primitive_offset = 0;  // LOCAL DIAGNOSTIC (mesh_probe.h)
 };
 
 // Which descriptor-table hash finalizer the loaded modules probe with (descriptor_table.h). Each module's index.json
@@ -1416,6 +1417,8 @@ private:
             if (const Json* mc = meta.find("mesh_compute"); mc && mc->kind == Json::Kind::object) {
                 e.mesh_compute = true;
                 e.mesh_slot_bytes = u32(mc->find("slot_bytes"));
+                e.mesh_vertex_stride = u32(mc->find("vertex_stride"));
+                e.mesh_primitive_offset = u32(mc->find("primitives"));
                 if (const Json* t = mc->find("pc_tail_address_dwords"); t && t->kind == Json::Kind::array && t->array.size() == 2)
                     e.mesh_tail_output_dword = u32(&t->array[0]);
             }

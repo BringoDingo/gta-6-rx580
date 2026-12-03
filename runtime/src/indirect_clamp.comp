@@ -44,7 +44,7 @@ layout(push_constant) uniform Params {
     uint records;        // records in this chunk
     uint first_record;   // the record index this chunk starts at
     uint max_records;    // max_command_count of the ExecuteIndirect call
-    uint flags;          // bit 0: counted; bits 1..16: optional per-dispatch group budget
+    uint flags;          // bit 0: counted; bits 1..16: optional per-dispatch group budget; bit 17: census counters
     uint max_x;          // the device's maxComputeWorkGroupCount: a dispatch's x, y and z run up to these
     uint max_y;          // (three words, not a uvec3, whose 16-byte alignment would move it past the C++ struct)
     uint max_z;
@@ -80,6 +80,10 @@ void main() {
     const uint local = gl_GlobalInvocationID.x;
     if (local >= p.records) return;
     const uint global = p.first_record + local;
+    // LOCAL DIAGNOSTIC (geometry_census.h), stats words 16-23: calls read, counted calls whose count is 0, records
+    // read, records that ask for no work, records never filled, the work that runs (vertex instances or groups),
+    // mesh records whose x was cut, and the largest x (or vertex count) asked.
+    const bool census = (p.flags & (1u << 17u)) != 0u;
     const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : (p.kind == 4u ? 7u : 3u);
     const uint in_words = p.kind <= 1u ? out_words : 3u;  // the D3D12 record's words that are read
     const uint out_base = local * out_words;
@@ -88,6 +92,10 @@ void main() {
     // The count is clamped to max_command_count (VUID-vkCmdDrawIndirectCount-countBuffer-02717), so a *Count draw
     // reads a count no larger than the records whose scratch this pass wrote.
     uint effective = p.max_records;
+    if (census && global == 0u) {
+        atomicAdd(p.stats.data[16], 1u);
+        if (counted && p.count.data[0] == 0u) atomicAdd(p.stats.data[17], 1u);
+    }
     if (counted) {
         const uint asked = p.count.data[0];
         effective = min(effective, asked);
@@ -101,6 +109,8 @@ void main() {
         return;
     }
 
+    if (census) atomicAdd(p.stats.data[18], 1u);
+
     const uint src = local * p.stride_words;
     bool unfilled = true;
     for (uint i = 0u; i < in_words; ++i)
@@ -109,6 +119,7 @@ void main() {
         for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = 0u;
         atomicAdd(p.stats.data[0], 1u);
         atomicAdd(p.stats.data[3], 1u);
+        if (census) atomicAdd(p.stats.data[20], 1u);
         return;
     }
     uint words[7] = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
@@ -118,6 +129,11 @@ void main() {
         // A draw or an indexed draw: count, instances, then the two (or three) locations, copied as they are.
         const uint count = p.arguments.data[src];
         const uint instances = p.arguments.data[src + 1u];
+        if (census) {
+            if (count == 0u || instances == 0u) atomicAdd(p.stats.data[19], 1u);
+            else if (count >= unfilled_draw) atomicAdd(p.stats.data[20], 1u);
+            if (count < unfilled_draw) atomicMax(p.stats.data[23], count);
+        }
         // An unfilled record (a count of 2^23 or more) runs empty, free: cost 0, so it leaves the budget alone.
         uint index_count = count >= unfilled_draw ? 0u : min(count, max_vertices);
         uint instance_count = min(instances, max_vertex_instances / max(index_count, 1u));
@@ -135,6 +151,10 @@ void main() {
         const uint asked_x = p.arguments.data[src];
         const uint asked_y = p.arguments.data[src + 1u];
         const uint asked_z = p.arguments.data[src + 2u];
+        if (census) {
+            if (asked_x == 0u || (p.kind < 3u && (asked_y == 0u || asked_z == 0u))) atomicAdd(p.stats.data[19], 1u);
+            atomicMax(p.stats.data[23], asked_x);
+        }
         if (p.kind >= 3u) {
             // Before the clamp: how many mesh records ask for more than one group in y or z, and the largest y and z
             // asked (stats words 8-11), which y = z = 1 below would cut.
@@ -152,7 +172,7 @@ void main() {
         if (p.kind >= 3u) { y = 1u; z = 1u; }
         // A dispatch past the device's limit in some dimension, cut there (stats word 14).
         const bool past_device = p.kind < 3u && (x != asked_x || y != asked_y || z != asked_z);
-        const uint groups = p.flags >> 1u;
+        const uint groups = (p.flags >> 1u) & 0xffffu;
         if (groups != 0u && x != 0u && y != 0u && z != 0u) {
             x = min(x, groups);
             y = min(y, groups / x);
@@ -185,6 +205,7 @@ void main() {
             words[3] = x * per_group;
             words[4] = 1u;
         }
+        if (census && p.kind >= 3u && words[0] != 0u && words[0] < asked_x) atomicAdd(p.stats.data[22], 1u);
     }
 
     if (cost != 0u && !charge(cost)) {
@@ -196,5 +217,6 @@ void main() {
         atomicAdd(p.stats.data[0], 1u);
         if (words[0] == 0u) atomicAdd(p.stats.data[3], 1u);
     }
+    if (census) atomicAdd(p.stats.data[21], p.kind <= 1u ? words[0] * words[1] : words[0] * words[1] * words[2]);
     for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = words[i];
 }

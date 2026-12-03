@@ -11,6 +11,7 @@
 #include "address_binding.h"  // LEONIDA_ADDRESS_BINDINGS: the bound object at a fault address
 
 #include "compile_gate_policy.h"
+#include "geometry_census.h"  // LOCAL DIAGNOSTIC: LEONIDA_GEOMETRY_CENSUS
 #include "gpu_profile.h"  // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE
 #include "vulkan_device_markers.h"
 
@@ -208,6 +209,7 @@ struct CheckpointRecorder {
     std::size_t list;
     gpu_profile::Pool* profile = nullptr;  // LEONIDA_GPU_PROFILE: this submission's timestamps
     mutable gpu_profile::Label last_draw{};
+    census::RasterBatch* raster = nullptr;  // LEONIDA_GEOMETRY_CENSUS: this submission's draw statistics
 
     // LEONIDA_GPU_PROFILE: a helper pass (indirect clamp, mesh shader run as compute) starts here.
     void helper(VkCommandBuffer buffer, gpu_profile::Kind kind) const {

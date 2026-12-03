@@ -65,7 +65,7 @@ struct Env {
     // counters once that call's batch has been released, exactly as a completed submission does.
     bool run(std::uint32_t kind, std::uint32_t stride, std::uint32_t records, std::uint32_t words,
              const std::uint32_t* values, const std::uint32_t* count_value, Clamped& out,
-             std::uint32_t mesh_vertices_per_group = 0, std::uint32_t mesh_group_cap = 0) {
+             std::uint32_t mesh_vertices_per_group = 0, std::uint32_t mesh_group_cap = 0, std::uint32_t census = 0) {
         std::memset(arguments_map, 0, size_t(argument_bytes));
         for (std::uint32_t r = 0; r < records; ++r)
             std::memcpy(static_cast<std::uint8_t*>(arguments_map) + r * stride, values + r * words, words * 4);
@@ -79,6 +79,7 @@ struct Env {
                 return false;
             job.mesh_vertices_per_group = mesh_vertices_per_group;
             job.mesh_group_cap = mesh_group_cap;
+            job.census = census;
             const bool ok = device.run([&](VkCommandBuffer cb) {
                 clamp.emit(cb, job);
                 // The clamp's last barrier orders its writes before anything that follows, this copy included. The
@@ -557,6 +558,58 @@ int main() {
         reinterpret_cast<PFN_vkDestroyPipeline>(vkfn("vkDestroyPipeline"))(device.device, pipeline, nullptr);
         reinterpret_cast<PFN_vkDestroyPipelineLayout>(vkfn("vkDestroyPipelineLayout"))(device.device, layout, nullptr);
         reinterpret_cast<PFN_vkDestroyShaderModule>(vkfn("vkDestroyShaderModule"))(device.device, module, nullptr);
+    }
+
+    // 11. The census counters (geometry_census.h, stats words 16-23): what each call's lists hold, kept per row, and
+    //     the records come out as they do without them.
+    {
+        auto& book = leonida::census::Book::get();
+        const auto row = [&](const char* name) {
+            leonida::census::Key key{leonida::census::Type::compute};
+            key.a = name;
+            return book.id(key);
+        };
+        const std::uint32_t draws = row("draws"), nothing = row("nothing"), mesh = row("mesh"), dispatch = row("dispatch");
+        {
+            const std::uint32_t values[4 * 5] = {5, 2, 7, 3,  0, 1, 0, 0,  3, 0, 0, 0,  0xFFFFFFF0u, 1, 0, 0,
+                                                 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            Clamped out{};
+            CHECK(env.run(leonida::indirect_clamp_draw, 16, 5, 4, values, nullptr, out, 0, 0, draws));
+            CHECK(record(out, 0, 4) == std::vector<std::uint32_t>(values, values + 4));
+            const auto t = book.totals(draws);
+            CHECK(t.lists == 1 && t.zero_counts == 0 && t.records == 5);
+            CHECK(t.empty == 2 && t.unfilled == 2 && t.work == 10 && t.cut == 0 && t.largest == 5);
+        }
+        {
+            const std::uint32_t values[4] = {3, 1, 0, 0};
+            const std::uint32_t count = 0;
+            Clamped out{};
+            CHECK(env.run(leonida::indirect_clamp_draw, 16, 1, 4, values, &count, out, 0, 0, nothing));
+            const auto t = book.totals(nothing);
+            CHECK(t.lists == 1 && t.zero_counts == 1 && t.records == 0 && t.work == 0);
+        }
+        {
+            const std::uint32_t values[3 * 4] = {5, 3, 1, 20, 1, 1, 0, 1, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            Clamped out{};
+            CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, nullptr, out, 6, 10, mesh));
+            CHECK(record(out, 1, 7) == (std::vector<std::uint32_t>{10, 1, 1, 60, 1, 0, 0}));
+            const auto t = book.totals(mesh);
+            CHECK(t.lists == 1 && t.records == 4 && t.empty == 1 && t.unfilled == 1);
+            CHECK(t.work == 15 && t.cut == 1 && t.largest == 20);
+        }
+        {
+            const std::uint32_t values[3 * 2] = {4, 2, 1, 0, 0, 0};
+            Clamped out{};
+            CHECK(env.run(leonida::indirect_clamp_dispatch, 12, 2, 3, values, nullptr, out, 0, 0, dispatch));
+            CHECK(record(out, 0, 3) == std::vector<std::uint32_t>(values, values + 3));
+            const auto t = book.totals(dispatch);
+            CHECK(t.lists == 1 && t.records == 2 && t.empty == 1 && t.work == 8 && t.largest == 4);
+            // A second call of the same row adds to it; a call without a row adds nothing.
+            CHECK(env.run(leonida::indirect_clamp_dispatch, 12, 2, 3, values, nullptr, out, 0, 0, dispatch));
+            CHECK(env.run(leonida::indirect_clamp_dispatch, 12, 2, 3, values, nullptr, out));
+            const auto again = book.totals(dispatch);
+            CHECK(again.lists == 2 && again.records == 4 && again.work == 16);
+        }
     }
 
     // Every case above ran under validation when LEONIDA_VK_VALIDATION=1.

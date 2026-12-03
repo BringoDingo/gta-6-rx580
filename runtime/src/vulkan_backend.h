@@ -3758,11 +3758,20 @@ private:
             profile = profiler.acquire(kind_ == QueueKind::compute ? 1 : 0);
             if (profile) profiler.begin(profile, command_buffer);
         }
+        // LOCAL DIAGNOSTIC: LEONIDA_GEOMETRY_CENSUS pipeline statistics for this submission's draws (geometry_census.h).
+        // It needs the device's pipelineStatisticsQuery feature, which d3d12_vulkan_device.cpp enables where it is.
+        std::unique_ptr<census::RasterBatch> raster;
+        if (execute_call && kind_ == QueueKind::direct && census::enabled())
+            raster = census::Rasters::get().batch(
+                {context_.device(), context_.vk.vkCreateQueryPool, context_.vk.vkCmdResetQueryPool,
+                 context_.vk.vkCmdBeginQuery, context_.vk.vkCmdEndQuery, context_.vk.vkGetQueryPoolResults},
+                command_buffer);
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto& list = prepared[i];
             if (execute_call && i < diagnostics.lists.size()) {
                 CheckpointRecorder recorder{checkpoint, diagnostics, context_.device_fault()->pipeline_names, i};
                 recorder.profile = profile;
+                recorder.raster = raster.get();
                 emit_commands<true>(list, command_buffer, replay, &next_tracker, &open_labels, &recorder);
             } else {
                 emit(list, command_buffer, replay, &next_tracker, &open_labels);
@@ -3857,6 +3866,8 @@ private:
             slot->predicated_copy = std::move(copy_batch);
             slot->counted_dispatch = std::move(counted_batch);
             slot->indirect_clamp = std::move(clamp_batch);
+            if (raster) raster->submitted = true;
+            slot->census = std::move(raster);
             queries.commit();
             slot->segments = std::move(queries.retained);
             slot->geometry = std::move(geometry);
@@ -4144,6 +4155,7 @@ private:
         std::vector<KhrInstanceStage> khr_instances;  // KHR ARRAY_OF_POINTERS staging, same lifetime
         std::vector<KhrAsQueryPool> khr_as_queries;   // KHR postbuild COMPACTED_SIZE query pools, same lifetime
         std::vector<VulkanContext::GeometryUpload> geometry;
+        std::unique_ptr<census::RasterBatch> census;  // LOCAL DIAGNOSTIC: read once this slot completes
     };
 
     struct PendingBindings {
@@ -4373,6 +4385,7 @@ private:
             reuse->predicated_copy.reset();
             reuse->counted_dispatch.reset();
             reuse->indirect_clamp.reset();
+            reuse->census.reset();
             reuse->ticket = UINT64_MAX;  // in use until submitted
             return reuse;
         }

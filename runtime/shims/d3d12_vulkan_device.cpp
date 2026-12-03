@@ -5044,6 +5044,18 @@ struct DeviceState {
         const VkDeviceSize bytes = VkDeviceSize(mb) << 20;
         if (!arena_allocate(bytes, 256, mesh_scratch_offset, arena_buffer)) return false;
         mesh_scratch_size = bytes;
+        if (leonida::mesh_probe::period_seconds()) {  // LOCAL DIAGNOSTIC (mesh_probe.h)
+            const double probe_mb = leonida::mesh_probe::env_seconds("LEONIDA_MESH_PROBE_MB", 96.0);
+            const VkDeviceSize probe_bytes = VkDeviceSize(probe_mb > 0 ? probe_mb : 96.0) << 20;
+            VkDeviceSize at = 0;
+            if (arena.mapped && arena_allocate(probe_bytes, 256, at, arena_buffer)) {
+                leonida::mesh_probe::Probe::get().configure(
+                    {arena.buffer, mesh_scratch_offset, at, probe_bytes, arena.mapped + at, arena.size});
+                std::fprintf(stderr, "[rt] meshprobe: %llu MiB at arena offset 0x%llx, every %.0f s\n",
+                             static_cast<unsigned long long>(probe_bytes >> 20), static_cast<unsigned long long>(at),
+                             leonida::mesh_probe::period_seconds());
+            }
+        }
         std::fprintf(stderr, "[rt] d3d12: mesh shaders run as compute; %llu MiB of mesh scratch at arena offset 0x%llx\n",
                      mb, static_cast<unsigned long long>(mesh_scratch_offset));
         return true;
@@ -9233,6 +9245,7 @@ public:
     const Resource* storage_image() const { return storage_; }
 
     ~Resource() override {
+        leonida::fsdraw::forget_mapped(mapped_);  // LOCAL DIAGNOSTIC
         {
             std::lock_guard guard(device_.mapped_texture_mutex);
             if (device_.mapped_textures.erase(this)) --device_.map_count;
@@ -9496,6 +9509,7 @@ public:
             if (vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_) != VK_SUCCESS)
                 return E_OUTOFMEMORY;
             std::memset(mapped_, 0, std::size_t(info.size));  // committed resources and private padding start zeroed
+            if (addressable) leonida::fsdraw::note_mapped(va_, mapped_, desc_.Width);  // LOCAL DIAGNOSTIC
         }
         if (need_bda && vk.vkGetBufferDeviceAddress) {
             VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -13655,6 +13669,9 @@ public:
             graphics_.mesh_compute = true;
             graphics_.mesh_slot_bytes = mesh_entry_->mesh_slot_bytes;
             graphics_.mesh_max_primitives = mesh_entry_->max_primitives;
+            graphics_.mesh_max_vertices = mesh_entry_->max_vertices;
+            graphics_.mesh_vertex_stride = mesh_entry_->mesh_vertex_stride;
+            graphics_.mesh_primitive_offset = mesh_entry_->mesh_primitive_offset;
             graphics_.mesh_scratch_bytes = device_.mesh_scratch_size;
             graphics_.mesh_compute_pipeline = [this] { return build_mesh_compute(); };
         }
@@ -13721,7 +13738,7 @@ public:
                 graphics_.push_bytes = DeviceState::kTailPushBytes;
             }
         }
-        if (leonida::fsdraw::enabled()) {  // LOCAL DIAGNOSTIC: what this pipeline is, for the fsdraw probe's draw lines
+        if (leonida::fsdraw::records()) {  // LOCAL DIAGNOSTIC: what this pipeline is, for the fsdraw probe's draw lines
             const auto& rt0 = desc.BlendState.RenderTarget[0];
             char text[640];
             std::snprintf(text, sizeof text,
@@ -13743,7 +13760,7 @@ public:
             leonida::fsdraw::note_pipeline(id(), text);
         }
         order_install(graphics_.requested, graphics_.request_context, graphics_.mesh ? 'm' : 'g');
-        if (device_.info.device_checkpoints) {
+        if (device_.info.device_checkpoints || leonida::census::enabled()) {  // LOCAL DIAGNOSTIC: names for the census rows
             leonida::CheckpointShaders shaders{};
             for (std::size_t i = 0; i < std::size(stages); ++i)
                 if (stages[i].entry) shaders[i] = stages[i].entry->name.c_str();
@@ -24272,6 +24289,12 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (!info.device_fault_diagnostics && leonida::gpu_profile::enabled()) {
         info.device_fault_diagnostics = true;
         std::fprintf(stderr, "[rt] gpu profile: on, a report every %.0f s\n", leonida::gpu_profile::period_seconds());
+    }
+    // LOCAL DIAGNOSTIC: LEONIDA_GEOMETRY_CENSUS counts through the same recorder (geometry_census.h).
+    if (leonida::census::enabled()) {
+        info.device_fault_diagnostics = true;
+        std::fprintf(stderr, "[rt] census: on, a report every %.0f s; pipelineStatisticsQuery %s\n",
+                     leonida::census::period_seconds(), info.pipeline_statistics_query ? "enabled" : "MISSING");
     }
     if (leonida::device_markers_requested() && !info.device_fault_diagnostics)
         std::fprintf(stderr, "[rt] device-markers: unavailable: LEONIDA_DEVICE_MARKERS=1 needs LEONIDA_DEVICE_FAULT=1 "

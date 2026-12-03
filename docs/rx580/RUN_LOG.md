@@ -210,3 +210,190 @@ So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or t
   - So no pass for fnv1a_fmix32 yet, and no sign of the black world either. The same command again should reach the
     prompt with these builds cached (expected, not tested).
   - Memory: peak commit about 34 GB, page file 24.2 GB, lowest free space on C: 15.1 GB.
+
+- Offline (2026-12-03, no game run): wave32 compute on the 64-wide RX 580. A translated wave32 compute shader of more
+  than 32 threads treated the whole 64-lane subgroup as its wave in votes, ballots, first-lane reads and shuffles
+  (pixel shaders already kept to their 32-lane half). A hand-written program, run with vk_compute_test in each of the 17
+  group shapes the affected pack C programs use, gave wrong words in all 17; translated with the new
+  `--wave32-split-compute` it matched the model in all 17. This also shows lane = local index mod 64 on this driver for
+  those shapes. Pack C holds 215 such programs (101 game, 101 library, 7 FSPX, 6 BVH; one is on the skip list). Whether
+  this causes the stripes or the overexposure is not known: no run with the new pack yet.
+- Pack D (spirv_w32split_D): pack C hard-linked, with those 215 programs retranslated. Retranslated without the flag
+  they equal pack C's byte for byte (215 of 215); with it 213 differ. All 213 pass spirv-val and compile on this driver
+  (vk_pipeline_check on a copy with `float_controls` removed from its index, which the runtime does not read). Five of
+  lib_cs_03272 to 03281 take 70 to 230 s to compile; the old ones took 48 to 174 s. Semantic suite: 530 files, 6529
+  tests, one file failing (test_interp_computed_ij_fallback, 2 tests), which fails the same way without the change.
+
+- Pack D in the game (2026-12-03): bis32's settings with only the pack changed (so `LEONIDA_ASYNC_PIPELINES=1`, not the
+  synchronous setting of the comparison rule: pack C has no valid synchronous run). Precompile before it: 637
+  considered, 25 built (the changed programs among those pack C's runs use), 612 journaled, 0 failed, 244 skip-listed.
+  - bis34: ran 2644 s, no crash, no failed build. VALID PASS. "Nine months ago" card, then a sea horizon under a blue
+    sky, a white flash and a sunrise, prompt over the sunrise from frame 24391, world drawn to the end (frame 24496).
+  - THE STRIPES ARE GONE. Row brightness minus its 65-row mean: RMS 47 with a period of 61 to 62 rows in bis32, 1.3
+    with no such period in bis34's sunrise. The coloured dot flashes of bis32 are in none of the frames looked at. One
+    run. Where bis32 showed flat dark blue and grey before the prompt, bis34 draws the sea scenes.
+  - Not judged: the sunrise is very bright and its lower half has no visible detail (no reference compared); the
+    prompt's text is hard to read on it and its box shows no dark fill.
+  - A slow stretch, cause not known: from about t=1200 to t=2400 s, about 0.05 frames/s. GPU direct queue 1 to 11% busy;
+    the submit thread spent about 700 ms a submission in replay (3 to 4 ms afterwards), with about 900,000 page faults/s
+    (bis32: 33,000) and private memory up from 18 to 23 GB. No long pipeline build is reported in it. It ended by
+    itself. bis32 had no such stretch.
+  - Speed after it: about 1.05 frames/s against bis32's 1.4; GPU direct about 600 ms a frame against 360, most of the
+    difference in lib_cs_01891, 01912 and 01914, which pack D did not change. The two runs are not at the same moment of
+    the shot.
+  - Indirect draws: 1,096,213 recorded, 1,048,576 emitted, 42,494 skipped (robust_index 33,426, pending_pipeline 9,068).
+    174 slow and 21 other builds past the offline cache. 14 access violations inside the runtime, 12 of them at t=445 s,
+    none fatal (bis32: 3).
+  - Memory: peak commit 43.8 GB, page file 29.9 GB, lowest free space on C: 9.0 GB (bis32: 36.2, 25.2, 14.4). The
+    guard stops a run at 3 GB free.
+
+- Pack D repeated (2026-12-03):
+  - bis35: bis34's launcher, settings and pack. Ran 2645 s, no failed build. VALID PASS: prompt over the sunrise, world
+    drawn to the end.
+  - The stripes stayed gone. Same row measure over 100 sunrise frames: 2.5 (bis32 48 over 82 striped frames). No thin
+    horizontal dashes: the only such pixels are in the 7 frames that show the prompt's own text and box.
+  - bis34's slow stretch did not come back: 3 five-second windows under 0.2 frames/s after t=900 (bis32 3, bis34 217),
+    page faults near zero in the 3D scene. Its cause is still not known.
+  - Speed lower than pack C's, now twice: about 1.16 frames/s over t=2400 to 2640 against bis32's 1.40, both runs ending
+    on the same sunrise. GPU direct about 585 ms a frame against 370. Median ms a run: lib_cs_01891 97.6 (bis32 12.7),
+    01912 66.7 (27.3), 01914 83.1 (54.1). Pack D's files for these three equal pack C's; why they take longer is not
+    known.
+  - Indirect draws: 5,114,201 recorded, 4,978,261 emitted, 131,072 skipped (robust_index 130,931, pending_pipeline 141).
+    2 exceptions in the startup trace (bis34: 14, bis32: 3).
+  - Memory: peak commit 43.3 GB, page file 29.5 GB, lowest free space on C: 8.6 GB.
+  - Still not judged: the sunrise is very bright, its lower half has no visible detail, and the prompt's text is hard to
+    read on it.
+  - Corrections to bis35 and to what a "pass" shows:
+    - Not an identical-input repeat: the log holds 25 A presses beyond the script (t=225 to 245 s and 875 to 882 s).
+      With LEONIDA_KEYBOARD_PAD=always this build takes Enter or 1 typed in any window as A.
+    - No camera input reached the game. The pad of a build without SDL3 reads no mouse and no WASD (arrows are the left
+      stick; the right stick comes only from an XInput controller or the script's rsup/rsdown), and no XInput
+      controller was logged. In the captures the horizon moves as in bis34 and then holds still to within 2 rows.
+    - The world has not been shown to draw. At the same take-control prompt, bis26b (a flat grey run) went on to
+      "Approach a cellmate" and "Go with the prison guard", so the playable section is in a prison. bis34 and bis35 show
+      a sunrise with no character and no walls. Inferred: what passes here is sky and atmosphere only, and the earlier
+      "VALID PASS" verdicts show no more than that.
+
+- Offline trace of the missing scene (2026-12-03, no game run; bis35's log from t=1500 to 1800 on):
+  - Per frame at the take-control scene: about 3,400 mesh-as-compute dispatches (4.7 us each), 7,100 draws, 3,500 mesh
+    records through the clamp pass. No mesh draw is skipped. Nothing records how many records are empty or how many
+    triangles reach the rasteriser.
+  - vulkan_replay.h skips every indirect INDEXED draw when maintenance5 is missing (this card): about 86 ExecuteIndirect
+    calls a frame, 2.2% of indirect graphics calls. How many draws each call holds is not recorded.
+  - The culling programs (CS_*BatchCull*, CS_BatchCull*Meshlets: lib_cs_01405 to 01462) run, are wave64 with 64 or 128
+    threads, and are the same files in packs C and D, so the wave32 split does not touch them. Their output is not
+    recorded.
+  - LEONIDA_SKIP_COMPUTE lists 721 programs; 206 of them are dispatched and dropped, 196 of those CS_RaytracingResolve,
+    most of the rest ray-traced shading (CS_Primary_Shade, CS_IrradianceCache_Shade*). Not shown to hide geometry.
+
+- Geometry counters (2026-12-03, bis36; local diagnostic build with LEONIDA_GEOMETRY_CENSUS=60, otherwise bis35's
+  launcher and pack D):
+  - Ran 2645 s with no fault in the digest, reached the take-control prompt over the same sunrise, no character or walls.
+    Scripted input only. About 0.8 frames/s with the counters on; not a speed reference. Peak commit 37.4 GB, page file
+    26.5 GB, lowest free space on C: 11.8 GB.
+  - Per frame at the prompt (22 reports, 1,063 frames; steady from report to report):
+
+    | pass (size, colour targets) | indirect records | empty | triangles into / out of the clipper |
+    |---|---|---|---|
+    | shadow atlas 1280x5120, 0 | 1,613 | 1,505 (93%) | 958,500 / 78 |
+    | 1280x720, 6 | 1,157 | 1,124 (97%) | 80,400 / 376 (about 22,000 pixels) |
+    | 1280x720, 0 | 495 | 494 | 1,842 / 1,842 |
+    | 1280x720, 2 | 180 | 180 | 3,036 / 0 |
+    | 1280x720, 3 | 165 | 163 | 37,500 / 5,200 |
+    | 1280x720, 1 | 15 | 13 | 591,600 / 28,500 (mostly direct draws) |
+    | 768x768, 0 (depth) | 41 | 41 | 49,500 / 0 (direct draws) |
+    | 256x256, 0 (depth) | 11 | 11 | 6,900 / 0 (direct draws) |
+
+    Fullscreen passes put out as many triangles as went in.
+  - Meshlet culling programs do get work at the prompt: CS_BatchCullMeshlets 436 groups a frame, the PreSkinned one
+    2,843, the paraboloid-shadow pair 514 and 4,745. The _Prev and BatchCS variants had work in the first scene reports;
+    later reports cut them off (40 compute rows a report), so whether they still run is not shown.
+  - The records that are not empty carry little to the screen: in the six-target pass about 33 records and 626 groups a
+    frame put out about 376 triangles. A mesh-as-compute draw covers the maximum primitives of every group, so this
+    ratio mixes unused slots with lost triangles, and a mesh shader that emits nothing would look the same. The direct
+    draws into the 768x768 and 256x256 depth targets have no such padding and put out none.
+  - Dropped indexed draws (no maintenance5): 85 calls a frame, 78 empty; the other 7 ask for about 229,000
+    indices x instances a frame, at most 168 indices a record. They carry some geometry; the pass is not recorded.
+  - Dropped indirect dispatches at the prompt: only CS_RaytracingResolve programs on the skip list.
+  - Not known: what share of empty records is normal for this title; which graphics programs the rows belong to
+    (graphics pipelines have no names in the counters). This does not show that occlusion culling is the cause.
+  - Test suite, with and without the counters: d3d12_draw and the three non-indexed stateful indirect pixel tests fail
+    on this card. Cause found the same day: the test shaders declare 144 bytes of push constants, this card allows 128,
+    and the runtime then moves the heap base into a uniform block at set 1, which those shaders do not declare. The
+    vertex colour arrives; the tint read through the missing heap base is zero. With the test shaders rewritten to the
+    128-byte layout (not committed) all six draw test modes pass. Every module in pack D declares 128 bytes, so the game
+    does not take this fault. The fixtures still need that variant for such devices.
+
+- Occlusion passes skipped (2026-12-03, bis37; same exe, pack D and settings as bis36, plus 29 modules added to
+  LEONIDA_SKIP_COMPUTE: lib_cs_01123 to 01148, the depth pyramid and CPU occluder image programs, and 01452, 01456,
+  01464, the previous-frame culling programs; the grouping is bymsec/victory-rx580's):
+  - Ran the full 2640 s with no fault in the digest and reached the take-control prompt over the same sunrise, no
+    character or walls. The log shows 01123, 01126, 01133, 01144, 01452 and 01456 asked for and dropped. Peak commit
+    37.1 GB, page file 26.5 GB, lowest free space on C: 11.9 GB.
+  - Input was not identical: 41 presses logged against 35 scripted (bis36: 36), with extra A presses at 203 to 205 s,
+    long before the scene (inferred: Enter or 1 typed on the PC).
+  - Per frame at the prompt, bis36 then bis37 (bis37: 21 reports, 1,009 frames):
+
+    | pass (size, colour targets) | indirect records empty | mesh groups | triangles into / out of the clipper |
+    |---|---|---|---|
+    | 1280x720, 6 | 97.1% / 96.9% | 626 / 718 | 80,400 / 376, then 92,100 / 377 (pixels about 21,900 / 22,800) |
+    | shadow atlas 1280x5120, 0 | 93.3% / 93.1% | 6,327 / 6,324 | 958,500 / 78, then 960,300 / 81 |
+    | 1280x720, 3 | 98.8% / 89.7% | 284 / 1,543 | 37,500 / 5,200, then 198,900 / 8,700 (pixels 7,200 / 10,400) |
+    | 768x768 and 256x256 depth | 100% / 100% | 0 / 0 | direct draws still put out no triangle |
+
+  - The three-target pass is the one clear change, steady from report to report: about 17 records a frame are not empty
+    instead of 2, and five times the triangles reach the clipper. Inferred: the skip does let more through culling. The
+    triangles leaving the clipper rose far less, and the picture did not change.
+  - Meshlet culling dispatch sizes are much as before (CS_BatchCullMeshlets 436 groups a frame in both; PreSkinned
+    2,843 / 2,609; paraboloid pair 514 and 4,745 / 512 and 4,262). Dropped indexed draws are unchanged.
+  - Reading: occlusion culling is not what keeps the world off the screen, as far as this one run can show. Limits: a
+    skipped program leaves its outputs unwritten, nothing clears them. The pyramid programs reduce with a minimum
+    (inferred: reversed depth, where a pyramid of zeros hides nothing); that the unwritten pyramid stays zero is not
+    confirmed. Skipping a previous-frame pass removes its output; it does not make everything pass.
+
+- Why the direct depth draws put out no triangle (2026-12-03, bis38 and bis39; pack D, runs ended by hand once the
+  data was in; local diagnostics only, not committed):
+  - The only direct draw pipeline into a depth-only 768x768 target is the hair-strand local shadow
+    (VS_HairStrandGeometry with PS_SmhLocalShadow, triangle strips).
+  - bis39 put a copy of that vertex shader in pack D that also writes each vertex's results to unused arena space
+    (env LEONIDA_ARENA_NULL_MB=4, LEONIDA_DEPTH_PROBE=1, LEONIDA_DEPTH_PROBE_RECORDS=1). Original module restored
+    after the run (hard link to pack C again, bytes compared).
+  - In the records sampled (1024 latest vertices at a time) every position is (-4,-4,0,1), the shader's own discard
+    value. The transform it loads is not zero and looks like a view-projection. The strand direction it computes has
+    length zero and the point words it reads are zero.
+  - Read directly from GPU memory while the run was up (read-only, not synchronised with the draws): in the strand
+    buffer range holding the points these draws index, 2 to 3% of 382,773 points had a position, about 4 to 5% only the
+    fourth word, the rest were all zero. Sampled strand starts for the drawn hair assets were zero. The regions of the
+    other layout (a second offset in the parameter block) did hold data in 42 of 43 cases.
+  - Those point regions are the output of the CS_InterpolateStrands programs, which do dispatch; no hair or strand
+    program is on the skip list.
+  - Not established: why the points come out empty (the interpolation program's inputs, its level-of-detail masks or its
+    translation), and whether any of the emptiness is intended.
+  - Reading: this explains empty hair shadows, and corrects the bis36/bis37 hint of a general vertex or transform fault:
+    the transform arrives. It does not explain the missing world. The larger lead is unchanged: in the shadow atlas
+    mesh passes about 958,000 triangles enter the clipper a frame and about 80 leave it; what positions the mesh
+    programs put out there has not been looked at.
+
+- What the mesh programs put out (2026-12-03, bis40; pack D, bis32 settings plus the geometry census; local diagnostics
+  only, not committed). Ran 1,961 s, ended by hand. First long run after the RAM was doubled to 32 GB (two CPU cache
+  error crashes earlier that day; none logged during this run). Page file 16.9 GB throughout, lowest C: free 15.9 GB,
+  lowest free RAM 8.7 GB, peak commit 35.5 GB.
+  - A probe copied aside, for one frame every 140 s or so, the output slots of each mesh pass (first 8 thread groups)
+    and the record that sized it. Nine frames saved; about 900 to 1,200 passes a frame did not fit in the later ones.
+  - In the six saves of the sunrise view (sky, horizon, no world): about 96% of the sampled passes ran no thread group.
+    In the slots of those that ran, 829 to 946 triangles a frame repeat a corner and 10 could be visible.
+  - Those 10: two from a TransformD program and eight from two skinned character shadow programs. The two TransformD
+    triangles land on pixels x 1117-1125, y 31-39 of 1904x1041, exactly on the one object visible in that sky (a small
+    shifting blob, also noticed by the user watching live). So mesh output, rasterisation and shading work for geometry
+    whose data arrives.
+  - The run reached the take-control prompt over this view: it is on screen in the kept frames 14326 to 14431, which
+    take in the second of those six saves (14367).
+  - An earlier frame had 296 visible triangles in four slots of one TransformD program (about 128 vertices and 74
+    triangles a group, distinct indices).
+  - The unusable triangles have a fixed shape: as many vertices as triangles, triangle k = (k,k,k). In the one cascade
+    shadow program read, each instance's vertex and triangle counts are fields of a meshlet record plus one, so a record
+    that reads zero produces exactly this. Inferred, not proven: for most draws that run, the meshlet records read as
+    zero, or the index that picks them points to the wrong place. This probe did not save any input.
+  - Not established: why so many passes are sized to zero groups (some may be unused records by design).
+  - After the run the probe gained an input capture (user data, the two descriptor tables, the buffers they name, the
+    visible list). Built and tried on made-up data only; not yet run in the game.

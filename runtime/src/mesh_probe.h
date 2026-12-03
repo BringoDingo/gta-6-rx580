@@ -1,0 +1,325 @@
+#pragma once
+// LOCAL DIAGNOSTIC. LEONIDA_MESH_PROBE=<seconds>: every <seconds>, for one presented frame, copy aside what each
+// mesh-as-compute pass wrote (its first output slots, and its group count when the draw is indirect), then save the
+// copies to LEONIDA_MESH_PROBE_DIR for offline reading. LEONIDA_MESH_PROBE_START=<seconds> delays the first one.
+// Needs LEONIDA_GEOMETRY_CENSUS (it names the pass). Unset, nothing here runs. The saved files hold the title's
+// vertex data: never commit or share them.
+//
+// A sample: a 1280-byte header, then `slots` mesh slots. Header words: 0 magic, 1 frame, 2 slot bytes, 3 vertex
+// offset, 4 vertex stride, 5 primitive offset, 6 max vertices, 7 max primitives, 8 slots copied, 9 groups of a direct
+// draw (0xffffffff: indirect), 10 indirect, 11 record, 13 input entries; words 16..19 the clamped record's {x, y, z,
+// vertices}, written by the GPU; from byte 80 the pass's description; from byte 256 the 32 user-data dwords; from byte
+// 384 the input entries, 8 words each: {role (enum Role), offset in its table or its index, V# dwords 0..3, bytes
+// copied, status (enum Status)}.
+//
+// Inputs (the meshlet pipeline's layout, as its shaders read it): user dwords 8 and 9 are arena offsets of two
+// descriptor tables. What their V#s point at is copied by the GPU just before the pass, once per distinct range and
+// captured frame (a "blob": 16-byte header {magic, offset low, bytes, offset high}, then the bytes; after the samples).
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <map>
+#include <tuple>
+#include <utility>
+
+namespace leonida::mesh_probe {
+
+inline constexpr std::uint32_t header_bytes = 1280;
+inline constexpr std::uint32_t max_slots = 4;
+inline constexpr std::uint32_t max_inputs = 24;
+inline constexpr std::uint32_t blob_magic = 0x424c424d;  // "MBLB"
+enum Role : std::uint32_t { table_a = 0, table_b = 1, visible_list = 2, raw_a = 3, raw_b = 4, draw_slot = 5, direct_list = 6 };
+enum Status : std::uint32_t { not_a_buffer = 0, copied = 1, outside_arena = 2, no_room = 3 };
+inline constexpr std::uint32_t magic = 0x4252504d;     // "MPRB"
+inline constexpr std::uint32_t unwritten = 0xdeadbeef;  // filled into the scratch before a sampled pass
+
+inline double env_seconds(const char* name, double fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atof(v) : fallback;
+}
+inline double period_seconds() {
+    static const double s = env_seconds("LEONIDA_MESH_PROBE", 0.0);
+    return s > 0 ? s : 0.0;
+}
+
+struct Config {
+    VkBuffer buffer = VK_NULL_HANDLE;  // the arena: both ranges below are in it
+    VkDeviceSize scratch = 0;          // the mesh scratch
+    VkDeviceSize region = 0;           // the probe's own range
+    VkDeviceSize bytes = 0;
+    std::uint8_t* mapped = nullptr;    // the probe's range, host side
+    VkDeviceSize arena_bytes = 0;      // the whole arena
+};
+
+struct Pass {
+    std::uint32_t slot_bytes = 0, vertex_stride = 0, primitive_offset = 0, max_vertices = 0, max_primitives = 0;
+    std::uint32_t direct_groups = 0xffffffffu;
+    std::uint32_t record = 0;
+    const std::uint32_t* user = nullptr;  // 32 dwords
+};
+
+struct Sample {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize scratch = 0;
+    VkDeviceSize args = 0;   // where the clamped record's first 16 bytes go
+    VkDeviceSize data = 0;   // where the slots go
+    VkDeviceSize bytes = 0;  // of slots
+    std::vector<VkBufferCopy> inputs;  // to run before the pass
+};
+
+class Probe {
+public:
+    static Probe& get() {
+        static Probe probe;
+        return probe;
+    }
+
+    void configure(const Config& c) {
+        std::lock_guard lock(mutex_);
+        config_ = c;
+        started_ = Clock::now();
+        last_ = started_;
+    }
+
+    // Called for every mesh pass. True: this pass is sampled and `out` says where.
+    template<typename Describe>
+    bool reserve(std::uint64_t frame, const Pass& pass, Describe&& describe, Sample& out) {
+        if (!period_seconds()) return false;
+        std::lock_guard lock(mutex_);
+        if (!config_.mapped || !pass.slot_bytes || !pass.vertex_stride) return false;
+        const auto now = Clock::now();
+        if (state_ == State::idle) {
+            if (seconds(started_, now) < env_seconds("LEONIDA_MESH_PROBE_START", 0.0)) return false;
+            if (seconds(last_, now) < period_seconds()) return false;
+            state_ = State::armed;
+            frame_ = frame + 1;  // the next whole frame
+            used_ = 0, count_ = 0, dropped_ = 0;
+            blob_used_ = 0, blobs_.clear();
+        }
+        if (state_ == State::armed) {
+            if (frame < frame_) return false;
+            frame_ = frame;
+            state_ = State::capturing;
+        }
+        if (state_ == State::capturing && frame != frame_) {
+            state_ = State::settling;
+            last_ = now;
+            return false;
+        }
+        if (state_ == State::settling) {
+            if (seconds(last_, now) < 20.0) return false;
+            state_ = State::saving;
+            std::thread([this] { save(); }).detach();
+            return false;
+        }
+        if (state_ != State::capturing) return false;
+        const std::uint32_t most = std::min(max_slots, pass.direct_groups);
+        const std::uint32_t slots = std::uint32_t(std::min<std::uint64_t>(most, (768u << 10) / pass.slot_bytes));
+        if (!slots) return false;
+        const VkDeviceSize data = VkDeviceSize(slots) * pass.slot_bytes;
+        const VkDeviceSize total = (header_bytes + data + 255) & ~VkDeviceSize(255);
+        if (used_ + total + blob_used_ > config_.bytes) {
+            ++dropped_;
+            return false;
+        }
+        std::uint32_t header[header_bytes / 4] = {};
+        header[0] = magic, header[1] = std::uint32_t(frame), header[2] = pass.slot_bytes, header[3] = 16;
+        header[4] = pass.vertex_stride, header[5] = pass.primitive_offset, header[6] = pass.max_vertices;
+        header[7] = pass.max_primitives, header[8] = slots, header[9] = pass.direct_groups;
+        header[10] = pass.direct_groups == 0xffffffffu, header[11] = pass.record;
+        header[16] = header[17] = header[18] = header[19] = 0xcdcdcdcdu;  // stays so if the copy never runs
+        const std::string text = describe();
+        std::memcpy(reinterpret_cast<char*>(header) + 80, text.data(), std::min<std::size_t>(text.size(), 256 - 81));
+        header[14] = header_bytes;
+        std::uint8_t* at = config_.mapped + used_;
+        std::memcpy(at, header, header_bytes);
+        for (std::uint32_t s = 0; s < slots; ++s) {
+            const std::uint32_t never = 0xcdcdcdcdu;
+            std::memcpy(at + header_bytes + std::size_t(s) * pass.slot_bytes, &never, 4);
+        }
+        out.buffer = config_.buffer;
+        out.scratch = config_.scratch;
+        out.args = config_.region + used_ + 64;
+        out.data = config_.region + used_ + header_bytes;
+        out.bytes = data;
+        used_ += total;
+        ++count_;
+        if (pass.user) inputs(pass.user, at, out);
+        return true;
+    }
+
+private:
+    struct Blob {
+        VkDeviceSize at = 0, source = 0, bytes = 0;  // in the probe's range; in the arena
+    };
+
+    // Host view of `bytes` at arena offset `va`; null when they leave the arena.
+    const std::uint8_t* arena_at(std::uint64_t va, std::uint64_t bytes) const {
+        if (!va || va > config_.arena_bytes || bytes > config_.arena_bytes - va) return nullptr;
+        return config_.mapped - config_.region + va;
+    }
+
+    // Copies [source, source + bytes) of the arena aside (once per captured frame).
+    std::uint32_t blob(std::uint64_t source, std::uint64_t bytes, Sample& out) {
+        if (!bytes || !arena_at(source, bytes)) return outside_arena;
+        if (source < config_.region + config_.bytes && config_.region < source + bytes) return outside_arena;
+        if (blobs_.count({source, bytes})) return copied;
+        const VkDeviceSize total = (bytes + 255) & ~VkDeviceSize(255);
+        if (used_ + blob_used_ + total > config_.bytes) return no_room;
+        blob_used_ += total;
+        const VkDeviceSize at = config_.bytes - blob_used_;
+        std::memset(config_.mapped + at, 0xcd, bytes);
+        blobs_[{source, bytes}] = Blob{at, source, bytes};
+        out.inputs.push_back({source, config_.region + at, bytes});
+        return copied;
+    }
+
+    void inputs(const std::uint32_t* user, std::uint8_t* header, Sample& out) {
+        std::memcpy(header + 256, user, 32 * 4);
+        std::uint32_t n = 0;
+        const auto entry = [&](std::uint32_t role, std::uint32_t offset, const std::uint32_t (&v)[4], std::uint64_t bytes,
+                               std::uint32_t status) {
+            if (n >= max_inputs) return;
+            const std::uint32_t e[8] = {role, offset, v[0], v[1], v[2], v[3], std::uint32_t(bytes), status};
+            std::memcpy(header + 384 + 32 * n++, e, sizeof e);
+        };
+        // A V# in a table: its range, capped, is copied aside.
+        const auto buffer = [&](std::uint32_t role, std::uint32_t offset, std::uint64_t at, std::uint64_t cap) {
+            std::uint32_t v[4] = {};
+            const std::uint8_t* p = arena_at(at, sizeof v);
+            if (!p) return;
+            std::memcpy(v, p, sizeof v);
+            const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffffu) << 32);
+            const std::uint32_t stride = (v[1] >> 16) & 0x3fffu;
+            std::uint64_t bytes = stride ? std::uint64_t(stride) * v[2] : v[2];
+            bytes = std::min(bytes, cap);
+            if (!base || !bytes || (v[3] >> 30)) return entry(role, offset, v, 0, not_a_buffer);
+            if (base < config_.arena_bytes) bytes = std::min<std::uint64_t>(bytes, config_.arena_bytes - base);
+            entry(role, offset, v, bytes, blob(base, bytes, out));
+        };
+        const std::uint64_t a = user[8], b = user[9];
+        for (const auto& [role, table, size] : {std::tuple{raw_a, a, 0x800u}, std::tuple{raw_b, b, 0x100u}}) {
+            const std::uint32_t v[4] = {std::uint32_t(table), 0, size, 0};
+            entry(role, 0, v, size, blob(table, size, out));
+        }
+        for (std::uint32_t offset = 0; offset < 0x100; offset += 0x20)
+            buffer(table_b, offset, b + offset, offset == 0x40 ? 1u << 20 : 64u << 10);
+        for (std::uint32_t offset = 0; offset < 0x100; offset += 0x20) buffer(table_a, offset, a + offset, 64u << 10);
+        buffer(table_a, 0x400, a + 0x400, 64u << 10);
+        buffer(table_a, 0x740, a + 0x740, 256u << 10);
+        // The visible list: its descriptor's index is dword 0x7f8/4 of the buffer at a+0x400, in the table at user 13.
+        const auto vsharp_base = [&](std::uint64_t at) -> std::uint64_t {
+            std::uint32_t v[2] = {};
+            const std::uint8_t* p = arena_at(at, sizeof v);
+            if (!p) return 0;
+            std::memcpy(v, p, sizeof v);
+            return v[0] | (std::uint64_t(v[1] & 0xffffu) << 32);
+        };
+        if (const std::uint64_t constants = vsharp_base(a + 0x400)) {
+            if (const std::uint8_t* p = arena_at(constants + 0x7f8, 4)) {
+                std::uint32_t index = 0;
+                std::memcpy(&index, p, 4);
+                if (index < (1u << 22)) buffer(visible_list, index, user[13] + std::uint64_t(index) * 32, 1u << 20);
+            }
+        }
+        // The other way the shader picks its visible list (user 12 bit 28 set, bit 27 clear): straight from the table
+        // at user 13, at index user 12 & 0x3ff; the entry's offset word is that index.
+        if ((user[12] & 0x18000000u) == 0x10000000u) {
+            const std::uint32_t index = user[12] & 0x3ffu;
+            buffer(direct_list, index, user[13] + std::uint64_t(index) * 32, 1u << 20);
+        }
+        // This draw's own dword of the buffer at a+0x740.
+        if (const std::uint64_t draws = vsharp_base(a + 0x740)) {
+            const std::uint32_t offset = (user[12] << 2) & 0x1ffffffcu;
+            const std::uint32_t v[4] = {std::uint32_t(draws), 0, offset, 0};
+            entry(draw_slot, offset, v, 64, blob(draws + offset, 64, out));
+        }
+        std::memcpy(header + 13 * 4, &n, 4);
+    }
+
+    using Clock = std::chrono::steady_clock;
+    enum class State { idle, armed, capturing, settling, saving };
+    static double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+    void save() {
+        VkDeviceSize used = 0;
+        std::uint64_t frame = 0;
+        std::uint32_t count = 0, dropped = 0;
+        {
+            std::lock_guard lock(mutex_);
+            used = used_, frame = frame_, count = count_, dropped = dropped_;
+        }
+        // Saved packed: each sample's header (word 12: the slots that follow it), then those slots. An indirect pass
+        // that ran no group keeps its header only.
+        const char* dir = std::getenv("LEONIDA_MESH_PROBE_DIR");
+        const std::string path = std::string(dir && *dir ? dir : ".") + "/meshprobe_" + std::to_string(frame) + ".bin";
+        bool ok = false;
+        std::uint64_t written = 0;
+        std::uint32_t empty = 0;
+        if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+            ok = true;
+            std::vector<std::uint8_t> data;
+            for (VkDeviceSize at = 0; ok && at < used;) {
+                std::uint32_t header[header_bytes / 4];
+                std::memcpy(header, config_.mapped + at, header_bytes);
+                const std::size_t all = std::size_t(header[8]) * header[2];
+                if (header[0] != magic || !all) break;
+                const bool none = header[10] && header[16] == 0;
+                header[12] = none ? 0 : header[8];
+                ok = std::fwrite(header, 1, header_bytes, f) == header_bytes;
+                if (!none) {
+                    data.assign(config_.mapped + at + header_bytes, config_.mapped + at + header_bytes + all);
+                    ok = ok && std::fwrite(data.data(), 1, all, f) == all;
+                    written += all;
+                } else {
+                    ++empty;
+                }
+                written += header_bytes;
+                at += (header_bytes + all + 255) & ~VkDeviceSize(255);
+            }
+            std::vector<Blob> blobs;
+            {
+                std::lock_guard lock(mutex_);
+                for (const auto& [key, b] : blobs_) blobs.push_back(b);
+            }
+            for (const Blob& b : blobs) {
+                if (!ok) break;
+                const std::uint32_t head[4] = {blob_magic, std::uint32_t(b.source), std::uint32_t(b.bytes),
+                                               std::uint32_t(std::uint64_t(b.source) >> 32)};
+                data.assign(config_.mapped + b.at, config_.mapped + b.at + b.bytes);
+                ok = std::fwrite(head, 1, sizeof head, f) == sizeof head &&
+                     std::fwrite(data.data(), 1, data.size(), f) == data.size();
+                written += sizeof head + b.bytes;
+            }
+            ok = !std::fclose(f) && ok;
+        }
+        std::fprintf(stderr, "[rt] meshprobe: frame %llu, %u passes sampled (%u did not fit, %u ran no group), %llu bytes "
+                             "%s %s\n",
+                     static_cast<unsigned long long>(frame), count, dropped, empty, static_cast<unsigned long long>(written),
+                     ok ? "saved to" : "NOT saved to", path.c_str());
+        std::lock_guard lock(mutex_);
+        last_ = Clock::now();
+        state_ = State::idle;
+    }
+
+    std::mutex mutex_;
+    Config config_;
+    State state_ = State::idle;
+    Clock::time_point started_, last_;
+    std::uint64_t frame_ = 0;
+    VkDeviceSize used_ = 0;
+    std::uint32_t count_ = 0, dropped_ = 0;
+    VkDeviceSize blob_used_ = 0;  // taken from the top of the range
+    std::map<std::pair<std::uint64_t, std::uint64_t>, Blob> blobs_;
+};
+
+}  // namespace leonida::mesh_probe

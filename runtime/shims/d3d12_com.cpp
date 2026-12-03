@@ -2255,8 +2255,83 @@ private:
                 }
             }
         }
+        if (leonida::fsdraw::depth_probe_enabled()) depth_probe(indexed, count, instances, first, base_vertex, first_instance);
         if (!any_nonempty_viewport()) return;
         record_raster_draw(indexed, count, instances, first, base_vertex, first_instance);
+    }
+
+    // LOCAL DIAGNOSTIC (fsdraw_probe.h, LEONIDA_DEPTH_PROBE=1): a sample of the direct draws into 768x768 and 256x256
+    // viewports, with their state, root arguments, vertex buffers and descriptor tables, read as recorded.
+    void depth_probe(bool indexed, UINT count, UINT instances, UINT first, INT base_vertex, UINT first_instance) {
+        if (viewport_.width != viewport_.height || (viewport_.width != 768 && viewport_.width != 256)) return;
+        const std::uint64_t n = leonida::fsdraw::depth_probe_pick(graphics_pipeline_);
+        if (!n) return;
+        leonida::fsdraw::safe_copy_hook().store(+[](void* out, std::uintptr_t from, std::size_t bytes) {
+            SIZE_T got = 0;
+            return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(from), out, bytes, &got) != 0 &&
+                   got == bytes;
+        });
+        char tag[64];
+        std::snprintf(tag, sizeof tag, "pso %p #%llu", reinterpret_cast<const void*>(graphics_pipeline_),
+                      static_cast<unsigned long long>(n));
+        std::fprintf(stderr, "[rt] depthprobe: %s: %s\n", tag, leonida::fsdraw::pipeline(graphics_pipeline_).c_str());
+        std::fprintf(stderr, "[rt] depthprobe: %s draw count %u x%u first %u base %d firstinstance %u indexed %d topology "
+                             "%u viewport %g %g %g %g depth %g %g scissor %d %d %d %d rts %u rt0 0x%llx depthtarget 0x%llx\n",
+                     tag, count, instances, first, base_vertex, first_instance, int(indexed), unsigned(topology_),
+                     double(viewport_.x), double(viewport_.y), double(viewport_.width), double(viewport_.height),
+                     double(viewport_.min_depth), double(viewport_.max_depth), int(scissor_.left), int(scissor_.top),
+                     int(scissor_.right), int(scissor_.bottom), render_target_count_,
+                     static_cast<unsigned long long>(render_targets_[0].resource),
+                     static_cast<unsigned long long>(depth_.resource));
+        leonida::fsdraw::dump_records(tag);
+        const auto user = graphics_user_data();
+        std::fprintf(stderr, "[rt] depthprobe: %s user data [%s]\n", tag,
+                     leonida::fsdraw::hex_words(user.data(), user.size()).c_str());
+        // Pairs of user dwords that read as an address in the arena: root views.
+        std::uint32_t roots = 0;
+        for (std::size_t i = 0; i + 1 < user.size() && roots < 8; ++i) {
+            const std::uint64_t va = std::uint64_t(user[i]) | (std::uint64_t(user[i + 1]) << 32);
+            std::uint32_t probe[16];
+            if (va < 0x10000 || (va & 3) || !leonida::fsdraw::read_words(va, probe, 16)) continue;
+            char what[24];
+            std::snprintf(what, sizeof what, "s%zu root", i);
+            leonida::fsdraw::dump_words(tag, what, va, 64);
+            ++roots, ++i;
+        }
+        for (std::size_t slot = 0; slot < std::size(vertex_buffers_); ++slot) {
+            const auto& vb = vertex_buffers_[slot];
+            if (!vb.va) continue;
+            std::fprintf(stderr, "[rt] depthprobe: %s vb%zu va 0x%llx size %u stride %u\n", tag, slot,
+                         static_cast<unsigned long long>(vb.va), unsigned(vb.size), unsigned(vb.stride));
+            leonida::fsdraw::dump_words(tag, "vb", vb.va, 48);
+        }
+        if (indexed)
+            std::fprintf(stderr, "[rt] depthprobe: %s ib va 0x%llx size %u format %u\n", tag,
+                         static_cast<unsigned long long>(index_.va), unsigned(index_.size), unsigned(index_.format));
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        std::uintptr_t heap_cpu = 0;
+        if (cbv_srv_uav_heap_) {
+            heap_desc = cbv_srv_uav_heap_->GetDesc();
+            heap_cpu = cbv_srv_uav_heap_->GetCPUDescriptorHandleForHeapStart().ptr;
+        }
+        for (const auto& [shader_va, slots] : tables_) {
+            const std::uint64_t va = leonida::fsdraw::table_origin(shader_va);
+            const std::uint64_t end = cbv_srv_uav_base_ + std::uint64_t(heap_desc.NumDescriptors) * 32;
+            const bool in_heap = heap_cpu && va >= cbv_srv_uav_base_ && va + 32 <= end;
+            const auto* cpu = in_heap ? reinterpret_cast<const std::uint8_t*>(heap_cpu + (va - cbv_srv_uav_base_)) : nullptr;
+            const std::uint32_t shown = slots < 16 ? slots : 16;
+            leonida::fsdraw::describe_table(tag, shader_va, shown, cpu, in_heap ? "bound heap" : "none");
+            for (std::uint32_t i = 0; i < shown; ++i) {
+                std::uint32_t w[4]{};
+                if (cpu) std::memcpy(w, cpu + std::size_t(i) * 32, sizeof w);
+                else if (!leonida::fsdraw::arena_words(shader_va + std::uint64_t(i) * 32, w, 4)) continue;
+                if (!(w[0] | w[1] | w[2] | w[3]) || (w[3] >> 30)) continue;  // buffer V#s only
+                const std::uint64_t base = std::uint64_t(w[0]) | (std::uint64_t(w[1] & 0xFFFFu) << 32);
+                char what[40];
+                std::snprintf(what, sizeof what, "table 0x%llx slot %u", static_cast<unsigned long long>(shader_va), i);
+                if (base >= 0x10000) leonida::fsdraw::dump_words(tag, what, base, 64);
+            }
+        }
     }
 
     // The same bindings and dynamic state must be frozen at the call for both APIs. Only the source of the

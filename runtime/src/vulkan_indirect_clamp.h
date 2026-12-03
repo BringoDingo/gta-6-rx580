@@ -46,6 +46,7 @@
 #include <mutex>
 #include <vector>
 
+#include "geometry_census.h"
 #include "submit_phases.h"
 #include "indirect_clamp_spv.h"
 #include "vulkan_indirect_dispatch_count.h"
@@ -174,6 +175,7 @@ struct ClampedIndirect {
     VkBuffer stats_buffer = VK_NULL_HANDLE;  // the host-visible counter slot the pass copies its counters to
     VkDeviceSize stats_offset = 0;
     VkDeviceSize stats_scratch_offset = 0;  // where in `buffer` the pass's own counters are
+    std::uint32_t census = 0;  // LOCAL DIAGNOSTIC: the census row this call's lists count for (geometry_census.h), or 0
     std::uint32_t kind = 0;
     std::uint32_t stride_words = 0;
     std::uint32_t max_records = 0;
@@ -297,8 +299,10 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         std::uint8_t* host = nullptr;
         std::uint32_t slots = 0;
-        static constexpr std::uint32_t slot_bytes = 64;  // 16 words of counters (words 4-7 unused)
+        static constexpr std::uint32_t slot_bytes = 128;  // 32 words of counters (words 4-7 and 24-31 unused)
+        std::vector<std::uint32_t> rows;  // the census row of each slot's call, or 0 (geometry_census.h)
     };
+    static_assert((census::clamp_first_word + census::clamp_words) * 4 <= HostArea::slot_bytes);
     static constexpr std::uint32_t slots_per_area = 64;
     // 4,096 slots (128 KiB of host memory): enough for a submission's ExecuteIndirect calls after the load, and the
     // calls past them are still clamped (no_slot).
@@ -437,6 +441,7 @@ inline bool IndirectArgumentClamp::make_area() {
         return false;
     HostArea area{};
     area.slots = slots_per_area;
+    area.rows.assign(slots_per_area, 0);
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = VkDeviceSize(area.slots) * HostArea::slot_bytes;
     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -525,6 +530,8 @@ inline void IndirectArgumentClamp::release(std::vector<Slot>& slots, bool read) 
                 delta.dispatch_widest = std::max(delta.dispatch_widest, words[13]);
                 delta.dispatch_cut += words[14];
                 delta.dispatch_records += words[15];
+                if (const std::uint32_t row = std::exchange(areas_[slot.area].rows[slot.index], 0u))
+                    census::Book::get().add_clamp(row, words + census::clamp_first_word);
                 // Clear after reading so a later aborted batch that reuses this slot without submitting never
                 // double-counts a previous submission's counters.
                 std::memset(words, 0, HostArea::slot_bytes);
@@ -574,6 +581,7 @@ inline void IndirectArgumentClamp::release(std::vector<Slot>& slots, bool read) 
         }
     }
     slots.clear();
+    if (read) census::Book::get().maybe_report(submit_phases::totals().present_serial.load(std::memory_order_relaxed));
 }
 
 // A call clamped with no counter slot free: logged at the 1st, 2nd, 4th... such call.
@@ -583,6 +591,7 @@ inline void IndirectArgumentClamp::note_uncounted() {
         std::lock_guard lock(mutex_);
         total = ++counters_.uncounted_calls;
     }
+    if (census::enabled()) census::Book::get().note_uncounted_clamp();
     if (total & (total - 1)) return;
     std::fprintf(stderr, "[rt] indirect clamp: %llu execute-indirect call(s) clamped without counters (no counter slot "
                          "free); the clamp still bounds them\n", static_cast<unsigned long long>(total));
@@ -617,14 +626,14 @@ inline bool IndirectArgumentClamp::prepare(VkBuffer arguments, VkDeviceSize argu
     // the pass's counters, each on a cache line of its own.
     const VkDeviceSize count_scratch = (records_bytes + 63) / 64 * 64;
     const VkDeviceSize stats_scratch = count_scratch + 64;
-    if (stats_scratch + 64 > indirect_clamp_max_scratch_bytes) {
+    if (stats_scratch + HostArea::slot_bytes > indirect_clamp_max_scratch_bytes) {
         fallback("an argument batch past the scratch cap");
         return false;
     }
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     VkDeviceAddress address = 0;
-    if (!scratch_.get(stats_scratch + 64, buffer, offset, address)) {
+    if (!scratch_.get(stats_scratch + HostArea::slot_bytes, buffer, offset, address)) {
         fallback("no scratch");
         return false;
     }
@@ -681,6 +690,13 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset, job.list_budget == job.stats + 16 ? 20 : 16, 0);
     // Words 8-15: the mesh and dispatch counters.
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset + 32, 32, 0);
+    // Words 16-31: the census counters (geometry_census.h), and which row the slot's words belong to.
+    if (job.census) {
+        fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset + 64, 64, 0);
+        std::lock_guard lock(mutex_);
+        for (auto& area : areas_)
+            if (area.buffer == job.stats_buffer && job.stats_buffer) area.rows[job.stats_offset / HostArea::slot_bytes] = job.census;
+    }
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;  // every earlier write: the compute that wrote these arguments
     before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -710,7 +726,7 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
                                                   (job.kind == indirect_clamp_dispatch ? indirect_group_budget() << 1
                                                    : job.kind == indirect_clamp_mesh_compute
                                                        ? std::min<std::uint32_t>(job.mesh_group_cap, 65535u) << 1 : 0u) |
-                                                      (job.counted ? 1u : 0u),
+                                                      (job.counted ? 1u : 0u) | (job.census ? 1u << 17u : 0u),
                                                   indirect_clamp_dispatch_limit(limits_, 0),
                                                   indirect_clamp_dispatch_limit(limits_, 1),
                                                   indirect_clamp_dispatch_limit(limits_, 2),
@@ -725,7 +741,8 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
         after_copy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after_copy, 0, nullptr,
                 0, nullptr);
-        VkBufferCopy copy{job.stats_scratch_offset, job.stats_offset, 16 * sizeof(std::uint32_t)};
+        VkBufferCopy copy{job.stats_scratch_offset, job.stats_offset,
+                          (job.census ? census::clamp_first_word + census::clamp_words : 16u) * sizeof(std::uint32_t)};
         fn<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(cb, job.buffer, job.stats_buffer, 1, &copy);
     }
     // The indirect command reads the records, and nothing else may read them while it does.

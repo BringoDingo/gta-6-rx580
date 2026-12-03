@@ -47,6 +47,7 @@
 #include "vulkan_predicated_copy.h"
 #include "vulkan_indirect_dispatch_count.h"
 #include "vulkan_indirect_clamp.h"
+#include "mesh_probe.h"
 #include "xdxr_build.h"
 
 #include <algorithm>
@@ -947,6 +948,7 @@ struct GraphicsPipeline {
     bool mesh_compute = false;
     std::uint32_t mesh_slot_bytes = 0;
     std::uint32_t mesh_max_primitives = 0;
+    std::uint32_t mesh_max_vertices = 0, mesh_vertex_stride = 0, mesh_primitive_offset = 0;  // LOCAL DIAGNOSTIC
     std::uint64_t mesh_scratch_bytes = 0;  // the scratch buffer's size: more groups than it holds are not run
     std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
     bool viewport_with_count = false;     // pipeline uses VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT
@@ -1461,6 +1463,7 @@ struct Prepared {
     std::vector<PredicatedCopyDispatch> predicated_copy;
     CountedDispatch counted_dispatch;
     ClampedIndirect indirect_clamp;  // an indirect command's clamped arguments it reads, or null
+    ClampedIndirect census_clamp;    // LOCAL DIAGNOSTIC: a dropped draw's lists, read for the census only
     ResourceBinding binding;
     VkImageSubresourceRange range{};  // the barrier range, or the cleared view (cleared aspects only)
     VkImageView view = VK_NULL_HANDLE;
@@ -1574,10 +1577,13 @@ struct PreparedDraw {
     // An indirect mesh draw on a device without mesh shaders: the clamp pass (kind 4) writes a dispatch record and a draw
     // record per D3D12 record, and each runs as the mesh compute pass then its vertex draw (the loop in emit_commands).
     bool mesh_indirect = false;
+    // LOCAL DIAGNOSTIC (geometry_census.h): dropped because an indexed indirect draw needs maintenance5.
+    bool dropped_indexed = false;
 
     // Back to a new draw's state, keeping the vectors' storage.
     void reset() {
         skipped = false;
+        dropped_indexed = false;
         mesh_indirect = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
@@ -2889,7 +2895,10 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         if (!draw.mesh && !indirect_stats::topology_supported(draw.topology)) return skip(indirect_stats::topology);
         if (!draw.mesh && !vk.draw_indirect_first_instance) return skip(indirect_stats::first_instance);
         if (!entry_available) return skip(indirect_stats::entry);
-        if (draw.indexed && !vk.bind_robust_index_view) return skip(indirect_stats::robust_index);
+        if (draw.indexed && !vk.bind_robust_index_view) {
+            p.dropped_indexed = true;
+            return skip(indirect_stats::robust_index);
+        }
         // A mesh draw run as compute issues one plain indirect command per record, and the clamp pass zeroes the records past
         // the count, so none of the count or multi-draw limits apply to it.
         if (!mesh_as_compute && arg.max_count > vk.max_draw_indirect_count) return skip(indirect_stats::count_limit);
@@ -4540,6 +4549,25 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 } else if (vk.require_indirect_clamp) {
                     return unsupported_at(__LINE__);
                 }
+            } else if (draw.arguments && prepared_draw.dropped_indexed && census::enabled() && !statistics_active &&
+                       leonida::indirect_clamp_enabled() && vk.prepare_indirect_clamp && vk.emit_indirect_clamp) {
+                // LOCAL DIAGNOSTIC (geometry_census.h): the draw stays dropped, but its lists are read by a clamp
+                // pass with a work budget of its own, whose output nothing uses.
+                const IndirectDrawArgs& arg = *draw.arguments;
+                const ResourceBinding* args_of = resolve(arg.argument_buffer);
+                const ResourceBinding* count = arg.count_buffer ? resolve(arg.count_buffer) : nullptr;
+                constexpr VkDeviceSize record = sizeof(VkDrawIndexedIndirectCommand);
+                if (args_of && args_of->buffer && args_of->indirect_arguments && arg.max_count && arg.stride >= record &&
+                    detail::indirect_range(*args_of, arg.argument_offset,
+                                           VkDeviceSize(arg.max_count - 1) * arg.stride + record) &&
+                    (!arg.count_buffer || (count && count->buffer && count->indirect_arguments &&
+                                           detail::indirect_range(*count, arg.count_offset, sizeof(std::uint32_t)))) &&
+                    !vk.prepare_indirect_clamp(args_of->buffer, args_of->buffer_offset + arg.argument_offset,
+                                               count ? count->buffer : VK_NULL_HANDLE,
+                                               count ? count->buffer_offset + arg.count_offset : 0,
+                                               static_cast<std::uint32_t>(IndirectKind::draw_indexed), arg.stride,
+                                               std::min(arg.max_count, census::dropped_list_records), p.census_clamp))
+                    p.census_clamp = {};
             }
         }
     }
@@ -4862,6 +4890,33 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
+    };
+
+    // LOCAL DIAGNOSTIC (geometry_census.h): LEONIDA_GEOMETRY_CENSUS, on the submissions that carry checkpoints. A list
+    // with a pipeline-statistics query of its own gets none of the census's: two of a kind cannot be active.
+    bool counting = false, title_statistics = false;
+    if constexpr (Checkpoints) counting = census::enabled();
+    if (counting)
+        for (const auto& command : commands)
+            if (const auto* begin = std::get_if<BeginQuery>(&command))
+                title_statistics |= begin->type == d3d12_query::pipeline_statistics ||
+                                    begin->type == d3d12_query::pipeline_statistics1;
+    const auto census_row = [&](census::Type type, std::uintptr_t id, const detail::PreparedDraw* d) -> std::uint32_t {
+        census::Key key{type};
+        if constexpr (Checkpoints) {
+            const auto names = checkpoints->pipeline_names.find(id);
+            if (names != checkpoints->pipeline_names.end()) {
+                key.a = names->second[0];
+                key.b = names->second[1];
+            }
+        }
+        if (d) {
+            for (const auto& a : d->colors) key.colors += a.id ? 1 : 0;
+            key.depth = d->depth.id ? 1 : 0;
+            key.width = d->area.width;
+            key.height = d->area.height;
+        }
+        return census::Book::get().id(key);
     };
 
     for (std::size_t i = 0; i < commands.size(); ++i) {
@@ -5510,11 +5565,27 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             // query must not count it, and it runs even under a false predicate (the draw it feeds may be the one
             // the predicate discards, and a later command may read the same scratch).
             const bool clamped = p.indirect_clamp.buffer != VK_NULL_HANDLE;
+            std::uint32_t row = 0;  // LOCAL DIAGNOSTIC (geometry_census.h): the compute program's census row
+            if (counting && ind->kind == IndirectKind::dispatch) {
+                const bool lost = ind->pipeline && !p.pipeline.pipeline && (p.pipeline.async_build || p.pipeline.skipped);
+                row = census_row(lost ? census::Type::dropped_compute : census::Type::compute, ind->pipeline, nullptr);
+                census::Book::get().add(row, [&](census::Totals& t) {
+                    if (lost) {
+                        ++t.dropped;
+                        return;
+                    }
+                    ++t.indirect_calls;
+                    t.indirect_max_records += ind->max_count;
+                    t.indirect_unclamped += clamped ? 0 : 1;
+                });
+            }
             if (clamped) {
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
-                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                ClampedIndirect job = p.indirect_clamp;
+                job.census = row;
+                vk.emit_indirect_clamp(command_buffer, job);
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
             }
@@ -5716,7 +5787,40 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
         } else if (raster.state) {
             const Draw* draw = raster.state;
             const detail::PreparedDraw& d = prepared.draws[p.draw];
-            if (d.skipped) continue;  // could not be resolved in prepare: dropped
+            if (d.skipped) {  // could not be resolved in prepare: dropped
+                if (counting) {
+                    const std::uint32_t lost = census_row(d.dropped_indexed ? census::Type::dropped_indexed
+                                                                            : census::Type::dropped,
+                                                          draw->pipeline, nullptr);
+                    census::Book::get().add(lost, [&](census::Totals& t) {
+                        ++t.dropped;
+                        if (raster.arguments) t.indirect_max_records += raster.arguments->max_count;
+                    });
+                    if (p.census_clamp.buffer != VK_NULL_HANDLE) {
+                        end_statistics();
+                        if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                        if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
+                        ClampedIndirect job = p.census_clamp;
+                        job.census = lost;
+                        vk.emit_indirect_clamp(command_buffer, job);
+                        if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                        begin_statistics();
+                    }
+                }
+                continue;
+            }
+            const std::uint32_t row = counting ? census_row(census::Type::graphics, draw->pipeline, &d) : 0;
+            if (row)
+                census::Book::get().add(row, [&](census::Totals& t) {
+                    if (raster.arguments) {
+                        ++t.indirect_calls;
+                        t.indirect_max_records += raster.arguments->max_count;
+                        t.indirect_unclamped += p.indirect_clamp.buffer != VK_NULL_HANDLE ? 0 : 1;
+                    } else if (!draw->mesh) {
+                        ++t.draws;
+                        t.vertices += std::uint64_t(draw->count) * draw->instances;
+                    }  // a direct mesh draw is counted where its groups are bounded, below
+                });
             // The clamp pass for a stateful indirect draw (vulkan_indirect_clamp.h) runs before vkCmdBeginRendering,
             // because its copy and transfer barrier are not allowed inside a dynamic-rendering scope. It is a helper
             // dispatch, so a pipeline-statistics query must not count it, and it runs even under a false predicate.
@@ -5724,7 +5828,9 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
-                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                ClampedIndirect job = p.indirect_clamp;
+                job.census = row;
+                vk.emit_indirect_clamp(command_buffer, job);
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
             }
@@ -5783,11 +5889,57 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 passes = std::min(p.indirect_clamp.records, leonida::mesh_indirect_record_cap());
                 leonida::note_mesh_indirect(p.indirect_clamp.records, passes);
             }
+            std::uint32_t query = census::Rasters::none;  // LOCAL DIAGNOSTIC: this draw's pipeline statistics
+            if constexpr (Checkpoints)
+                if (row && checkpoints->raster && !title_statistics) query = checkpoints->raster->begin(command_buffer, row);
             for (std::uint32_t pass = 0; pass < passes; ++pass) {
             std::uint32_t mesh_vertices = 0;  // a mesh draw run as compute: the vertices its draw covers
+            // LOCAL DIAGNOSTIC (mesh_probe.h): around a sampled mesh pass, mark its slots unwritten, then copy them
+            // (and an indirect draw's clamped record) aside.
+            mesh_probe::Sample sample;
+            const auto probe_before = [&](std::uint32_t direct_groups) {
+                if constexpr (Checkpoints) {
+                    if (!row || !vk.fill_buffer || !vk.copy_buffer) return;
+                    const mesh_probe::Pass shape{graphics.mesh_slot_bytes,     graphics.mesh_vertex_stride,
+                                                 graphics.mesh_primitive_offset, graphics.mesh_max_vertices,
+                                                 graphics.mesh_max_primitives, direct_groups, pass, data.s};
+                    if (!mesh_probe::Probe::get().reserve(
+                            submit_phases::totals().present_serial.load(std::memory_order_relaxed), shape,
+                            [&] { return census::Book::get().describe(row); }, sample))
+                        return;
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    vk.fill_buffer(command_buffer, sample.buffer, sample.scratch, sample.bytes, mesh_probe::unwritten);
+                    if (!sample.inputs.empty()) {  // what the pass is about to read
+                        detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT,
+                                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT);
+                        vk.copy_buffer(command_buffer, sample.buffer, sample.buffer,
+                                       std::uint32_t(sample.inputs.size()), sample.inputs.data());
+                    }
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+            };
+            const auto probe_after = [&](bool indirect) {
+                if (!sample.buffer) return;
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkBufferCopy slots{sample.scratch, sample.data, sample.bytes};
+                vk.copy_buffer(command_buffer, sample.buffer, sample.buffer, 1, &slots);
+                if (indirect) {
+                    const VkBufferCopy record{p.indirect_clamp.offset + pass * clamped_record, sample.args, 16};
+                    vk.copy_buffer(command_buffer, p.indirect_clamp.buffer, sample.buffer, 1, &record);
+                }
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+            };
             if (mesh_indirect) {
                 const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
                 if (!mesh_pass) break;  // the pass could not be built: every record is dropped
+                probe_before(0xffffffffu);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
@@ -5806,6 +5958,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
                                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+                probe_after(true);
             } else if (draw->mesh && graphics.mesh_compute) {
                 // DispatchMesh on a device without mesh shaders: the mesh shader, translated as compute, fills one slot
                 // of the scratch buffer per thread group; the draw below reads the slots back. Outside a rendering
@@ -5828,7 +5981,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                     gy = gz = 1;
                     groups = gx;
                 }
+                if (row)
+                    census::Book::get().add(row, [&](census::Totals& t) {
+                        ++t.mesh_draws;
+                        t.mesh_groups += groups;
+                        t.mesh_groups_cut += std::uint64_t(draw->count) * draw->instances * draw->first - groups;
+                    });
                 if (!mesh_pass || !groups) continue;  // nothing to run, or the pass could not be built: dropped
+                probe_before(std::uint32_t(std::min<std::uint64_t>(groups, 0xfffffffeu)));
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
@@ -5846,6 +6006,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 vk.dispatch(command_buffer, gx, gy, gz);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                probe_after(false);
                 mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
             }
             if constexpr (Checkpoints)
@@ -6019,6 +6180,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             vk.end_rendering(command_buffer);
             }  // for pass
+            if constexpr (Checkpoints)
+                if (query != census::Rasters::none) checkpoints->raster->end(command_buffer, query);
         }
     }
     // Predication does not carry over to the next command list.
