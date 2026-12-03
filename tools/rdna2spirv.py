@@ -50,6 +50,10 @@ STRUCTURED = True     # False (--dispatch-loop): every shader with branches as o
 # without cfg_structure.unwrap_known_pc_guards. A workaround: with the unwrap on, this title's world was not drawn on
 # an RX 580 (docs/rx580/RUN_LOG.md, bis25); why is not yet known.
 UNWRAP_PC_GUARDS = True
+# --wave32-split-compute: a wave32 compute shader of more than 32 threads keeps its cross-lane operations inside each
+# 32-lane half of the subgroup, as pixel shaders always do (Gen.wave32_half). Without it such a shader treats the whole
+# subgroup as one wave, which is wrong on a GPU whose only subgroup size is 64 (AMD Polaris: RX 480/580).
+WAVE32_SPLIT_COMPUTE = False
 # Deeper structured trees are emitted in the flat dispatch-loop form instead (--max-structured-depth, 0 = never).
 # `spirv-val`'s selection/loop checking cost grows with the nesting depth, and before cfg_structure hoisted tails
 # (#1904) the 1.0.2.1 corpus nested up to 118 deep, where the flat form validates 2.3x (depth 50-64) to 10x (118)
@@ -5403,7 +5407,8 @@ class Gen:
             self.uses_subgroup = self.uses_ballot = True
             fi, val = self.tmp(), self.tmp()
             self.emit(f"{fi} = OpBitwiseAnd %uint {first} {self.cu(63 if self.wave64 else 31)}")
-            self.emit(f"{val} = OpGroupNonUniformShuffle %uint {self.cu(3)} {old} {fi}")
+            src = self.wave_source_lane(fi)
+            self.emit(f"{val} = OpGroupNonUniformShuffle %uint {self.cu(3)} {old} {src}")
         self.dst(a[0], val)
 
     LDS_WORDS = {"b32": 1, "b64": 2, "b96": 3, "b128": 4}
@@ -5806,8 +5811,19 @@ class Gen:
         return r
 
     @property
-    def wave32_fragment(self):
-        return self.stage == "ps" and not self.wave64
+    def wave32_half(self):
+        """A wave32 program whose Vulkan subgroup may hold two of its waves, one per 32-lane half, so every cross-lane
+        operation stays inside its half. Pixel shaders always (graphics stages can't ask for 32 everywhere). Compute
+        shaders with --wave32-split-compute when the workgroup has more than 32 threads (a subgroup never spans
+        workgroups, so a smaller one holds a single wave); it relies on subgroup lane = local index mod subgroup size."""
+        if self.wave64:
+            return False
+        if self.stage == "ps":
+            return True
+        if not (WAVE32_SPLIT_COMPUTE and self.stage == "cs"):
+            return False
+        sx, sy, sz = self.cs["size"]
+        return sx * sy * sz > 32
 
     def wave_lane(self):
         """This invocation's hardware lane within its wave. Compute and mesh shaders: LocalInvocationIndex mod the
@@ -5818,15 +5834,15 @@ class Gen:
             self.emit(f"{lane} = OpBitwiseAnd %uint {self.local_index()} {self.cu(63 if self.wave64 else 31)}")
         else:
             subgroup_lane = self.subgroup_lane()
-            if self.wave32_fragment:
+            if self.wave32_half:
                 self.emit(f"{lane} = OpBitwiseAnd %uint {subgroup_lane} {self.cu(31)}")
             else:
                 self.emit(f"{lane} = OpCopyObject %uint {subgroup_lane}")
         return lane
 
     def wave_source_lane(self, lane):
-        """Map a logical wave32 lane to this fragment invocation's physical subgroup lane."""
-        if not self.wave32_fragment:
+        """Map a logical wave32 lane to this invocation's physical subgroup lane."""
+        if not self.wave32_half:
             return lane
         half, local, source = (self.tmp() for _ in range(3))
         subgroup_lane = self.subgroup_lane()
@@ -5848,7 +5864,7 @@ class Gen:
         return word
 
     def wave32_first_running_lane(self):
-        """The lowest running lane of this wave32 fragment's 32-lane half (0-31): the lane a uniform value is read
+        """The lowest running lane of this invocation's 32-lane half (0-31): the lane a uniform value is read
         from. A fixed lane (0 of the half) need not be running: a quad with no covered sample, or helpers a driver
         leaves out of subgroup operations, read as undefined (SHADER-1016)."""
         ballot, any_, lsb, first = (self.tmp() for _ in range(4))
@@ -6246,7 +6262,7 @@ class Gen:
     def g_vote(self, r, kind, b):
         """r = OpGroupNonUniform{Any,All} of bool b over the wave."""
         if not self.emulate:
-            if self.wave32_fragment:
+            if self.wave32_half:
                 if kind == "All":
                     inv = self.tmp()
                     self.emit(f"{inv} = OpLogicalNot %bool {b}")
@@ -6355,7 +6371,7 @@ class Gen:
         self.emit(f"{lane} = OpCopyObject %uint {self.wave_lane()}")
         self.emit(f"{rl} = OpBitwiseAnd %uint {lane} {self.cu(31)}")
         self.emit(f"{mine} = OpIAdd %uint {rl} {self.cu(1)}")
-        if self.wave64 or self.wave32_fragment:
+        if self.wave64 or self.wave32_half:
             sgl = self.tmp()
             self.emit(f"{sgl} = OpLoad %uint %sg_lane")
             self.emit(f"{half} = OpBitwiseAnd %uint {sgl} {self.cu(32)}")
@@ -6367,7 +6383,7 @@ class Gen:
         acc = self.cu(0)
         for j in range(32):
             src = self.cu(j)
-            if self.wave64 or self.wave32_fragment:
+            if self.wave64 or self.wave32_half:
                 src = self.tmp()
                 self.emit(f"{src} = OpBitwiseOr %uint {half} {self.cu(j)}")
             ex, safe_src, shv, v, shd, hit, nxt = (self.tmp() for _ in range(7))
@@ -6390,7 +6406,7 @@ class Gen:
 
     def sub_lane(self, r):
         """r = the lane the subgroup shuffles above index: the subgroup lane, or the wave lane when emulated."""
-        if self.emulate or self.wave32_fragment:
+        if self.emulate or self.wave32_half:
             self.emit(f"{r} = OpCopyObject %uint {self.wave_lane()}")
         else:
             self.emit(f"{r} = OpLoad %uint %sg_lane")
@@ -6690,7 +6706,7 @@ class Gen:
         # an OpSelect on the lane's EXEC, and SPIRV-Cross (MoltenVK) inlines a single-use gather into that ternary's
         # taken arm. A lane that is off then never runs the subgroup op, and its bit is missing from the mask the
         # other lanes count (SHADER-WAVEMASK-EAGER; Apple M5, MoltenVK 1.4.2, tools/crosslane_fuzz.py).
-        if self.wave32_fragment:
+        if self.wave32_half:
             ballot = self.tmp()
             self.emit(f"{ballot} = OpGroupNonUniformBallot %v4uint_bal {self.cu(3)} {mine}")
             word = self.wave32_ballot_word(ballot)
@@ -8314,7 +8330,7 @@ class Gen:
                 # A fold that at most one lane runs and that leaves EXEC alone: this lane is the first in EXEC.
                 self.dst(a[0], self.src_u(a[1]))
                 return
-            if self.wave32_fragment:
+            if self.wave32_half:
                 self.uses_subgroup = self.uses_ballot = True
                 v, act = self.src_u(a[1]), self.active_b()
                 ballot, any_, lsb, first, r = (self.tmp() for _ in range(5))
@@ -9392,7 +9408,7 @@ class Gen:
             if slot and slot[1:] in self.parked:        # somewhere a mask is fetched back from this lane: keep ours
                 self.store_reg("sgpr", self.parked[slot[1:]], val)
             me, m, eq, old, r = (self.tmp() for _ in range(5))
-            if self.stage in ("cs", "ms") or self.wave32_fragment:
+            if self.stage in ("cs", "ms") or self.wave32_half:
                 # Wave32 fragments use their lane within either half of a wider Vulkan subgroup.
                 self.emit(f"{me} = OpCopyObject %uint {self.wave_lane()}")
             else:
@@ -13419,7 +13435,7 @@ class Gen:
             idx, kind = r, None
         if self.emulate:
             return idx, kind
-        if self.wave32_fragment:
+        if self.wave32_half:
             # Each 32-lane half of a wider subgroup is its own wave with its own SGPRs: broadcast from the half's
             # first running lane, as OpGroupNonUniformBroadcastFirst does for the whole subgroup below.
             b = self.tmp()
@@ -21061,6 +21077,10 @@ def main():
                     help="keep every %%pc guard of the structured control flow instead of removing those proven "
                          "always true (docs/rx580/RUN_LOG.md: with them removed this title's world was not drawn "
                          "on an RX 580)")
+    ap.add_argument("--wave32-split-compute", action="store_true",
+                    help="wave32 compute shaders of more than 32 threads keep votes, ballots, first-lane reads and "
+                         "shuffles inside each 32-lane half of the subgroup, for a GPU whose only subgroup size is 64 "
+                         "(AMD Polaris); exact on 32-wide subgroups too")
     ap.add_argument("--compact-spirv", action="store_true",
                     help="remove redundant local loads, repeated values and dead instructions with spirv-opt")
     ap.add_argument("--opt", action="store_true",
@@ -21106,6 +21126,8 @@ def main():
     STRUCTURED = not a.dispatch_loop
     global UNWRAP_PC_GUARDS
     UNWRAP_PC_GUARDS = not a.no_unwrap_pc_guards
+    global WAVE32_SPLIT_COMPUTE
+    WAVE32_SPLIT_COMPUTE = a.wave32_split_compute
     global FLOAT_CONTROLS
     FLOAT_CONTROLS = not a.no_float_controls
     WAVE64_EMULATE = a.wave64_emulate

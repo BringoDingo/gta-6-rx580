@@ -5,6 +5,9 @@
 #
 #   translate_full_pack.sh <work>/shaders <out pack> <descriptor hash> [extra flags for the library pass only]
 #
+# Flags for every pass go in the COMMON_EXTRA environment variable, e.g. COMMON_EXTRA=--wave32-split-compute (a GPU
+# whose only subgroup size is 64).
+#
 # Example (the library compute programs without the %pc-guard unwrap, docs/rx580/RUN_LOG.md bis25):
 #   translate_full_pack.sh D:/Dev/work/shaders D:/Dev/work/shaders/spirv_nounwrap_fmix fnv1a_fmix32 --no-unwrap-pc-guards
 #
@@ -17,7 +20,7 @@ LIBRARY_EXTRA="$*"
 N=${SHARDS:-12}
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 T="$HERE/tools"
-COMMON="--no-asm --mesh-compute --pc-tail-ubo --descriptor-hash $HASH --descriptor-table plain"
+COMMON="--no-asm --mesh-compute --pc-tail-ubo --descriptor-hash $HASH --descriptor-table plain ${COMMON_EXTRA:-}"
 mkdir -p "$OUT"
 step() { echo "[pack] $(date +%H:%M:%S) $*"; }
 
