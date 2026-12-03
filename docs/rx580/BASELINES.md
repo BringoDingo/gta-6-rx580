@@ -13,8 +13,12 @@ game on a hard drive.
 | Old, `spirv_fnv1a` (2026-11-24) | `559731325` | `fnv1a` | none (option did not exist) | drawn, covered by 64-row horizontal stripes | normal | 4.19M |
 | New, `spirv` (2026-11-29) | current | `fnv1a_fmix32` | `tagged` | black or flat grey | 3 to 20 times slower | 211k |
 | Current translator, whole library | current | `fnv1a` | `plain` | not drawn (bis4; cold pipeline cache) | normal | 1.06M |
+| **Default: `spirv_nounwrap_C`** (2026-12-02), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a` | `plain` | drawn, same stripes (bis32; black in bis31 with fewer pipelines cached) | normal | 4.19M or more |
+| `spirv_nounwrap_fmix` (pack A), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a_fmix32` | `plain` | black in bis27 and bis28, pipelines not all ready; bis33 (synchronous) drew striped 3D scenes but ended before the prompt: not judged | normal | not comparable |
 
-The old pack is the working pack until the translator regression is found. Switching packs is two folder renames.
+The default pack path `<work>\shaders\spirv` has been a directory link to `spirv_nounwrap_C` since 2026-12-02; the
+2026-11-29 folder that had that name is kept as `spirv_default_1129`. Translating into `<work>\shaders\spirv`
+(make_game.py's output folder) would now write into pack C: remove the link first.
 
 ## Reproducing the old translator
 
@@ -39,8 +43,8 @@ Withdrawn: the "narrowed to 14 modules" result, built on runs that skipped the f
 
 ## Wanted configuration (untested)
 
-`fnv1a_fmix32` hash + `plain` layout with a translator that draws the world. It should keep both the table-size fix
-and the compute speed.
+`fnv1a_fmix32` hash + `plain` layout with a translator that draws the world: pack A above. It should keep both the
+table-size fix and the compute speed.
 
 ## Open defects present in the old pack too
 

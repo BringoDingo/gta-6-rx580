@@ -52,6 +52,19 @@ Watch for confounds that are easy to miss:
 - **CPU load**: do not run translation or oracle jobs during a game run; they disturb load timing and can trip the
   memory guard.
 
+### Comparison runs use synchronous pipeline builds
+
+Set `LEONIDA_ASYNC_PIPELINES=0` for any run that is compared with another. With `1`, a draw or dispatch whose pipeline
+is still being built is skipped, so the picture depends on how warm the cache happens to be: pack C was black in bis31
+and drew the world in bis32 with the same files. With `0` the submission waits for the build instead, and the
+`pending_pipeline` skip count must stay at zero.
+
+- Keep the graphics warm-up (`LEONIDA_PIPELINE_PREWARM_ORDER=1`) and precompile compute
+  (`gta6rt --precompile-pipelines`): both shorten the waits.
+- Loading is slower and its timing shifts against the input script's A presses. The rules in section 2 still apply.
+- Other skips remain and are not about readiness: `robust_index`, and the programs in `LEONIDA_SKIP_COMPUTE`.
+- Do not compare frame rates or load times between the two modes.
+
 ## 4. Narrowing a regression
 
 Prefer narrowing by **translator commit** over narrowing by **module**: a commit names the transformation, a module

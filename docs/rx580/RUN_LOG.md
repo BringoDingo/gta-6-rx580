@@ -194,3 +194,19 @@ So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or t
     old ones (bis29). Not examined.
   - Memory in bis32: peak commit 36.2 GB, page file 25.2 GB, lowest free space on C: 14.4 GB (bis31: 41.5, 28.8,
     11.2).
+
+- Pack A with synchronous builds (bis32's settings except `LEONIDA_ASYNC_PIPELINES=0` and the pack). Precompile before
+  it: 637 considered, 120 built, 516 journaled, 1 being built by another process, 0 failed, 244 skip-listed, 142 s.
+  - bis33: 2640 s, no crash, no failed build. INCONCLUSIVE: the take-control prompt is in none of its captures.
+    Loading ran at about 36 frames/s. At the first 3D scene, about t=810 to 840 s, the game began waiting on builds:
+    nothing was submitted from t=840 to t=2024 s, then 0.5 to 1.8 frames/s with further waits (124 s from t=2282).
+    207 slow and 18 other builds past the offline cache, saved (heavy cache about 459 to 503 MB).
+  - Indirect draws: 567,371 recorded, 524,288 emitted, 38,351 skipped, all robust_index; none for pending pipelines.
+  - Pictures: loading art to frame 25426, then a 3D scene (blue-white stripes, light beams) to about 25696, a white
+    flash, and the striped orange scene from 25786 to the end (25891), by eye the world of bis25, bis29 and bis32. No
+    "Nine months ago" card. Pack A's bis28 and pack C's bis32 showed flat dark blue and grey where these two scenes
+    appear to belong (matched by order and length, not proven). In bis25 the prompt appeared over the orange scene 150
+    frames after it began; bis33 ended 105 frames into it.
+  - So no pass for fnv1a_fmix32 yet, and no sign of the black world either. The same command again should reach the
+    prompt with these builds cached (expected, not tested).
+  - Memory: peak commit about 34 GB, page file 24.2 GB, lowest free space on C: 15.1 GB.
