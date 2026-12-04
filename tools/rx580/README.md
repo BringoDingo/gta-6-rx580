@@ -2,6 +2,10 @@
 
 Helpers used while bisecting shader packs on an RX 580 (see `docs/rx580/STATUS.txt` and `docs/rx580/RUN_LOG.md`).
 
+- `shader_browser.py` is a local web page over a shader pack, with no game and no graphics card: search by name or by
+  index facts, the console listing, SPIR-V, readable GLSL, spirv-val's verdict, GPU time from chosen run logs, the skip
+  list and a comparison with a second pack (needs the Vulkan SDK's SPIR-V tools; `--help` for the options; tests in
+  `test_shader_browser.py`).
 - `guard.ps1` stops `gta6rt` before the PC stalls (low RAM or a nearly full drive) and logs system pressure every 5 s.
 - `translate_library.sh` translates the whole library compute set into a folder, with a chosen descriptor hash and
   table layout, in parallel shards.
