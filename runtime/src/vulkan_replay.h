@@ -1067,6 +1067,18 @@ inline ReplayResult unsupported_at(int line) {
 }
 
 
+// LOCAL DIAGNOSTIC, as unresolved_at: which check found a subresource or view invalid (the whole list is then not
+// submitted: "ExecuteCommandLists failed: invalid subresource", or "result 3" for a held one), by source line.
+inline ReplayResult invalid_subresource_at(int line) {
+    static std::atomic<unsigned> seen[8192];
+    if (line >= 0 && line < 8192) {
+        const unsigned count = seen[line].fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((count & (count - 1)) == 0)
+            std::fprintf(stderr, "[rt] replay: invalid subresource at vulkan_replay.h:%d (x%u)\n", line, count);
+    }
+    return ReplayResult::invalid_subresource;
+}
+
 // The pipelines of a submission that are not built yet. prepare() adds each of them once and goes on; build_pipelines()
 // then compiles them all and puts them where prepare() left them out. Holds pointers to registered pipelines: valid
 // while the context's pipeline lock is held.
@@ -2230,7 +2242,7 @@ inline bool buffer_fill_needs_scratch(const uav_clear::Element& element, VkDevic
 inline ReplayResult prepare_buffer_uav_clear(const ClearUnorderedAccess& clear, Prepared& p) {
     const UavView& view = clear.view;
     if (!p.binding.buffer || p.binding.image) return ReplayResult::invalid_clear;
-    if (view.offset >= p.binding.size) return ReplayResult::invalid_subresource;
+    if (view.offset >= p.binding.size) return invalid_subresource_at(__LINE__);
     // A V# may reach past the end of the buffer (the hardware bounds-checks it); the clear stops at the end.
     const std::uint64_t size = std::min(view.size, p.binding.size - view.offset);
     if (view.format) {
@@ -2320,14 +2332,60 @@ inline bool copy_subresource(const ResourceBinding& resource, std::uint32_t subr
     return resource.image && subresource != all_subresources && image_range(resource, subresource, out);
 }
 
+// A subresource that names one of the top levels the image was made without (mip_drop).
+inline bool names_dropped_level(const ResourceBinding& resource, std::uint32_t subresource) {
+    VkImageSubresourceRange range{};
+    return resource.image && resource.mip_drop && subresource != all_subresources &&
+           !image_range(resource, subresource, range) && image_range(resource, subresource, range, true);
+}
+
+// LOCAL DIAGNOSTIC: texture copies left out because the level they write is not kept. The first 4 are counted aloud,
+// then every power of two.
+inline void report_copy_into_dropped_level() {
+    static std::atomic<unsigned> seen{0};
+    const unsigned count = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count > 4 && (count & (count - 1))) return;
+    std::fprintf(stderr, "[rt] replay: texture copy into a dropped top level left out (%u so far)\n", count);
+}
+
+// LOCAL DIAGNOSTIC: the two sides of a texture to texture copy refused as naming no usable subresource (the whole list
+// is then not submitted). The first 16 are printed, then every power of two.
+inline void report_refused_texture_copy(const CopyTexture& copy, const Prepared& p) {
+    static std::atomic<unsigned> seen{0};
+    const unsigned count = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count > 16 && (count & (count - 1))) return;
+    const auto side = [count](const char* name, const ResourceBinding& r, const CopyLocation& at) {
+        VkImageSubresourceRange range{};
+        std::fprintf(stderr,
+                     "[rt] replay: refused texture copy %u, %s %s: resource %llu subresource %u, image %d, buffer %d, "
+                     "format %d, %ux%ux%u, mips %u, dropped %u, layers %u, samples %u, volume %d\n",
+                     count, name, copy_subresource(r, at.subresource, range) ? "usable" : "REFUSED",
+                     static_cast<unsigned long long>(at.resource), at.subresource, r.image != VK_NULL_HANDLE,
+                     r.buffer != VK_NULL_HANDLE, static_cast<int>(r.format), r.width, r.height, r.depth, r.mip_levels,
+                     r.mip_drop, r.array_layers, r.samples, r.volume);
+    };
+    side("destination", p.binding, copy.dst);
+    side("source", p.source, copy.src);
+}
+
 // CopyTextureRegion: texture to texture, footprint to texture (upload) or texture to footprint (readback).
 // Block-compressed footprints are padded to whole blocks; the Vulkan extent stops at the mip edge.
 inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
     if (!copy.dst.footprint && !copy.src.footprint) {
         VkImageSubresourceRange dst{}, src{};
-        if (!copy_subresource(p.binding, copy.dst.subresource, dst) ||
-            !copy_subresource(p.source, copy.src.subresource, src))
-            return ReplayResult::invalid_subresource;
+        const bool has_dst = copy_subresource(p.binding, copy.dst.subresource, dst);
+        const bool has_src = copy_subresource(p.source, copy.src.subresource, src);
+        if (!has_dst && has_src && names_dropped_level(p.binding, copy.dst.subresource)) {
+            // There is nowhere to put these texels, and nothing can read them: the copy alone is left out, and the
+            // rest of its list is submitted. Refusing it lost the whole list.
+            report_copy_into_dropped_level();
+            p.skip = true;
+            return ReplayResult::success;
+        }
+        if (!has_dst || !has_src) {
+            report_refused_texture_copy(copy, p);
+            return invalid_subresource_at(__LINE__);
+        }
         if ((dst.aspectMask != src.aspectMask && !depth_colour_pair(p.binding, p.source)) ||
             p.binding.volume != p.source.volume || p.binding.samples != p.source.samples ||
             p.binding.rgb96 != p.source.rgb96)
@@ -2452,7 +2510,7 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
     const CopyLocation& placed = upload ? copy.src : copy.dst;
     if (!buffer.buffer) return ReplayResult::invalid_copy;
     VkImageSubresourceRange range{};
-    if (!copy_subresource(image, texture.subresource, range)) return ReplayResult::invalid_subresource;
+    if (!copy_subresource(image, texture.subresource, range)) return invalid_subresource_at(__LINE__);
     if (image.samples != 1) return ReplayResult::invalid_copy;  // multisampled textures have no footprint
     const BlockFormat format = copy_block_format(image, range.aspectMask);
     // A 12-byte texel does not divide D3D12's 256-byte pitches; an rgb96 copy hands Vulkan the scratch buffer of
@@ -2624,7 +2682,7 @@ inline ReplayResult prepare_resolve(const ResolveSubresource& resolve, Prepared&
     VkImageSubresourceRange dst{}, src{};
     if (!copy_subresource(p.binding, resolve.dst_subresource, dst) ||
         !copy_subresource(p.source, resolve.src_subresource, src))
-        return ReplayResult::invalid_subresource;
+        return invalid_subresource_at(__LINE__);
     if (p.source.samples <= 1 || p.binding.samples != 1 || p.binding.volume) return ReplayResult::invalid_copy;
     const VkExtent2D from = mip_extent(p.source, src.baseMipLevel), to = mip_extent(p.binding, dst.baseMipLevel);
     VkOffset3D src_offset{}, dst_offset{};
@@ -2986,8 +3044,8 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         if (!a.binding.image || a.binding.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return ReplayResult::invalid_clear;
         // D3D12 requires the PSO's SampleDesc on every bound target (a mismatch is undefined); Vulkan's dynamic
         // rendering requires the counts to agree, so the list fails here instead of in the driver.
-        if (a.binding.samples != pipeline->samples) return ReplayResult::invalid_subresource;
-        if (!view_range(a.binding, target, VK_IMAGE_ASPECT_COLOR_BIT, a.range)) return ReplayResult::invalid_subresource;
+        if (a.binding.samples != pipeline->samples) return invalid_subresource_at(__LINE__);
+        if (!view_range(a.binding, target, VK_IMAGE_ASPECT_COLOR_BIT, a.range)) return invalid_subresource_at(__LINE__);
         ResourceBinding viewed = a.binding;
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED) viewed.format = pipeline->color_formats[slot];
         a.view = vk.image_view(viewed, a.range);
@@ -3001,8 +3059,8 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         a.binding = *binding;
         a.id = draw.depth.resource;
         if (!a.binding.image || !(a.binding.aspects & depth_stencil_aspects)) return ReplayResult::invalid_clear;
-        if (a.binding.samples != pipeline->samples) return ReplayResult::invalid_subresource;
-        if (!view_range(a.binding, draw.depth, a.binding.aspects, a.range)) return ReplayResult::invalid_subresource;
+        if (a.binding.samples != pipeline->samples) return invalid_subresource_at(__LINE__);
+        if (!view_range(a.binding, draw.depth, a.binding.aspects, a.range)) return invalid_subresource_at(__LINE__);
         ResourceBinding viewed = a.binding;
         viewed.format = pipeline->depth_format;
         a.view = vk.image_view(viewed, a.range);
@@ -3775,9 +3833,9 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!bind(transition->resource)) return unresolved_at(__LINE__);
             if (p.binding.image == VK_NULL_HANDLE) {
                 if (transition->subresource != 0 && transition->subresource != all_subresources)
-                    return ReplayResult::invalid_subresource;
+                    return invalid_subresource_at(__LINE__);
             } else if (!image_range(p.binding, transition->subresource, p.range, true)) {
-                return ReplayResult::invalid_subresource;
+                return invalid_subresource_at(__LINE__);
             }
             const auto result = prepare_depth_uav(p, transition->before & d3d12_state::unordered_access,
                                                   transition->after & d3d12_state::unordered_access);
@@ -3799,7 +3857,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                                  p.binding.mip_levels, p.binding.mip_drop, p.binding.array_layers,
                                  texture->range.index_or_first_mip, texture->range.mip_count, texture->range.first_layer,
                                  texture->range.layer_count, texture->range.first_plane, texture->range.plane_count);
-                return ReplayResult::invalid_subresource;
+                return invalid_subresource_at(__LINE__);
             }
             // In a queue-specific COMMON layout shaders can write a UAV then read the SRV or copy the
             // parent after only a global barrier. Bindless shaders need no per-resource bind command, so
@@ -3817,7 +3875,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!bind(color_clear->target.resource)) return unresolved_at(__LINE__);
             if (!p.binding.image || p.binding.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return ReplayResult::invalid_clear;
             if (!detail::view_range(p.binding, color_clear->target, VK_IMAGE_ASPECT_COLOR_BIT, p.range))
-                return ReplayResult::invalid_subresource;
+                return invalid_subresource_at(__LINE__);
             p.clear_format = detail::color_view_format(p.binding, color_clear->target);
             // Older ownerless replay callers omit the resource format for float-only clears. Preserve
             // that path; an explicit format or a typeless resource must still resolve a concrete RTV.
@@ -3848,7 +3906,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             // 2026-11-23 it returned invalid_clear here and the whole list was dropped (D3D-437).
             aspects &= available;
             if (!detail::view_range(p.binding, depth_clear->target, aspects, p.range))
-                return ReplayResult::invalid_subresource;
+                return invalid_subresource_at(__LINE__);
             if (!aspects) p.skip = true;
             if (const auto r = rect_view(clear_rects(depth_clear->rects), depth_clear->target, p.binding.aspects);
                 r != ReplayResult::success)
@@ -3877,7 +3935,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!p.binding.image || p.binding.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return ReplayResult::invalid_clear;
             const TargetView target{view.resource, view.mip, view.first_layer, view.layer_count};
             if (!detail::view_range(p.binding, target, VK_IMAGE_ASPECT_COLOR_BIT, p.range))
-                return ReplayResult::invalid_subresource;
+                return invalid_subresource_at(__LINE__);
             // The view's format turns the values into bytes. When the view format differs from the image's backing
             // format (a typeless or castable texture) and can be cleared as a color attachment, clear through a view of
             // view_format instead of decoding into the backing format (which turns non-float bit patterns like
@@ -3989,6 +4047,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 } else p.buffer_copies.push_back({src, dst, buffer_copy->size});
             } else if (const auto* texture_copy = std::get_if<CopyTexture>(&command)) {
                 result = detail::prepare_texture_copy(*texture_copy, p);
+                if (result == ReplayResult::success && p.skip) continue;  // into a level that is not kept
                 if (result == ReplayResult::success && !p.staged_reads.empty()) {
                     // A block-compressed copy staged through transfer scratch (prepare_texture_copy): whole blocks of
                     // the read's row length and height, one region a copy.
@@ -4163,16 +4222,16 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!bind(discard->resource)) return unresolved_at(__LINE__);
             const std::uint64_t end = std::uint64_t(discard->first_subresource) + discard->count;
             if (!p.binding.image) {
-                if (!discard->whole && end > 1) return ReplayResult::invalid_subresource;
+                if (!discard->whole && end > 1) return invalid_subresource_at(__LINE__);
             } else if (discard->whole) {
                 VkImageSubresourceRange range{};
-                if (!image_range(p.binding, all_subresources, range)) return ReplayResult::invalid_subresource;
+                if (!image_range(p.binding, all_subresources, range)) return invalid_subresource_at(__LINE__);
                 if (!discard->partial) p.discards.push_back(range);
             } else {
                 for (std::uint64_t sub = discard->first_subresource; sub < end; ++sub) {
                     const auto s = static_cast<std::uint32_t>(sub);
                     VkImageSubresourceRange range{};
-                    if (!image_range(p.binding, s, range, true)) return ReplayResult::invalid_subresource;
+                    if (!image_range(p.binding, s, range, true)) return invalid_subresource_at(__LINE__);
                     if (!discard->partial) p.discards.push_back(range);
                 }
             }
@@ -5302,6 +5361,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }, active_samples);
         } else if (std::holds_alternative<CopyBuffer>(command) || std::holds_alternative<CopyTexture>(command) ||
                    std::holds_alternative<CopyResource>(command)) {
+            if (p.skip) continue;  // nothing prepared: no layouts to change either
             if constexpr (Checkpoints) checkpoints->record(command_buffer, i, CheckpointKind::copy);
             const auto [dst_id, src_id] = copy_ids(command);
             if (!p.predicated_copy.empty()) {

@@ -208,6 +208,25 @@ bool rejected_states(Fixture& f, bool enabled) {
     return true;
 }
 
+// A device without conservative rasterization refuses such a pipeline, unless
+// LEONIDA_CONSERVATIVE_RASTER_FALLBACK=1 asks for it to be made without: then it draws what the same pipeline
+// without conservative rasterization draws.
+bool fallback_without_support(Fixture& f) {
+    SetEnvironmentVariableW(L"LEONIDA_CONSERVATIVE_RASTER_FALLBACK", nullptr);
+    CHECK(rejected_states(f, false));
+    const Triangle triangle{{{4.125, 4.125}, {24.125, 4.125}, {4.125, 24.125}}};
+    const D3D12_RECT full{0, 0, 32, 32};
+    Mask normal{}, asked{};
+    CHECK(render(f, triangle, false, 1, false, full, normal));
+    SetEnvironmentVariableW(L"LEONIDA_CONSERVATIVE_RASTER_FALLBACK", L"1");
+    const bool drawn = render(f, triangle, true, 1, false, full, asked);
+    SetEnvironmentVariableW(L"LEONIDA_CONSERVATIVE_RASTER_FALLBACK", nullptr);
+    CHECK(drawn);
+    CHECK(normal == asked);
+    CHECK(std::count(asked.begin(), asked.end(), true) > 0);
+    return true;
+}
+
 bool owned_device_caps() {
     copycmp::Ptr<ID3D12Device> device;
     CHECK(SUCCEEDED(rt::d3d12::create_vulkan_device_standalone(IID_PPV_ARGS(&device.p))));
@@ -254,7 +273,9 @@ int main(int argc, char** argv) {
     if (vk.conservative_rasterization) properties.pNext = &conservative_properties;
     reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(vk.instance_proc(vk.instance, "vkGetPhysicalDeviceProperties2"))(
         vk.physical, &properties);
-    if (!vk.buffer_device_address || properties.properties.limits.maxPushConstantsSize < 144) {
+    const bool wide_push = properties.properties.limits.maxPushConstantsSize >= 144;
+    // Without conservative rasterization only the fallback is checked, which the layer's own 128-byte layouts serve.
+    if (!vk.buffer_device_address || (vk.conservative_rasterization && !wide_push)) {
         std::puts("SKIP: current graphics path needs bufferDeviceAddress and 144 push-constant bytes"); return 77;
     }
     const auto vs_program = d3d12test::fssm_program({0x43525653, 0xbf810000});
@@ -286,7 +307,12 @@ int main(int argc, char** argv) {
         conservative_properties.degenerateTrianglesRasterized == VK_TRUE);
     if (unsigned(options.ConservativeRasterizationTier) != expected_tier) return 1;
     if (options.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) {
-        std::puts("SKIP: Vulkan device does not meet conservative raster Tier 1 requirements"); return 77;
+        Fixture f;
+        if (!setup(f, ours.p, true, {vs_bytes.data(), vs_bytes.size()}, {ps_bytes.data(), ps_bytes.size()}) ||
+            !fallback_without_support(f)) return 1;
+        std::puts("fallback without support: refused by default, made and drawn as non-conservative when asked");
+        std::puts("SKIP: Vulkan device does not meet conservative raster Tier 1 requirements");
+        return vk.validation_errors() ? 1 : 77;
     }
     if (options.ConservativeRasterizationTier > D3D12_CONSERVATIVE_RASTERIZATION_TIER_2) return 1;
     if (!owned_device_caps()) return 1;

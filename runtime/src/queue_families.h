@@ -91,6 +91,36 @@ inline QueueFamilies sparse_capable_queue_families(std::span<const VkQueueFamily
     return chosen;
 }
 
+// LOCAL (geometry pages): a VkQueue for sparse binds that no D3D12 queue submits on, of a family without graphics: a
+// bind on a queue waits behind a submission held back on that queue, and binds on the graphics family were seen to.
+// A transfer-only family is preferred. `compute_count` and `copy_count` are the queues about to be asked of the compute
+// family and of a copy family of its own; where such a family has no queue left, one is taken back from them (never
+// their last). The device must be asked for `index` + 1 queues of `family`. family UINT32_MAX: there is none to have.
+struct SparseBindQueue {
+    std::uint32_t family = UINT32_MAX;
+    std::uint32_t index = 0;
+};
+
+inline SparseBindQueue pick_sparse_bind_queue(std::span<const VkQueueFamilyProperties> families,
+                                              const QueueFamilies& picked, std::uint32_t& compute_count,
+                                              std::uint32_t& copy_count) {
+    constexpr VkQueueFlags g = VK_QUEUE_GRAPHICS_BIT, c = VK_QUEUE_COMPUTE_BIT, s = VK_QUEUE_SPARSE_BINDING_BIT;
+    for (const VkQueueFlags excluded : {VkQueueFlags(g | c), g})
+        for (std::uint32_t i = 0; i < families.size(); ++i) {
+            const auto& f = families[i];
+            if (i == picked.direct || !(f.queueFlags & s) || (f.queueFlags & excluded) || !f.queueCount) continue;
+            const bool computes = i == picked.compute, copies = i == picked.copy && picked.copy != picked.compute;
+            const std::uint32_t used = (computes ? compute_count : 0) + (copies ? copy_count : 0);
+            if (used < f.queueCount) return {i, used};
+            std::uint32_t* const from = copies ? &copy_count : computes ? &compute_count : nullptr;
+            if (from && *from > 1) {
+                --*from;
+                return {i, used - 1};
+            }
+        }
+    return {};
+}
+
 // Which VkQueue a new D3D12 queue runs on. `pools` are its candidate VkQueues in order of preference (a COMPUTE or
 // COPY queue's own family first, then the graphics family); each entry counts the live D3D12 queues on that VkQueue.
 // An unused VkQueue comes first, in pool order, so a GPU with enough queues keeps one VkQueue per live D3D12 queue

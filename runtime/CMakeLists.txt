@@ -959,6 +959,15 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME dev_overlay COMMAND dev_overlay_test)
 
+  # LOCAL: the "compiling shaders" bar (src/shader_bar.h): when it shows, its text and drawing; no window or GPU.
+  add_executable(shader_bar_test test/shader_bar_test.cpp)
+  target_include_directories(shader_bar_test PRIVATE src)
+  target_link_libraries(shader_bar_test PRIVATE Threads::Threads)
+  if(WIN32)
+    target_link_libraries(shader_bar_test PRIVATE user32 gdi32)
+  endif()
+  add_test(NAME shader_bar COMMAND shader_bar_test)
+
   add_executable(pipeline_cache_file_test test/pipeline_cache_file_test.cpp)
   add_test(NAME pipeline_cache_file COMMAND pipeline_cache_file_test)
   # The pool that compiles a submission's pipelines (runtime/src/pipeline_workers.h): pure stdlib.
@@ -4238,6 +4247,13 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_title_va_shadow PROPERTIES ENVIRONMENT "LEONIDA_TEST_CONSOLE_SHADOW=1;LEONIDA_GEOMETRY_MB=0" SKIP_RETURN_CODE 77)
       add_test(NAME d3d12_geometry_views COMMAND d3d12_title_va_test)
       set_tests_properties(d3d12_geometry_views PROPERTIES ENVIRONMENT "LEONIDA_GEOMETRY_MB=16" SKIP_RETURN_CODE 77)
+      # LOCAL (geometry pages): a shader reads title memory through console V#s answered from shared sparse pages.
+      add_test(NAME d3d12_geometry_pages COMMAND d3d12_title_va_test --geometry-pages)
+      set_tests_properties(d3d12_geometry_pages PROPERTIES ENVIRONMENT "LEONIDA_GEOMETRY_MB=16;LEONIDA_GEOMETRY_PAGES=2"
+                                                           SKIP_RETURN_CODE 77)
+      add_test(NAME d3d12_geometry_pages_known COMMAND d3d12_title_va_test --geometry-pages)
+      set_tests_properties(d3d12_geometry_pages_known PROPERTIES
+                           ENVIRONMENT "LEONIDA_GEOMETRY_MB=16;LEONIDA_GEOMETRY_PAGES=1" SKIP_RETURN_CODE 77)
       set_tests_properties(d3d12_title_va PROPERTIES SKIP_RETURN_CODE 77)
       # Past LEONIDA_TITLE_WINDOWS_MB a view of the title's memory is never its raw VA (#1537): with no other backing it
       # is written zero-size, and a dispatch through it reads zeros.

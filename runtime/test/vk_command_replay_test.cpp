@@ -1262,6 +1262,38 @@ int part_j(vktest::Device& d) {
         for (std::uint32_t x = 0; x < width; ++x)
             expect_rgba("J self-copy", pixels, y * width + x, x < 2 ? (y ? green : red) : Rgba{});
     std::printf("J: disjoint same-subresource copies, overlapping copy rejected\n");
+
+    // A copy into a level a texture was made without (mip_drop) is left out; the copies around it in the list happen.
+    const VkImage short_image = d.image(format, width, height, 1, 0);
+    void* short_data = nullptr;
+    const VkBuffer short_readback = d.buffer(width * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &short_data);
+    EXPECT(short_image && short_readback);
+    constexpr ResourceId short_id = 42;
+    ResourceBinding short_binding = image_binding;
+    short_binding.image = short_image;
+    short_binding.mip_drop = 1;  // D3D12 subresource 0 is not kept; subresource 1 is the image
+    const auto resolve_short = [&](ResourceId id) -> const ResourceBinding* {
+        return id == short_id ? &short_binding : resolve(id);
+    };
+    tracker.track(short_id, short_binding, VK_IMAGE_LAYOUT_UNDEFINED);
+    const CopyLocation kept_level{short_id, false, 1, 0, 0, 0, 0, 0}, dropped_level{short_id, false, 0, 0, 0, 0, 0, 0};
+    CommandList mixed;
+    EXPECT(mixed.copy_texture({kept_level, 0, 0, 0, texture, false, {}}));
+    EXPECT(mixed.copy_texture({dropped_level, 2, 0, 0, texture, true, column}));  // would show at x=2 if made
+    EXPECT(mixed.barrier(TextureBarrier{y::copy, y::copy, a::copy_dest, a::copy_source,
+                                        l::common, l::copy_source, short_id, {1, 0, 0, 0, 0, 0}, 0}));
+    EXPECT(mixed.close());
+    EXPECT(d.run([&](VkCommandBuffer cb) {
+        if (replay(mixed, cb, resolve_short, vk, &tracker) != ReplayResult::success) return false;
+        d.read_back(cb, short_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, width, height, 1,
+                    short_readback, 0);
+        return true;
+    }));
+    const auto* short_pixels = static_cast<const std::uint8_t*>(short_data);
+    for (std::uint32_t y = 0; y < height; ++y)
+        for (std::uint32_t x = 0; x < width; ++x)
+            expect_rgba("J dropped level", short_pixels, y * width + x, x < 2 ? (y ? green : red) : Rgba{});
+    std::printf("J: copy into a dropped level left out, the rest of its list replayed\n");
     return 0;
 }
 

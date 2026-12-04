@@ -120,10 +120,10 @@ Backing backing(State& state, std::uint64_t base) {
     }
     std::uint64_t lo{}, hi{};
     if (state.geometry.cap()) {
-        std::uint64_t mapped{}, size{}, source{};
+        std::uint64_t mapped{}, size{}, source{}, readable{};
         bool populated{};
-        if (state.geometry.lookup(state.arena.address + base, mapped, size, &source, &populated))
-            return {populated ? "geometry" : "geometry-pending", source, mapped, size};
+        if (state.geometry.lookup(state.arena.address + base, mapped, size, &source, &populated, &readable))
+            return {populated ? "geometry" : "geometry-pending", source, mapped, readable};
     }
     if (aliases.title_memory(base, lo, hi)) return {"untranslated-title", base, 0, hi - base};
     const auto normalized = (base ^ (1ull << 47)) - (1ull << 47);

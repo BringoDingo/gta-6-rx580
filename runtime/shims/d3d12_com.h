@@ -103,6 +103,10 @@ struct VulkanDeviceInfo {
     std::uint32_t copy_family = UINT32_MAX;
     std::vector<VkQueue> compute_queues;
     std::vector<VkQueue> copy_queues;
+    // LOCAL (LEONIDA_GEOMETRY_PAGES=1): a queue with sparse binding that no D3D12 queue submits on, with
+    // sparseBinding, sparseResidencyBuffer and sparseResidencyAliased enabled and residencyNonResidentStrict reported.
+    // Null: geometry copies are not answered from shared pages.
+    VkQueue geometry_page_queue = VK_NULL_HANDLE;
     bool pipeline_creation_feedback = false;
     // Vulkan 1.3 pipelineCreationCacheControl, enabled: FAIL_ON_PIPELINE_COMPILE_REQUIRED asks a cache without a compile.
     // Implies core VkPipelineCreationFeedback, which then needs no extension.
@@ -658,6 +662,8 @@ inline constexpr UINT descriptor_size = 32;
 
 // ExecuteCommandLists returns void; this is what the last call on the queue did.
 leonida::ReplayResult last_execute_result(ID3D12CommandQueue* queue);
+// LOCAL (geometry pages): geometry views any device of this process has answered from shared pages, for a test.
+std::uint64_t geometry_page_views_for_test();
 
 // True when the current thread or process token has SeIncreaseBasePriorityPrivilege enabled (or the test override
 // forces it), which D3D12 requires for D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME.

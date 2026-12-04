@@ -96,6 +96,44 @@ void test_the_largest_run_on_this_gpu_is_read() {
     EXPECT(!plan.find(key(3)) && !plan.find(key(1)));
 }
 
+// merge_runs: every run on this GPU, a variant once, ordered by the median first use; the set-aside log is read too.
+void test_all_runs_merged() {
+    const auto at = [](int i, std::uint32_t first, std::uint32_t build) {
+        order::Record r = record('g', i, 0, build);
+        r.first_ms = first;
+        return r;
+    };
+    const std::string older = order::format_header() + session({at(1, 200, 10), at(2, 300, 40), at(1, 900, 10)});
+    const std::string newer = order::format_header() + session({at(3, 100, order::unknown_ms), at(2, 500, 20)}) +
+                              session({at(9, 1, 5)}, 0x9999) + session({at(2, 400, 30), at(4, 200, 5)});
+    prewarm::Options options;
+    options.merge_runs = true;
+    auto plan = prewarm::make_plan(older + newer, vendor, device_id, options);
+    EXPECT(plan.runs == 3 && plan.entries == 4 && plan.session_records == 7);
+    const auto rank = [&](int i) {
+        const auto* found = plan.find(key(i));
+        return found ? int((*found)[0].rank) : -1;
+    };
+    // 3 at 100; 1 and 4 at 200 (one run each, key order); 2 at the median of 300, 500, 400.
+    EXPECT(rank(3) == 0 && rank(1) == 1 && rank(4) == 2 && rank(2) == 3 && rank(9) == -1);
+    EXPECT(plan.budget_used_ms == 1000 + 10 + 5 + 30);  // unknown counts 1000; 2: the median of 40, 20, 30
+    EXPECT(plan.message.find("3 run(s) merged, 7 record(s)") != std::string::npos);
+
+    const auto dir = testfiles::temp_dir();
+    const auto path = dir / "leonida-merge-order.log";
+    std::filesystem::path prev = path;
+    prev += ".prev";
+    std::ofstream(path, std::ios::binary) << newer;
+    std::ofstream(prev, std::ios::binary) << older;
+    plan = prewarm::load_plan(path, vendor, device_id, options);
+    EXPECT(plan.runs == 3 && plan.entries == 4 && plan.bad_lines == 0);
+    EXPECT(prewarm::load_plan(path, vendor, device_id).runs == 1);  // without merge_runs: one run of the log alone
+    std::filesystem::remove(prev);
+    plan = prewarm::load_plan(path, vendor, device_id, options);
+    EXPECT(plan.runs == 2 && plan.entries == 3);
+    std::filesystem::remove(path);
+}
+
 void test_the_budget_is_respected() {
     const std::string text = session({record('g', 0, 0, 400), record('g', 1, 0, 400), record('g', 2, 0, 300),
                                       record('g', 3, 0, order::unknown_ms), record('g', 4, 0, 100)});
@@ -293,6 +331,7 @@ void test_a_demanded_build_overtakes_the_prewarms() {
 int main() {
     test_order_is_kept();
     test_the_largest_run_on_this_gpu_is_read();
+    test_all_runs_merged();
     test_the_budget_is_respected();
     test_a_missing_or_garbled_log_is_ignored_with_a_message();
     test_prewarms_build_in_recorded_order();

@@ -1601,6 +1601,124 @@ int check_window_orphans(Context& c) {
 
 // Four 4 MiB slabs fill the 16 MiB fixture budget. A final 1 MiB view still fits
 // immediately after the 3 MiB view in the second slab.
+// LOCAL (geometry pages): console V#s over title memory (a mapped view, as the title's own is) that overlap each other
+// and cross a 64 KiB page boundary, read by a shader through the console heap; then the title writes under them and the
+// next submission reads the new words. Run with LEONIDA_GEOMETRY_MB, with LEONIDA_GEOMETRY_PAGES=2, 1 or without it.
+int check_geometry_pages(Context& c) {
+    constexpr DWORD title_bytes = 4 * 65536;
+    constexpr std::uint32_t offsets[4] = {0x1000, 0x1010, 0x1FFF8, 0x30004};
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, title_bytes, nullptr);
+    EXPECT(section);
+    auto* title = static_cast<std::uint32_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0));
+    EXPECT(title);
+    const auto va = reinterpret_cast<std::uint64_t>(title);
+    EXPECT(va >= c.arena);
+    auto& aliases = leonida::title_va_aliases();
+    aliases.add_title_memory(va, title_bytes);
+    for (UINT i = 0; i < title_bytes / 4; ++i) title[i] = 0x10000000u + i;
+
+    D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
+                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    constexpr UINT64 heap_bytes = 65536;
+    desc.NumDescriptors = UINT(heap_bytes / 32);
+    void* heap_memory = VirtualAlloc(nullptr, heap_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    EXPECT(heap_memory);
+    struct {
+        D3D12_DESCRIPTOR_HEAP_DESC desc;
+        UINT64 address, size;
+    } console{desc, reinterpret_cast<UINT64>(heap_memory), heap_bytes};
+    Ref<ID3D12DescriptorHeap> heap;
+    EXPECT(SUCCEEDED(c.device->CreateDescriptorHeap(&console.desc, IID_PPV_ARGS(&heap.p))));
+    const std::uint64_t cpu = reinterpret_cast<XboxHeapHandleFn>(slot(heap.p, 9))(heap.p);
+    const std::uint64_t gpu = reinterpret_cast<XboxHeapHandleFn>(slot(heap.p, 10))(heap.p);
+    EXPECT(cpu == console.address);
+    const UINT inc = c.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    for (UINT k = 0; k < 4; ++k) {
+        leonida::gfx10::Buffer b{};
+        b.address = va + offsets[k];
+        b.num_records = kBytes;
+        b.format = leonida::gfx10::format_from_vulkan(VK_FORMAT_R32_UINT);
+        b.oob_select = leonida::gfx10::OobSelect::raw;
+        const auto words = leonida::gfx10::encode(b);
+        std::memcpy(reinterpret_cast<void*>(cpu + k * inc), words.data(), sizeof(words));
+    }
+
+    const D3D12_HEAP_PROPERTIES default_heap{D3D12_HEAP_TYPE_DEFAULT}, readback_heap{D3D12_HEAP_TYPE_READBACK};
+    const auto uav = buffer_desc(kBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const auto readback_desc = buffer_desc(4 * kBytes);
+    const char* paging = std::getenv("LEONIDA_GEOMETRY_PAGES");
+    const int level = !paging || !*paging || *paging == '0' ? 0 : *paging == '2' ? 2 : 1;
+    const std::uint64_t page_views_before = rt::d3d12::geometry_page_views_for_test();
+    Ref<ID3D12CommandAllocator> allocator[2];
+    for (int round = 0; round < 2; ++round) {
+        Ref<ID3D12Resource> out[4], readback;
+        for (auto& o : out)
+            EXPECT(SUCCEEDED(c.device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &uav,
+                                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                               IID_PPV_ARGS(&o.p))));
+        EXPECT(SUCCEEDED(c.device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
+                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                           IID_PPV_ARGS(&readback.p))));
+        Ref<ID3D12GraphicsCommandList> list;
+        EXPECT(SUCCEEDED(c.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          IID_PPV_ARGS(&allocator[round].p))));
+        EXPECT(SUCCEEDED(c.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator[round].p, c.pso,
+                                                     IID_PPV_ARGS(&list.p))));
+        ID3D12DescriptorHeap* heaps[] = {heap.p};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(c.root);
+        for (UINT k = 0; k < 4; ++k) {
+            list->SetComputeRoot32BitConstant(0, k, 0);
+            list->SetComputeRoot32BitConstant(0, 0xFFFFFFFCu, 1);  // four words through the heap slot, repeated
+            list->SetComputeRootUnorderedAccessView(1, out[k]->GetGPUVirtualAddress());
+            list->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{gpu});
+            list->Dispatch(1, 1, 1);
+        }
+        for (UINT k = 0; k < 4; ++k) {
+            D3D12_RESOURCE_BARRIER to_copy{};
+            to_copy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            to_copy.Transition.pResource = out[k].p;
+            to_copy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list->ResourceBarrier(1, &to_copy);
+            list->CopyBufferRegion(readback.p, k * kBytes, out[k].p, 0, kBytes);
+        }
+        EXPECT(list->Close() == S_OK);
+        ID3D12CommandList* lists[] = {list.p};
+        c.queue->ExecuteCommandLists(1, lists);
+        EXPECT(rt::d3d12::last_execute_result(c.queue) == leonida::ReplayResult::success);
+        EXPECT(SUCCEEDED(c.queue->Signal(c.fence, ++c.fence_value)));
+        EXPECT(SUCCEEDED(c.fence->SetEventOnCompletion(c.fence_value, nullptr)));
+        void* mapped = nullptr;
+        EXPECT(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+        const auto* got = static_cast<const std::uint32_t*>(mapped);
+        UINT good[4] = {};
+        for (UINT k = 0; k < 4; ++k)
+            for (UINT i = 0; i < kElements; ++i) good[k] += got[k * kElements + i] == title[offsets[k] / 4 + i % 4];
+        readback->Unmap(0, nullptr);
+        std::printf("geometry pages, submission %d: words read right through the four V#s: %u %u %u %u of %u\n",
+                    round + 1, good[0], good[1], good[2], good[3], kElements);
+        for (UINT k = 0; k < 4; ++k) EXPECT(good[k] == kElements);
+        // The title writes under every view; the next submission must read the new words.
+        if (!round)
+            for (UINT k = 0; k < 4; ++k)
+                for (UINT i = 0; i < 4; ++i) title[offsets[k] / 4 + i] = 0x20000000u + k * 16 + i;
+    }
+    // The words alone would also be right from a copy of each view's own: with pages on, they must have been the pages'.
+    const std::uint64_t page_views = rt::d3d12::geometry_page_views_for_test() - page_views_before;
+    std::printf("geometry pages: %llu views answered from pages (LEONIDA_GEOMETRY_PAGES level %d)\n",
+                static_cast<unsigned long long>(page_views), level);
+    // A console V# does not say whether it is written: level 2 pages it, level 1 gives it a copy of its own.
+    EXPECT(level == 2 ? page_views >= 4 : page_views == 0);
+    heap.reset();
+    aliases.remove_title_memory(va);
+    UnmapViewOfFile(title);
+    CloseHandle(section);
+    VirtualFree(heap_memory, 0, MEM_RELEASE);
+    return 0;
+}
+
 int check_geometry_slab_tails(Context& c) {
     constexpr std::uint64_t mib = 1ull << 20;
     constexpr std::array<unsigned, 5> sizes{3, 3, 4, 4, 1};
@@ -1835,6 +1953,8 @@ int main(int argc, char** argv) {
     const bool placed_write_back = argc == 2 && std::strcmp(argv[1], "--placed-writeback") == 0;
     const bool window_write_back_ranges = argc == 2 && std::strcmp(argv[1], "--window-writeback-ranges") == 0;
     const bool keep_refill = argc == 2 && std::strcmp(argv[1], "--shadow-keep-refill") == 0;
+    // LOCAL (geometry pages): only check_geometry_pages (with LEONIDA_GEOMETRY_MB; _PAGES=2, 1 or not).
+    const bool pages_only = argc == 2 && std::strcmp(argv[1], "--geometry-pages") == 0;
     if (window_cap) {
         const char* cap = std::getenv("LEONIDA_TITLE_WINDOWS_MB");
         if (!cap || std::strcmp(cap, "0")) {
@@ -1845,12 +1965,18 @@ int main(int argc, char** argv) {
     const char* setting = std::getenv("LEONIDA_GEOMETRY_MB");
     const bool geometry = setting && std::atoi(setting) > 0;
     vktest::Device d;
+    const char* paged = std::getenv("LEONIDA_GEOMETRY_PAGES");  // LOCAL (geometry pages)
+    d.request_page_queue = geometry && paged && *paged && *paged != '0';
     const auto device_status = d.initialize();
     if (device_status == vktest::DeviceStatus::unavailable) {
         std::fprintf(stderr, "SKIP: no usable Vulkan 1.3 device\n");
         return 77;
     }
     EXPECT(device_status == vktest::DeviceStatus::ready);
+    if (d.request_page_queue && !d.page_queue) {
+        std::fprintf(stderr, "SKIP: no sparse buffers or no queue to bind them on\n");
+        return 77;
+    }
 
     std::vector<std::uint8_t> fssm = {'F', 'S', 'S', 'M'};
     put32(fssm, 6000);
@@ -1881,6 +2007,7 @@ int main(int argc, char** argv) {
         info.queue_family = d.family;
         info.buffer_device_address = true;
         if (geometry) info.host_pointer_alignment = d.host_pointer_alignment;
+        info.geometry_page_queue = d.page_queue;
         info.subgroup = d.subgroup;
         info.shader_dir = library.string();
         // Keep another compatibility device alive over the same physical GPU. Each owns its own arena.
@@ -2007,6 +2134,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::printf("title window orphans: no window overlapped another; the one nothing reached was retired\n");
+            return 0;
+        }
+        if (pages_only) {
+            if (check_geometry_pages(c)) return 1;
+            if (d.validation_errors()) {
+                std::fprintf(stderr, "%u validation errors\n", d.validation_errors());
+                return 1;
+            }
+            std::printf("geometry pages: the shader read the title's bytes\n");
             return 0;
         }
         if (geometry && check_declined_imports(c)) return 1;

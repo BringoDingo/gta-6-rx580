@@ -27,6 +27,7 @@
 #include "vulkan_scratch.h"
 #include "vulkan_replay.h"
 #include "queue_families.h"
+#include "geometry_page_bind.h"
 #include "resource_tiling.h"
 #include "pipeline_profile.h"
 #include "submit_phases.h"
@@ -1314,6 +1315,10 @@ public:
         progress_watch_ = {};  // stop before queues, timelines or diagnostic state go away
         gpu_labels_.stop(device_);
         fence_dispatcher_.reset();
+        if (page_queue_) {
+            if (!is_device_lost()) vk.vkQueueWaitIdle(page_queue_);
+            vk.vkDestroySemaphore(device_, page_semaphore_, nullptr);
+        }
         deletion_queue_.drain(UINT64_MAX, device_, vk);
         for (const auto& [key, framebuffer] : resolve_framebuffers_)
             vk.vkDestroyFramebuffer(device_, framebuffer, nullptr);
@@ -1841,6 +1846,77 @@ public:
     // `prepare` is called at the start of the command buffer of every ExecuteCommandLists, before the lists are
     // written: the device brings the bindless set 0 of the translated shaders up to date there (vulkan_bindless.h)
     // and records what the set needs first. When it fails, nothing of that call is executed.
+
+    // LOCAL (geometry pages): `queue` binds the page runs that `take` appends, before the next submission, which waits
+    // for them (VulkanQueue::submit). It is no D3D12 queue's: a bind waits behind what is held back on its queue.
+    // `failed` is called under the submit lock and takes no lock a resolve holds. False when it cannot be set up.
+    bool configure_page_binds(VkQueue queue, std::function<void(std::vector<GeometryPageBind>&)> take,
+                              std::function<void()> failed) {
+        if (!queue || !take || !vk.vkQueueBindSparse) return false;
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        const VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        if (vk.vkCreateSemaphore(device_, &create, nullptr, &page_semaphore_) != VK_SUCCESS) return false;
+        page_queue_ = queue;
+        take_page_binds_ = std::move(take);
+        page_bind_failed_ = std::move(failed);
+        return true;
+    }
+    bool binds_geometry_pages() const { return page_queue_ != VK_NULL_HANDLE; }
+    VkSemaphore page_semaphore() const { return page_semaphore_; }
+    // Binds the runs listed since the last call, after the binds before them; with the submit lock held. Returns the
+    // value of page_semaphore() a submission that may read pages waits for (0: nothing was ever bound). A refused bind
+    // is kept and made again with the next call; its pages read zero until then.
+    std::uint64_t bind_pages_locked() {
+        if (!page_queue_) return 0;
+        take_page_binds_(page_binds_);
+        if (page_binds_.empty() || is_device_lost()) return page_bound_value_;
+        std::stable_sort(page_binds_.begin(), page_binds_.end(), [](const GeometryPageBind& a, const GeometryPageBind& b) {
+            return std::less<VkBuffer>{}(a.buffer, b.buffer);
+        });
+        std::vector<VkSparseMemoryBind> binds;
+        binds.reserve(page_binds_.size());
+        for (const auto& p : page_binds_) binds.push_back({p.offset, p.bytes, p.memory, p.memory_offset, 0});
+        std::vector<VkSparseBufferMemoryBindInfo> buffers;
+        for (std::size_t i = 0, first = 0; i < page_binds_.size(); ++i)
+            if (i + 1 == page_binds_.size() || page_binds_[i + 1].buffer != page_binds_[i].buffer) {
+                buffers.push_back({page_binds_[i].buffer, std::uint32_t(i + 1 - first), binds.data() + first});
+                first = i + 1;
+            }
+        const std::uint64_t value = page_bound_value_ + 1;
+        VkTimelineSemaphoreSubmitInfo tickets{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        tickets.waitSemaphoreValueCount = page_bound_value_ ? 1 : 0;
+        tickets.pWaitSemaphoreValues = &page_bound_value_;
+        tickets.signalSemaphoreValueCount = 1;
+        tickets.pSignalSemaphoreValues = &value;
+        VkBindSparseInfo info{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &tickets};
+        info.waitSemaphoreCount = tickets.waitSemaphoreValueCount;
+        info.pWaitSemaphores = &page_semaphore_;
+        info.bufferBindCount = std::uint32_t(buffers.size());
+        info.pBufferBinds = buffers.data();
+        info.signalSemaphoreCount = 1;
+        info.pSignalSemaphores = &page_semaphore_;
+        VkResult bound;
+        {
+            const SubmitMutex::SubmitTurn turn(submit_mutex_);  // a queue operation: the compile gate
+            bound = vk.vkQueueBindSparse(page_queue_, 1, &info, VK_NULL_HANDLE);
+        }
+        const VkResult result = observe_result(bound, "vkQueueBindSparse (geometry pages)");
+        if (result != VK_SUCCESS) {
+            if (result == VK_ERROR_DEVICE_LOST) {
+                mark_device_lost();
+            } else {
+                if (page_bind_failed_) page_bind_failed_();
+                if (const std::uint64_t n = ++page_bind_failures_; n <= 4 || !(n & (n - 1)))
+                    std::fprintf(stderr, "[rt] d3d12: binding %zu runs of geometry pages failed (%d), %llu so far\n",
+                                 page_binds_.size(), int(result), static_cast<unsigned long long>(n));
+            }
+            return page_bound_value_;
+        }
+        page_binds_.clear();
+        return page_bound_value_ = value;
+    }
+
     void set_transfer_only_family(std::uint32_t family) { transfer_only_family_ = family; }
     void set_graphics_family(std::uint32_t family) { graphics_family_ = family; }
     void set_compute_copy_aspects(std::function<VkImageAspectFlags(VkFormat)> check) {
@@ -2417,6 +2493,13 @@ private:
     bool bindless_upload_pending_ = false;  // tracker_mutex_
     // The last submission that carried a new generation's table upload (its queue's progress semaphore and value), and
     // a counter that says which one: every other queue's next submission waits for it (storage_mutex_).
+    // LOCAL (geometry pages, configure_page_binds): all but the queue and the semaphore handle under submit_mutex_.
+    VkQueue page_queue_ = VK_NULL_HANDLE;
+    VkSemaphore page_semaphore_ = VK_NULL_HANDLE;
+    std::uint64_t page_bound_value_ = 0, page_bind_failures_ = 0;
+    std::vector<GeometryPageBind> page_binds_;
+    std::function<void(std::vector<GeometryPageBind>&)> take_page_binds_;
+    std::function<void()> page_bind_failed_;
     VkSemaphore bindless_upload_semaphore_ = VK_NULL_HANDLE;
     std::uint64_t bindless_upload_value_ = 0;
     std::uint64_t bindless_upload_version_ = 0;
@@ -4469,9 +4552,24 @@ private:
             semaphores = sparse_waits;
             values = sparse_values;
         }
-        const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);        VkResult res = VK_SUCCESS;
+        std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkResult res = VK_SUCCESS;
         {
             std::lock_guard lock(context_.submit_mutex());
+            // LOCAL (geometry pages): what the title's views asked for since the last submission is bound first, and
+            // this queue waits once for each new bind before its commands read the pages.
+            const std::uint64_t pages = context_.bind_pages_locked();
+            if (pages > pages_seen_) {
+                if (!last_sparse_) {
+                    sparse_waits.assign(semaphores.begin(), semaphores.end());
+                    sparse_values.assign(values.begin(), values.end());
+                }
+                sparse_waits.push_back(context_.page_semaphore());
+                sparse_values.push_back(pages);
+                semaphores = sparse_waits;
+                values = sparse_values;
+                stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            }
             VkSemaphore signals[2]{progress_, VK_NULL_HANDLE};
             std::uint64_t signal_values[2]{ticket, 0};
             std::uint32_t signal_count = 1;
@@ -4530,6 +4628,7 @@ private:
             context_.gpu_labels_.submitted(command_buffer, res == VK_SUCCESS);
             if (ring) ring->end_submit(ring_at, diagnostic_ms() - submit_start, res);
             if (res == VK_SUCCESS) {
+                pages_seen_ = (std::max)(pages_seen_, pages);
                 context_.record_submit_locked(progress_, ticket);
                 if (signals_fence) context_.holds().signaled(fence, value);
             }
@@ -4568,6 +4667,7 @@ private:
     std::uint64_t storage_init_seen_ = 0;  // the storage_init_version_ this queue has waited for
     std::uint64_t bindless_upload_seen_ = 0;  // the bindless_upload_version_ this queue has waited for
     std::uint64_t prelude_seen_ = 0;  // the prelude_version_ this queue has waited for (or recorded)
+    std::uint64_t pages_seen_ = 0;    // the geometry page bind this queue has waited for (page_semaphore())
     std::uint64_t last_sparse_ = 0;
     std::deque<PendingBindings> pending_bindings_;
     std::vector<VkSemaphore> waits_;

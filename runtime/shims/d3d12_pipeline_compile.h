@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../src/async_pipeline_size.h"
+#include "../src/dev_status.h"
 #include "../src/vulkan_device_fault.h"
 #include "../src/vulkan_replay.h"
 #include <windows.h>
@@ -422,6 +423,7 @@ public:
         }
         jobs_.emplace(priority, Job{owner, device, std::move(work), graphics, large});
         ++stats_.submitted;
+        leonida::dev_status::queue_reader().store(&PipelineCompiler::instance_queue_counts, std::memory_order_release);
         wake_.notify_all();
         return true;
     }
@@ -535,6 +537,21 @@ public:
         std::lock_guard lock(mutex_);
         return stats_;
     }
+    // For the shader bar (src/shader_bar.h): what is queued or running, the checkpoint (SIZE_MAX) left out.
+    leonida::dev_status::QueueCounts queue_counts() {
+        std::lock_guard lock(mutex_);
+        leonida::dev_status::QueueCounts counts;
+        counts.waiting = jobs_.size() - jobs_.count(SIZE_MAX);
+        counts.needed = jobs_.count(0);
+        for (const Running& r : running_) {
+            if (r.finished || r.checkpoint) continue;
+            ++counts.waiting;
+            counts.needed += !r.speculative;
+        }
+        counts.finished = stats_.completed;
+        return counts;
+    }
+    static leonida::dev_status::QueueCounts instance_queue_counts() { return instance().queue_counts(); }
     bool worker_running() {
         std::lock_guard lock(mutex_);
         return graphics_worker_.joinable() ||
@@ -575,6 +592,7 @@ private:
         bool speculative = false;     // a warm-up: one at a time
         std::function<void()> after;  // after_running
         bool finished = false;        // the job returned; `after` may be running
+        bool checkpoint = false;      // the cache checkpoint, not a pipeline build (queue_counts)
     };
 
     template<class Match> void drop_locked(std::vector<Job>& dropped, const Match& match) {
@@ -657,9 +675,11 @@ private:
             if (generation_ != generation) return;
             auto first = next_locked(graphics_only);
             const bool speculative = first->first != 0;
+            const bool checkpoint = first->first == SIZE_MAX;
             Job job = std::move(first->second);
             jobs_.erase(first);
             running_.push_back({job.owner, job.device, me, job.large || speculative, job.large, speculative});
+            running_.back().checkpoint = checkpoint;
             stats_.most_running = (std::max)(stats_.most_running, running_.size());
             const auto probe = probe_;
             lock.unlock();

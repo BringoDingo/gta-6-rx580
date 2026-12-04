@@ -466,6 +466,31 @@ void test_a_finished_job_wakes_the_idle_workers() {
     pool.release();
 }
 
+// The counts the shader bar reads (src/shader_bar.h): builds queued or running, how many of them a draw or dispatch
+// asked for, jobs run; the cache checkpoint is no build.
+void test_queue_counts() {
+    auto& pool = make_pool(1, 1);
+    Log log;
+    Gate hold, checkpoint;
+    Owners owner;
+    EXPECT(pool.queue_counts().waiting == 0 && pool.queue_counts().finished == 0);
+    submit(pool, log, &hold, owner[0], "demand running", 0);
+    EXPECT(log.wait_started(1));
+    submit(pool, log, nullptr, owner[1], "demand queued", 0);
+    submit(pool, log, nullptr, owner[2], "warm-up queued", 100);
+    submit(pool, log, &checkpoint, device, "checkpoint", SIZE_MAX);
+    auto counts = pool.queue_counts();
+    EXPECT(counts.waiting == 3 && counts.needed == 2 && counts.finished == 0);
+    hold.release();
+    EXPECT(log.wait_started(4));  // the checkpoint last, and held
+    counts = pool.queue_counts();
+    EXPECT(counts.waiting == 0 && counts.needed == 0 && counts.finished == 3);
+    checkpoint.release();
+    pool.wait_idle();
+    EXPECT(pool.queue_counts().finished == 4);
+    pool.release();
+}
+
 void test_release_with_jobs_running_and_queued() {
     auto& pool = make_pool(3, 2);
     Log log;
@@ -565,6 +590,7 @@ int main() {
     test_a_checkpoint_sees_a_demand_that_started_during_it();
     test_one_job_of_a_pso_at_a_time();
     test_a_finished_job_wakes_the_idle_workers();
+    test_queue_counts();
     test_release_with_jobs_running_and_queued();
     test_cancel_waits_for_a_devices_running_jobs();
     test_stop_for_exit_does_not_wait_past_its_limit();

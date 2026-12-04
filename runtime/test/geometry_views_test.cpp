@@ -19,18 +19,30 @@
 //      (forget_copy); its destroyed block leaves the lock-free block list and is reported to the device;
 //  14. LEONIDA_GEOMETRY_HOST picks a system-memory type (write-back for 1, write-combined for 2), never the BAR;
 //  15. a retired view is copied once more from its pages when they are readable, not when they are not;
-//  16. a full release queue joins touching ranges before it collapses to one covering range.
+//  16. a full release queue joins touching ranges before it collapses to one covering range;
+//  17. a view larger than LEONIDA_GEOMETRY_VIEW_MB (256 MiB by default) gets no copy and takes no budget;
+//  18. with sharing on (LEONIDA_GEOMETRY_SHARE=1), a request wholly inside a copy, at a 16-byte step from its start, is
+//      answered inside it where the caller allows, takes no budget (even when it is full), sees the copy's refreshes,
+//      and goes with the copy when that is retired, as do the aliases made through it. Duplication is counted either way;
+//  19. with pages on (LEONIDA_GEOMETRY_PAGES=1), on a device that binds them: views the GPU reads share one slot per
+//      64 KiB title page however they overlap, a written page is copied once, a fake GPU that sees only what was bound
+//      reads the title's bytes at every view's address (across a 1 GiB window boundary too), and views the GPU writes,
+//      unaligned ones, ones past the budget or without a window are told apart and copied as before;
+//  20. the queue picked to bind them.
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include <map>
 #include <memory>
 #include <vector>
 
 #include "../shims/d3d12_geometry_views.h"
+#include "../src/queue_families.h"
 #include "../src/title_va_alias.h"
 #include "../src/title_texture_memory.h"
 
@@ -53,10 +65,19 @@ int g_total_allocs = 0;
 struct FakeBuffer {
     VkDeviceSize size = 0;
     void* memory = nullptr;
+    VkDeviceAddress sparse = 0;  // a sparse buffer's address: it has no memory of its own
 };
+std::uint64_t g_next_sparse = 1ull << 44;
+bool g_refuse_sparse = false;
 VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*,
                                              VkBuffer* out) {
+    const bool sparse = (info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0;
+    if (sparse && g_refuse_sparse) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     auto* b = new FakeBuffer{info->size};
+    if (sparse) {
+        b->sparse = g_next_sparse;
+        g_next_sparse += 1ull << 32;
+    }
     ++g_live_buffers;
     *out = reinterpret_cast<VkBuffer>(b);
     return VK_SUCCESS;
@@ -78,7 +99,8 @@ VKAPI_ATTR VkResult VKAPI_CALL map(VkDevice, VkDeviceMemory memory, VkDeviceSize
 }
 VKAPI_ATTR void VKAPI_CALL unmap(VkDevice, VkDeviceMemory) {}
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL address(VkDevice, const VkBufferDeviceAddressInfo* info) {
-    return VkDeviceAddress(reinterpret_cast<std::uintptr_t>(reinterpret_cast<FakeBuffer*>(info->buffer)->memory));
+    const auto* b = reinterpret_cast<FakeBuffer*>(info->buffer);
+    return b->sparse ? b->sparse : VkDeviceAddress(reinterpret_cast<std::uintptr_t>(b->memory));
 }
 VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
     --g_live_buffers;
@@ -124,6 +146,43 @@ struct FakeDevice {
     }
 };
 
+// A device that can bind geometry pages.
+struct PageDevice : FakeDevice {
+    bool geometry_pages_supported() const { return true; }
+};
+
+// What a GPU sees of the page windows: only the pages bound so far, as the runtime listed them; zero elsewhere.
+struct PageGpu {
+    static constexpr std::uint64_t kPage = 65536;
+    std::map<std::uint64_t, const std::uint8_t*> table;  // by device address
+    std::size_t runs = 0;
+    bool well_formed = true;
+    std::size_t take(rt::d3d12::GeometryViews& views) {
+        std::vector<leonida::GeometryPageBind> binds;
+        views.take_page_binds(binds);
+        for (const auto& r : binds) {
+            const auto* b = reinterpret_cast<const FakeBuffer*>(r.buffer);
+            well_formed &= b->sparse && r.bytes && !(r.offset % kPage) && !(r.bytes % kPage) &&
+                           !(r.memory_offset % kPage) && r.offset + r.bytes <= b->size;
+            for (std::uint64_t at = 0; at < r.bytes; at += kPage) {
+                const auto* memory = reinterpret_cast<const std::uint8_t*>(r.memory) + r.memory_offset + at;
+                well_formed &= table.emplace(b->sparse + r.offset + at, memory).second;  // never bound twice
+            }
+        }
+        runs += binds.size();
+        return binds.size();
+    }
+    std::uint8_t read(std::uint64_t va) const {
+        const auto it = table.find(va & ~(kPage - 1));
+        return it == table.end() ? 0 : it->second[va % kPage];
+    }
+    bool equals(std::uint64_t va, const std::uint8_t* expect, std::size_t size) const {
+        for (std::size_t i = 0; i < size; ++i)
+            if (read(va + i) != expect[i]) return false;
+        return true;
+    }
+};
+
 // What the views copy, through the same readability check the device makes.
 std::vector<std::size_t> g_copies;
 rt::d3d12::GeometryCopy copy(std::uint8_t* to, const std::uint8_t* from, std::size_t size) {
@@ -143,6 +202,8 @@ void title_write(std::uintptr_t at, std::uint8_t value) {
 
 int main() {
     _putenv_s("LEONIDA_GEOMETRY_MB", "64");
+    _putenv_s("LEONIDA_GEOMETRY_SHARE", "");  // off but where test 18 turns it on
+    _putenv_s("LEONIDA_GEOMETRY_PAGES", "");  // off but where test 19 turns it on
     constexpr std::size_t kTile = 65536, kView = 16 * kTile;
     auto* title = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!title) return 1;
@@ -477,12 +538,12 @@ int main() {
         auto& fly = *fly_owner;
         const auto named_blocks = [&] {
             std::size_t n = 0;
-            fly.pool().for_each_block([&](VkDeviceAddress address, VkDeviceSize) { n += address != 0; });
+            fly.for_each_block([&](VkDeviceAddress address, VkDeviceSize) { n += address != 0; });
             return n;
         };
         const std::uint64_t va_f = fly.resolve(device, flybase, kView, copy);
         check(va_f != 0 && fly.live_views() == 1 && named_blocks() == 1, "a view in its own block, published");
-        const std::uint64_t layout = fly.pool().layout_generation();
+        const std::uint64_t layout = fly.layout_generation();
         const int gone = g_gone_blocks;
 
         std::uint64_t submitted = 7;  // completed == submitted below: the GPU is idle
@@ -532,7 +593,7 @@ int main() {
               "freed once that ticket completed; a replay begun after the retirement does not hold it");
         fly.execute_end(later, [&] { return submitted; });
 
-        check(named_blocks() == 0 && fly.pool().layout_generation() != layout && g_gone_blocks == gone + 1 &&
+        check(named_blocks() == 0 && fly.layout_generation() != layout && g_gone_blocks == gone + 1 &&
                   g_live_buffers == 0,
               "the destroyed block leaves the lock-free block list and the device is told");
         fly.release(device);
@@ -640,6 +701,359 @@ int main() {
               "65536 touching ranges become one, and a range apart from them stays apart");
         coalesce.release(device);
         VirtualFree(host_title, 0, MEM_RELEASE);
+    }
+
+    // 17. A heap slot that holds other data can read as a buffer of gigabytes: it must not take the budget.
+    {
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return 1;
+        const auto at = reinterpret_cast<std::uintptr_t>(page);
+        rt::d3d12::GeometryViews roomy(std::uint64_t{2} << 30);
+        constexpr std::size_t junk = std::size_t{300} << 20;
+        check(roomy.resolve(device, at, junk, copy) == 0 && roomy.oversize_refusals() == 1 && roomy.bytes() == 0 &&
+                  roomy.cap_refusals() == 0,
+              "a 300 MiB view is refused by the single-view limit and takes none of a 2 GiB budget");
+        std::uint64_t answer = 1;
+        check(roomy.answered(at, junk, answer) && answer == 0 && roomy.oversize_refusals() == 1,
+              "the refusal stands without being counted again");
+        check(roomy.resolve(device, at, kView, copy) != 0 && roomy.bytes() == kView,
+              "a view of ordinary size is still copied");
+        roomy.release(device);
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    // 18. Requests answered inside a larger copy.
+    {
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return 1;
+        for (std::size_t i = 0; i < 2 * kView; ++i) page[i] = std::uint8_t(i * 31 + 5);
+        const auto at = reinterpret_cast<std::uintptr_t>(page);
+        constexpr std::size_t a = 3 * kTile + 32, a_size = 1000, b = 5 * kTile, b_size = 4096;
+
+        rt::d3d12::GeometryViews sharing(4 * kView);
+        sharing.set_sharing(true);
+        const std::uint64_t whole = sharing.resolve(device, at, kView, copy);
+        g_copies.clear();
+        const std::uint64_t in_a = sharing.resolve(device, at + a, a_size, copy, true);
+        check(whole && in_a == whole + a && g_copies.empty() && sharing.bytes() == kView && sharing.live_views() == 1,
+              "a request inside a copy is answered inside it, copying nothing and taking no budget");
+        std::uint64_t answer = 0, host = 0, left = 0, source = 0;
+        check(sharing.resolve(device, at + a, a_size, copy, true) == in_a && sharing.answered(at + a, a_size, answer) &&
+                  answer == in_a && sharing.find(at + a, a_size) == in_a && sharing.duplication().share_answers == 1,
+              "the shared answer stands, and is made once");
+        check(sharing.lookup(device.arena.address + in_a, host, left, &source) && source == at + a && left == kView - a &&
+                  !std::memcmp(reinterpret_cast<const void*>(host), page + a, a_size),
+              "its address leads to the title's bytes");
+
+        const std::uint64_t odd = sharing.resolve(device, at + 8, 100, copy, true);
+        const std::uint64_t over = sharing.resolve(device, at + kView - 64, 128, copy, true);
+        check(odd && odd != whole + 8 && over && over != whole + kView - 64 && sharing.live_views() == 3 &&
+                  sharing.duplication().held_bytes == 100 + 64 && sharing.duplication().inside_copies == 0,
+              "a request at an odd step, or only partly inside, is copied; the bytes held twice are counted");
+        const std::uint64_t own = sharing.resolve(device, at + 64, 256, copy);
+        check(own && own != whole + 64 && sharing.duplication().inside_copies == 1 &&
+                  sharing.duplication().inside_bytes == 256,
+              "a caller that does not allow it gets a copy of its own");
+
+        const std::uint64_t in_b = sharing.resolve(device, at + b, b_size, copy, true);
+        title_write(at + b + 7, 0x99);
+        sharing.refresh(copy);
+        check(in_b == whole + b && sharing.lookup(device.arena.address + in_b, host, left) &&
+                  reinterpret_cast<const std::uint8_t*>(host)[7] == 0x99,
+              "a write by the title is seen through the shared address");
+
+        const std::uint64_t own_a = sharing.resolve(device, at + a, a_size, copy);
+        check(own_a && own_a != in_a && sharing.resolve(device, at + a, a_size, copy, true) == own_a &&
+                  sharing.duplication().live_shares == 1,
+              "a shared request asked for without sharing gets its own copy, which then answers for it");
+
+        leonida::TitleVaAliases aliases;
+        aliases.add(at + b, b_size, in_b);
+        check(aliases.shader_va(at + b + 16, 16) == in_b + 16, "an alias made through a shared answer");
+        std::vector<std::pair<std::uintptr_t, VkDeviceSize>> told;
+        const std::size_t retired = sharing.retire_range(
+            at + 12 * kTile, at + 12 * kTile + 16, 1, [&](std::uintptr_t src, std::size_t size, VkDeviceSize v) {
+                told.emplace_back(src, v);
+                aliases.remove(src, v);
+                aliases.forget_copy(src, size, v);
+            });
+        const auto heard = [&](std::uintptr_t src, VkDeviceSize v) {
+            return std::find(told.begin(), told.end(), std::make_pair(src, v)) != told.end();
+        };
+        check(retired == 1 && told.size() == 3 && heard(at, whole) && heard(at + b, in_b) && heard(at + a, in_a),
+              "retiring a copy tells of every address handed out inside it");
+        check(sharing.find(at + b, b_size) == 0 && !sharing.answered(at + b, b_size, answer) &&
+                  sharing.duplication().live_shares == 0 && aliases.shader_va(at + b + 16, 16) == at + b + 16 &&
+                  sharing.find(at + a, a_size) == own_a,
+              "the shared answers and their aliases go with it; a copy of its own stays");
+        const std::uint64_t again = sharing.resolve(device, at + b, b_size, copy, true);
+        check(again && again != in_b && sharing.reap(device, 1) == 1, "and the request is then copied afresh");
+        sharing.release(device);
+
+        rt::d3d12::GeometryViews full(kView);
+        full.set_sharing(true);
+        const std::uint64_t all = full.resolve(device, at, kView, copy);
+        check(all && full.resolve(device, at + kView, 64, copy) == 0 && full.resolve(device, at + 128, 64, copy) == 0,
+              "a full budget refuses new copies");
+        check(full.resolve(device, at + 256, 64, copy, true) == all + 256 && full.bytes() == kView,
+              "and still answers a request inside one");
+        check(full.resolve(device, at + 128, 64, copy, true) == all + 128 &&
+                  full.resolve(device, at + 128, 64, copy) == 0 && full.find(at + 128, 64) == all + 128,
+              "a request refused a copy of its own may share, and a later refusal leaves that answer standing");
+        full.release(device);
+
+        rt::d3d12::GeometryViews alone(4 * kView);
+        const std::uint64_t first = alone.resolve(device, at, kView, copy);
+        const std::uint64_t second = alone.resolve(device, at + b, b_size, copy, true);
+        check(first && second && second != first + b && alone.live_views() == 2 && alone.duplication().share_answers == 0 &&
+                  alone.duplication().inside_copies == 1 && alone.duplication().held_bytes == b_size &&
+                  alone.duplication().copied_bytes == kView + b_size,
+              "with sharing off every request is copied, and what sharing would have saved is counted");
+        alone.release(device);
+        check(g_live_buffers == 0 && g_live_allocs == 0, "sharing teardown frees all blocks");
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    // 19. Geometry pages.
+    {
+        using rt::d3d12::GeometryUse;
+        constexpr auto read = GeometryUse::read;
+        constexpr auto written = GeometryUse::written;
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return 1;
+        for (std::size_t i = 0; i < 4 * kView; ++i) page[i] = std::uint8_t(i * 37 + 11);
+        const auto at = reinterpret_cast<std::uintptr_t>(page);
+        PageDevice dev;
+        const int buffers = g_live_buffers, allocs = g_live_allocs;
+        {
+            const auto owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& v = *owner;
+            v.set_paging_level(2);
+            PageGpu gpu;
+            g_copies.clear();
+            const std::uint64_t one = v.resolve(dev, at, kView, copy, true, read);
+            const std::uint64_t two = v.resolve(dev, at + 8 * kTile, kView, copy, true, read);
+            auto use = v.page_use();
+            check(one && two == one + 8 * kTile && v.bytes() == 0 && v.live_views() == 2 && use.pages == 24 &&
+                      use.copies == 24 && use.windows >= 1 && v.reserved() == use.reserved && g_copies.size() == 24,
+                  "two overlapping views the GPU reads: one slot per page, 24 pages for 32 asked, no copy of their own");
+            check(gpu.read(one) == 0, "nothing is seen before the bind");
+            gpu.take(v);
+            check(gpu.well_formed && gpu.equals(one, page, kView) && gpu.equals(two, page + 8 * kTile, kView),
+                  "bound, both addresses read the title's bytes");
+            std::uint64_t host = 0, left = 0, source = 0, here = 0;
+            bool populated = false;
+            check(v.lookup(dev.arena.address + one + 100, host, left, &source, &populated, &here) && source == at + 100 &&
+                      left == 24 * kTile - 100 && here == kTile - 100 && populated &&
+                      *reinterpret_cast<const std::uint8_t*>(host) == page[100] &&
+                      !v.lookup(dev.arena.address + one + 24 * kTile, host, left),
+                  "lookup finds the page's bytes, the run of pages bound from there, and nothing past it");
+
+            g_copies.clear();
+            const std::uint64_t inner = v.resolve(dev, at + 3 * kTile + 16, 1000, copy, true, read);
+            check(inner == one + 3 * kTile + 16 && g_copies.empty() && gpu.take(v) == 0 && v.page_use().pages == 24,
+                  "a view inside pages that exist copies and binds nothing");
+            std::uint64_t answer = 0;
+            check(v.find(at + 3 * kTile + 16, 1000) == inner && v.answered(at + 3 * kTile + 16, 1000, answer, read) &&
+                      answer == inner && !v.answered(at + 3 * kTile + 16, 1000, answer, written),
+                  "the answer stands for readers, not for a view the GPU writes through");
+
+            title_write(at + 10 * kTile + 9, 0xcd);
+            g_copies.clear();
+            v.refresh(copy);
+            check(g_copies.size() == 1 && g_copies[0] == kTile && gpu.read(one + 10 * kTile + 9) == 0xcd &&
+                      gpu.read(two + 2 * kTile + 9) == 0xcd,
+                  "a written page two views cover is copied once, and both read it");
+
+            title_write(at + 20 * kTile + 5, 0x5a);  // not refreshed yet
+            const std::uint64_t fresh = v.resolve(dev, at + 20 * kTile, 64, copy, true, read);
+            check(fresh && gpu.read(fresh + 5) == 0x5a, "a new view over a page written since the last refresh is fresh");
+            v.refresh(copy);
+
+            // Retiring [at, at + 64) takes the first view only; its pages keep their slots.
+            const std::size_t live = v.live_views();
+            std::vector<VkDeviceSize> told;
+            check(v.retire_range(at, at + 64, 1, [&](std::uintptr_t, std::size_t, VkDeviceSize va) { told.push_back(va); },
+                                 copy) == 1 &&
+                      told.size() == 1 && told[0] == one && v.live_views() == live - 1 && v.retired_count() == 0 &&
+                      v.find(at, kView) == 0 && v.page_use().pages == 24 && gpu.equals(two, page + 8 * kTile, 12 * kTile),
+                  "retiring a view tells of its address and frees nothing; the other views read on");
+            title_write(at + 2 * kTile + 1, 0x77);  // page 2: no view watches it now
+            v.refresh(copy);
+            g_copies.clear();
+            const std::uint64_t back = v.resolve(dev, at, kView, copy, true, read);
+            check(back == one && g_copies.size() == 7 && gpu.take(v) == 0 && gpu.equals(back, page, kView),
+                  "made again at the same address: the 7 pages nothing watched are copied again, the others are not");
+
+            // A copy that a write interrupts is made by the next refresh.
+            bool interrupt = true;
+            const auto once = [&](std::uint8_t* to, const std::uint8_t* from, std::size_t size) {
+                if (interrupt) {
+                    interrupt = false;
+                    std::memset(to, 0xee, size);
+                    return rt::d3d12::GeometryCopy::interrupted;
+                }
+                return copy(to, from, size);
+            };
+            const std::uint64_t torn = v.resolve(dev, at + 30 * kTile, kTile, once, true, read);
+            gpu.take(v);
+            v.refresh(copy);
+            check(torn && gpu.equals(torn, page + 30 * kTile, kTile), "a copy a write interrupted is made again");
+
+            // A page of which one 4 KiB part cannot be read.
+            const auto holed = [&](std::uint8_t* to, const std::uint8_t* from, std::size_t size) {
+                const auto a = reinterpret_cast<std::uintptr_t>(from), hole = at + 40 * kTile + 8192;
+                if (a < hole + 4096 && hole < a + size) return rt::d3d12::GeometryCopy::unreadable;
+                return copy(to, from, size);
+            };
+            const std::uint64_t part = v.resolve(dev, at + 40 * kTile, kTile, holed, true, read);
+            gpu.take(v);
+            check(part && gpu.equals(part, page + 40 * kTile, 8192) && gpu.read(part + 8192) == 0 &&
+                      gpu.read(part + 8192 + 4095) == 0 && gpu.equals(part + 12288, page + 40 * kTile + 12288, kTile - 12288),
+                  "a page partly unreadable is copied 4 KiB at a time, zero where it cannot be read");
+
+            // What stays outside the pages.
+            const std::uint64_t own = v.resolve(dev, at, kView, copy, true, written);
+            check(own && own != one && v.bytes() == kView && v.page_use().own[rt::d3d12::own_written] == 1 &&
+                      v.resolve(dev, at, kView, copy, true, written) == own,
+                  "a view the GPU writes through gets a copy of its own");
+            const std::uint64_t odd = v.resolve(dev, at + 2, 64, copy, true, read);
+            check(odd && v.page_use().own[rt::d3d12::own_unaligned] == 1 && v.bytes() == kView + 64,
+                  "so does one whose address is not 4-byte aligned");
+            told.clear();
+            check(v.retire_range(at, at + 4, 5, [&](std::uintptr_t, std::size_t, VkDeviceSize va) { told.push_back(va); }) ==
+                          3 &&
+                      v.retired_count() == 2 && v.reap(dev, 5) == 2 && v.bytes() == 0,
+                  "retiring over both kinds frees the copies of their own at their ticket");
+            v.report();
+            v.release(dev);
+        }
+        check(g_live_buffers == buffers && g_live_allocs == allocs, "paged teardown destroys the windows and the blocks");
+
+        {  // the budget counts slots
+            const auto tight_owner = std::make_unique<rt::d3d12::GeometryViews>(kView);
+            auto& tight = *tight_owner;
+            tight.set_paging_level(2);
+            const std::uint64_t all = tight.resolve(dev, at, kView, copy, true, read);
+            check(all && tight.reserved() == kView && tight.resolve(dev, at + kView, kTile, copy, true, read) == 0 &&
+                      tight.cap_refusals() == 1 && tight.reserved() == kView,
+                  "a full budget refuses a view that needs a new page");
+            check(tight.resolve(dev, at + 64, 64, copy, true, read) == all + 64 &&
+                      tight.resolve(dev, at + 128, 64, copy, true, written) == 0 &&
+                      tight.resolve(dev, at + 64, 64, copy, true, written) == 0 && tight.find(at + 64, 64) == all + 64,
+                  "and answers one inside its pages, whose answer a later refused write view leaves standing");
+            tight.release(dev);
+        }
+        {  // no window to be had
+            const auto bare_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& bare = *bare_owner;
+            bare.set_paging_level(2);
+            g_refuse_sparse = true;
+            const std::uint64_t own = bare.resolve(dev, at, kView, copy, true, read);
+            g_refuse_sparse = false;
+            check(own && bare.bytes() == kView && bare.page_use().own[rt::d3d12::own_no_window] == 1 &&
+                      bare.page_use().windows == 0,
+                  "with the window refused the view gets a copy of its own");
+            bare.release(dev);
+        }
+        {  // a use no call states: paged at level 2, a copy of its own at level 1
+            constexpr auto unknown = GeometryUse::unknown;
+            const auto all_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& all = *all_owner;
+            all.set_paging_level(2);
+            const std::uint64_t paged = all.resolve(dev, at, kView, copy, true, unknown);
+            check(paged && all.bytes() == 0 && all.page_use().pages == 16 &&
+                      all.resolve(dev, at, kView, copy, true, read) == paged,
+                  "level 2: a view of unstated use is answered from the pages");
+            all.release(dev);
+            const auto known_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& known = *known_owner;
+            known.set_paging_level(1);
+            const std::uint64_t seen = known.resolve(dev, at, kView, copy, true, read);
+            std::uint64_t answer = 0;
+            check(seen && known.bytes() == 0 && !known.answered(at, kView, answer, unknown) &&
+                      known.answered(at, kView, answer, read) && answer == seen,
+                  "level 1: a view known to be read is paged, and that answer is not for one of unstated use");
+            const std::uint64_t own = known.resolve(dev, at, kView, copy, true, unknown);
+            const std::uint64_t other = known.resolve(dev, at + 8 * kTile, kView, copy, true, unknown);
+            check(own && own != seen && other && known.bytes() == 2 * kView && known.page_use().pages == 16 &&
+                      known.page_use().own[rt::d3d12::own_unknown] == 2 &&
+                      known.page_use().own[rt::d3d12::own_written] == 0 &&
+                      known.resolve(dev, at, kView, copy, true, unknown) == own,
+                  "level 1: a view of unstated use gets a copy of its own, counted apart");
+            known.release(dev);
+        }
+        {  // off, and a device that cannot bind
+            const auto off_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& off = *off_owner;
+            check(off.resolve(dev, at, kView, copy, true, read) && off.bytes() == kView && off.page_use().pages == 0,
+                  "with pages off every view is copied");
+            off.release(dev);
+            const auto cannot_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& cannot = *cannot_owner;
+            cannot.set_paging_level(2);
+            check(cannot.resolve(device, at, kView, copy, true, read) && cannot.bytes() == kView &&
+                      cannot.page_use().pages == 0,
+                  "on a device that cannot bind pages too");
+            cannot.release(device);
+        }
+        VirtualFree(page, 0, MEM_RELEASE);
+
+        {  // a view across the 1 GiB boundary between two windows
+            constexpr std::size_t gib = std::size_t{1} << 30, spare = std::size_t{2} << 20;
+            auto* reserve = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, gib + 2 * spare, MEM_RESERVE, PAGE_NOACCESS));
+            if (!reserve) return 1;
+            const auto boundary = (reinterpret_cast<std::uintptr_t>(reserve) + spare + gib - 1) / gib * gib;
+            auto* near_it = static_cast<std::uint8_t*>(
+                VirtualAlloc(reinterpret_cast<void*>(boundary - 2 * kTile), 4 * kTile, MEM_COMMIT, PAGE_READWRITE));
+            if (!near_it) return 1;
+            for (std::size_t i = 0; i < 4 * kTile; ++i) near_it[i] = std::uint8_t(i * 3 + 7);
+            const auto edge_owner = std::make_unique<rt::d3d12::GeometryViews>(8 * kView);
+            auto& edge = *edge_owner;
+            edge.set_paging_level(2);
+            PageGpu gpu;
+            const std::uint64_t across = edge.resolve(dev, boundary - kTile, 2 * kTile, copy, true, read);
+            const std::uint64_t after = edge.resolve(dev, boundary, kTile, copy, true, read);
+            gpu.take(edge);
+            check(across && after && after != across + kTile && edge.page_use().windows == 2 && edge.page_use().pages == 2 &&
+                      gpu.well_formed && gpu.equals(across, near_it + kTile, 2 * kTile) &&
+                      gpu.equals(after, near_it + 2 * kTile, kTile),
+                  "a view across a window boundary and one after it share the page's slot through two windows");
+            title_write(boundary + 5, 0x42);
+            edge.refresh(copy);
+            check(gpu.read(across + kTile + 5) == 0x42 && gpu.read(after + 5) == 0x42, "and both read a write to it");
+            edge.release(dev);
+            VirtualFree(reserve, 0, MEM_RELEASE);
+        }
+    }
+
+    // 20. The queue the pages are bound on.
+    {
+        constexpr VkQueueFlags g = VK_QUEUE_GRAPHICS_BIT, c = VK_QUEUE_COMPUTE_BIT, t = VK_QUEUE_TRANSFER_BIT,
+                               s = VK_QUEUE_SPARSE_BINDING_BIT;
+        const auto family = [](VkQueueFlags flags, std::uint32_t count) {
+            VkQueueFamilyProperties f{};
+            f.queueFlags = flags;
+            f.queueCount = count;
+            f.minImageTransferGranularity = {1, 1, 1};
+            return f;
+        };
+        const auto picked_on = [&](const std::vector<VkQueueFamilyProperties>& families, std::uint32_t compute,
+                                   std::uint32_t copies) {
+            const auto picked = leonida::pick_queue_families(families, 0);
+            const auto q = leonida::pick_sparse_bind_queue(families, picked, compute, copies);
+            return std::vector<std::uint32_t>{q.family, q.index, compute, copies};
+        };
+        using R = std::vector<std::uint32_t>;
+        check(picked_on({family(g | c | t | s, 1), family(c | t | s, 2), family(t | s, 2)}, 2, 2) == R{2, 1, 2, 1},
+              "the RX 580's families: one of the two DMA queues is taken for the binds");
+        check(picked_on({family(g | c | t | s, 16), family(c | t | s, 8), family(t | s, 4)}, 2, 2) == R{2, 2, 2, 2},
+              "a spare queue is asked for where there is one");
+        check(picked_on({family(g | c | t | s, 1), family(c | t | s, 2), family(t | s, 1)}, 2, 1) == R{1, 1, 1, 1},
+              "a family's only queue is left alone: the compute family gives one of its two");
+        check(picked_on({family(g | c | t | s, 4), family(c | t, 2), family(t, 2)}, 2, 2)[0] == UINT32_MAX &&
+                  picked_on({family(g | c | t | s, 4)}, 0, 0)[0] == UINT32_MAX,
+              "never the graphics family, so none where only it binds");
     }
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

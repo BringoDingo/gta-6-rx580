@@ -11,6 +11,11 @@
 // with one line on stderr; a damaged line is skipped (pipeline_order::parse), as are line types a v1 reader does not
 // know (MoonEyes' `E` lines for the offline precompiler).
 //
+// LOCAL: LEONIDA_PIPELINE_PREWARM_MERGE=1 reads every run on this GPU instead, in the log and in the file the log was
+// set aside as (<file>.prev): each pipeline once, ordered by the median time a run first asked for it (then by how many
+// runs did), with the median of its recorded build times against the budget. On 48 recorded RX 580 runs the one-run plan
+// covered 842 of a later run's 909 graphics variants, the merged runs 908.
+//
 // Graphics and mesh records only: compute pipelines already have their own warm-up by module size, and the offline
 // precompiler takes their recorded order (gta6rt --precompile-pipelines --order-file).
 //
@@ -21,9 +26,11 @@
 
 #include "pipeline_order.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -40,6 +47,7 @@ inline constexpr std::uint32_t unknown_build_ms = 1000;  // what a record with n
 struct Options {
     std::uint64_t budget_ms = default_budget_ms;
     std::size_t max_entries = default_max_entries;
+    bool merge_runs = false;  // every run on this GPU, not the one with the most records
 };
 
 // One variant of one pipeline to build, and where it came in the recorded order (0 first).
@@ -56,7 +64,8 @@ inline std::size_t priority(std::uint32_t rank) { return std::size_t{1} + rank; 
 struct Plan {
     std::unordered_map<std::string, std::vector<Entry>> by_key;  // description key -> its variants, in recorded order
     std::size_t entries = 0;          // variants planned
-    std::size_t session_records = 0;  // records of the session read
+    std::size_t session_records = 0;  // records of the session read (merged: of all the runs read)
+    std::size_t runs = 0;             // runs read: 1, or with merge_runs every one on this GPU
     std::size_t compute_skipped = 0;  // compute records left to the size-ordered warm-up
     std::size_t over_budget = 0;      // graphics and mesh records past the budget or the entry limit
     std::uint64_t budget_used_ms = 0; // recorded build time of the planned ones
@@ -90,6 +99,51 @@ inline std::string without_unknown_lines(std::string_view text) {
     return out;
 }
 
+// Every record of the runs on this GPU as one run: a pipeline variant once, ordered by the median time the runs first
+// asked for it, then by how many runs did; its build time the median of those recorded.
+inline pipeline_order::Session merged(const std::vector<pipeline_order::Session>& sessions, std::uint32_t vendor,
+                                      std::uint32_t device, std::size_t& runs, std::size_t& records) {
+    struct Seen {
+        pipeline_order::Record record;
+        std::vector<std::uint32_t> firsts, builds;
+    };
+    std::map<std::pair<std::string, std::uint32_t>, Seen> all;
+    runs = records = 0;
+    for (const auto& session : sessions) {
+        if (session.records.empty() || session.vendor != vendor || session.device != device) continue;
+        ++runs;
+        records += session.records.size();
+        std::unordered_set<std::string> in_run;
+        for (const auto& record : session.records) {
+            if (!in_run.insert(record.key + '/' + std::to_string(record.variant)).second) continue;
+            Seen& seen = all[{record.key, record.variant}];
+            seen.record = record;
+            seen.firsts.push_back(record.first_ms);
+            if (record.build_ms != pipeline_order::unknown_ms) seen.builds.push_back(record.build_ms);
+        }
+    }
+    const auto median = [](std::vector<std::uint32_t>& values) {
+        std::sort(values.begin(), values.end());
+        return values[(values.size() - 1) / 2];
+    };
+    std::vector<std::pair<pipeline_order::Record, std::size_t>> order;  // the record and how many runs asked for it
+    order.reserve(all.size());
+    for (auto& [id, seen] : all) {
+        seen.record.first_ms = median(seen.firsts);
+        seen.record.build_ms = seen.builds.empty() ? pipeline_order::unknown_ms : median(seen.builds);
+        order.emplace_back(seen.record, seen.firsts.size());
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        return a.first.first_ms != b.first.first_ms ? a.first.first_ms < b.first.first_ms : a.second > b.second;
+    });
+    pipeline_order::Session out;
+    out.vendor = vendor;
+    out.device = device;
+    out.records.reserve(order.size());
+    for (auto& entry : order) out.records.push_back(std::move(entry.first));
+    return out;
+}
+
 // The plan from the text of an order log, for the GPU with this vendor and device id. `source` names the file in the
 // message. Never throws on any text.
 inline Plan make_plan(std::string_view text, std::uint32_t vendor, std::uint32_t device, const Options& options = {},
@@ -108,6 +162,14 @@ inline Plan make_plan(std::string_view text, std::uint32_t vendor, std::uint32_t
         if (!chosen || session.records.size() >= chosen->records.size()) chosen = &session;
     }
     const std::string head = "[rt] pipeline-prewarm: ", where(source);
+    pipeline_order::Session all_runs;
+    std::size_t merged_records = 0;
+    if (chosen && options.merge_runs) {
+        all_runs = merged(read.sessions, vendor, device, plan.runs, merged_records);
+        chosen = &all_runs;
+    } else if (chosen) {
+        plan.runs = 1;
+    }
     if (!chosen) {
         plan.message = head + "nothing to prewarm from " + where + ": " +
                        (other_gpu ? std::to_string(other_gpu) + " recorded run(s), none on this GPU"
@@ -115,7 +177,7 @@ inline Plan make_plan(std::string_view text, std::uint32_t vendor, std::uint32_t
                        (plan.bad_lines ? " (" + std::to_string(plan.bad_lines) + " damaged line(s) skipped)" : "");
         return plan;
     }
-    plan.session_records = chosen->records.size();
+    plan.session_records = options.merge_runs ? merged_records : chosen->records.size();
     std::unordered_set<std::string> seen;  // key + variant: a record repeated in a session is planned once
     std::uint32_t rank = 0;
     for (const auto& record : chosen->records) {
@@ -134,7 +196,8 @@ inline Plan make_plan(std::string_view text, std::uint32_t vendor, std::uint32_t
         ++plan.entries;
     }
     plan.message = head + std::to_string(plan.entries) + " graphics variant(s) of " +
-                   std::to_string(plan.by_key.size()) + " pipeline(s) to prewarm from " + where + " (a run of " +
+                   std::to_string(plan.by_key.size()) + " pipeline(s) to prewarm from " + where + " (" +
+                   (options.merge_runs ? std::to_string(plan.runs) + " run(s) merged, " : std::string("a run of ")) +
                    std::to_string(plan.session_records) + " record(s); " + std::to_string(plan.budget_used_ms) +
                    " ms recorded build time; " + std::to_string(plan.over_budget) + " over the budget; " +
                    std::to_string(plan.compute_skipped) + " compute left to the warm-up";
@@ -153,6 +216,14 @@ inline Plan load_plan(const std::filesystem::path& path, std::uint32_t vendor, s
         return plan;
     }
     std::ostringstream text;
+    if (options.merge_runs) {
+        // The runs the log held when it grew past its limit and was set aside.
+        std::filesystem::path older = path;
+        older += ".prev";
+        if (std::ifstream prev(older, std::ios::binary); prev && prev.peek() != std::ifstream::traits_type::eof()) {
+            text << prev.rdbuf() << '\n';
+        }
+    }
     text << in.rdbuf();
     return make_plan(text.str(), vendor, device, options, path.string());
 }

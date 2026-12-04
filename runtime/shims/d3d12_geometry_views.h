@@ -1,8 +1,10 @@
 #pragma once
 
 #include "d3d12_title_buffer_windows.h"
+#include "d3d12_geometry_pages.h"
 #include "../src/memory_breakdown.h"
 #include "../src/title_geometry_watch.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -22,12 +24,26 @@ namespace rt::d3d12 {
 // Views whose title range is released are retired immediately and their backing storage is reclaimed once
 // in-flight GPU submissions up to their retire ticket have completed; previously cap-refused ranges retry
 // once budget has been freed.
+// LOCAL (LEONIDA_GEOMETRY_SHARE=1): a request lying wholly inside a copy that exists is answered by an address inside
+// that copy, where the caller allows it, and takes no memory. Such a shared answer goes when its copy is retired.
+// LOCAL (LEONIDA_GEOMETRY_PAGES, stage 1, d3d12_geometry_pages.h): a view the GPU reads is not copied at all but
+// answered by its place in a window over title memory, where each 64 KiB page has one slot however many views cover it.
+// 2: every view the GPU is not known to write; 1: only views known to be read. The others, and ones a window cannot
+// take, keep a copy of their own as before.
 enum class GeometryCopy { copied, unreadable, interrupted };
+// What a caller does with resolve()'s answer: `written` if the GPU may write through it (its own copy then); `read` if
+// the call that made the view says it is only read; `unknown` if it does not say (a V# in the console's own tables).
+enum class GeometryUse { written, unknown, read };
+// Why a request that came while pages were on got a copy of its own.
+enum GeometryOwnReason : unsigned {
+    own_written, own_unknown, own_unaligned, own_too_large, own_no_window, own_no_room, own_reasons
+};
 
 class GeometryViews {
     using Address = std::uintptr_t;
     using Key = std::pair<Address, std::size_t>;
     static constexpr auto tile_size = leonida::geometry_writes::tile_size;
+    static constexpr std::size_t copy_alignment = 16;  // of every copy (TitleBufferWindows, a device-local request)
     using Cell = leonida::geometry_writes::Cell;
     struct NoopRetire {
         void operator()(Address, std::size_t, VkDeviceSize) const noexcept {}
@@ -40,6 +56,8 @@ class GeometryViews {
         VkDeviceSize va{};
         VkDeviceAddress bda{};
         bool ready{}, zeroed{}, alive{};
+        std::vector<std::pair<Key, VkDeviceSize>> shares;  // requests answered inside this copy, and the address of each
+        bool paged{};  // no copy of its own (dst null): va lies in a window of the page store
     };
     struct Tile {
         Cell* primary{};
@@ -51,6 +69,11 @@ class GeometryViews {
     struct FastEntry {
         VkDeviceSize va{};
         std::uint64_t refused_at{};  // free_generation_ when refused (only meaningful when va == 0)
+        bool shared{};               // va lies inside another request's copy
+    };
+    struct Share {
+        std::size_t view{};
+        VkDeviceSize va{};
     };
     struct Retired {
         VkDeviceSize va{};
@@ -62,7 +85,13 @@ class GeometryViews {
     mutable std::mutex mutex_;
     std::mutex refresh_mutex_;  // refresh() only, held for its whole run, before mutex_
     TitleBufferWindows pool_;
-    std::map<Key, std::size_t> keys_;  // live views only
+    std::map<Key, std::size_t> keys_;  // live views with a copy of their own
+    GeometryPages pages_;
+    unsigned paging_{paging_setting()};  // LEONIDA_GEOMETRY_PAGES' level, 0 off
+    std::map<Key, std::size_t> page_keys_;  // live views answered from pages (changed as keys_ is)
+    std::uint64_t page_views_{}, page_view_bytes_{}, page_copies_{};
+    std::atomic<std::uint64_t> bind_failures_{};  // counted under the submit lock, so not under mutex_
+    std::uint64_t own_count_[own_reasons]{}, own_bytes_[own_reasons]{};  // own copies made while pages were on
     // What resolve() and find() answer for a key already seen (va == 0 when refused), readable without mutex_:
     // refresh() holds mutex_ for its whole pass over the watched tiles (up to tens of milliseconds a submission),
     // and the title's Subrender workers resolve their root views while they record (SetGraphicsRoot*View), so they
@@ -77,6 +106,15 @@ class GeometryViews {
     std::map<Key, std::uint64_t> refused_;  // key -> free_generation_ at refusal (under mutex_)
     std::size_t max_view_bytes_{};          // largest size of any view ever created (under mutex_)
     std::size_t max_refused_bytes_{};       // largest size of any refused key (under mutex_)
+    std::uint64_t oversize_refusals_{};     // resolves refused by view_limit() (under mutex_)
+    std::uint64_t large_views_{};           // views of 32 MiB or more copied (under mutex_)
+    bool share_{share_setting()};
+    std::map<Key, Share> shared_;           // keys answered inside a live view (under mutex_)
+    std::uint64_t share_answers_{}, share_bytes_{};  // requests answered so, and the bytes they did not copy
+    // What the copies made hold twice, counted whether or not sharing is on: bytes of new copies that other live copies
+    // held already, and new copies that lay wholly inside one (what sharing would have answered).
+    std::uint64_t copied_bytes_{}, held_bytes_{}, inside_copies_{}, inside_bytes_{};
+    std::vector<std::pair<Address, Address>> held_scratch_;
     // keys_, views_ (the vector itself, and each live view's source, size, dst, va, bda and alive) and by_address_
     // change only under mutex_ and then structure_mutex_ exclusively. lookup() and find() read them under
     // structure_mutex_ shared, so they do not wait for a refresh() in progress (which holds mutex_ and changes only a
@@ -84,9 +122,15 @@ class GeometryViews {
     mutable std::shared_mutex structure_mutex_;
     mutable std::shared_mutex fast_mutex_;
     std::unordered_map<Key, FastEntry, KeyHash> fast_;
-    void publish(const Key& key, VkDeviceSize va, std::uint64_t refused_at = 0) {  // mutex_ held
+    void publish(const Key& key, VkDeviceSize va, std::uint64_t refused_at = 0, bool shared = false) {  // mutex_ held
         std::unique_lock lock(fast_mutex_);
-        fast_[key] = {va, refused_at};
+        fast_[key] = {va, refused_at, shared};
+    }
+    // A refusal, for the lock-free answer. Not published over a shared answer, which stands for the callers that accept
+    // it, nor (sharing on) for a caller that does not: one that does may still be answered inside a copy.
+    void publish_refusal(const Key& key, std::uint64_t generation, bool may_share) {  // mutex_ held
+        if (!shared_.contains(key) && !page_keys_.contains(key) && (may_share || !(share_ || paging_)))
+            publish(key, 0, generation);
     }
     bool fast_find(const Key& key, VkDeviceSize& va) const {
         std::shared_lock lock(fast_mutex_);
@@ -95,10 +139,10 @@ class GeometryViews {
         va = it->second.va;
         return true;
     }
-    bool fast_find_resolve(const Key& key, VkDeviceSize& va) const {
+    bool fast_find_resolve(const Key& key, VkDeviceSize& va, bool may_share) const {
         std::shared_lock lock(fast_mutex_);
         const auto it = fast_.find(key);
-        if (it == fast_.end()) return false;
+        if (it == fast_.end() || (it->second.shared && !may_share)) return false;
         if (it->second.va == 0 && it->second.refused_at != free_generation_.load(std::memory_order_acquire))
             return false;
         va = it->second.va;
@@ -147,6 +191,7 @@ class GeometryViews {
             if (it == tiles_.end()) continue;
             std::erase(it->second.views, id);
             if (it->second.views.empty()) {
+                pages_.mark_stale(p);  // unwatched from here: copied again before anything new reads it
                 for (auto [peer, cell] : it->second.peers) leonida::geometry_writes::release(peer);
                 if (it->second.primary) leonida::geometry_writes::release(p);
                 tiles_.erase(it);
@@ -192,6 +237,39 @@ class GeometryViews {
         }
         return it->second == SIZE_MAX ? nullptr : tile_scratch_.data() + it->second;
     }
+    // The smallest ready view that holds all of [cpu, cpu + bytes) at an offset which leaves the address as well aligned
+    // as a copy of its own would be; SIZE_MAX when there is none. Every such view is listed over cpu's tile.
+    std::size_t containing_locked(Address cpu, std::size_t bytes) const {  // mutex_ held
+        const auto tile = tiles_.find(cpu & ~(tile_size - 1));
+        if (tile == tiles_.end()) return SIZE_MAX;
+        std::size_t best = SIZE_MAX;
+        for (const auto id : tile->second.views) {
+            const View& v = views_[id];
+            if (!v.alive || v.paged || !v.ready || v.source > cpu || bytes > v.size || cpu - v.source > v.size - bytes ||
+                (cpu - v.source) % copy_alignment)
+                continue;
+            if (best == SIZE_MAX || v.size < views_[best].size) best = id;
+        }
+        return best;
+    }
+    // The bytes of [from, to), within one tile, that the views listed over that tile hold already.
+    std::size_t held_in(const Tile& tile, Address from, Address to) {  // mutex_ held
+        held_scratch_.clear();
+        for (const auto id : tile.views) {
+            const View& v = views_[id];
+            const Address a = (std::max)(from, v.source), b = (std::min)(to, v.source + v.size);
+            if (v.alive && !v.paged && a < b) held_scratch_.emplace_back(a, b);
+        }
+        std::sort(held_scratch_.begin(), held_scratch_.end());
+        std::size_t held = 0;
+        Address reached = from;
+        for (const auto& [a, b] : held_scratch_)
+            if (b > reached) {
+                held += b - (std::max)(a, reached);
+                reached = b;
+            }
+        return held;
+    }
     template<class Copy>
     void fill(View& v, Copy& copy) {
         const auto result = copy(v.dst, reinterpret_cast<const std::uint8_t*>(v.source), v.size);
@@ -212,6 +290,119 @@ class GeometryViews {
                 v.zeroed = true;
             }
         }
+    }
+
+    // True when the watched tile was written, or remapped, since update() last looked. Consumes nothing.
+    static bool written_since(const Tile& t) {
+        if (!t.primary) return true;
+        if (t.primary->mapping.load(std::memory_order_acquire) != t.mapping) return true;
+        auto version = t.primary->version.load(std::memory_order_acquire);
+        for (const auto& [addr, peer] : t.peers) version = (std::max)(version, peer->version.load(std::memory_order_acquire));
+        return version != t.version;
+    }
+    // A whole page into its slot; what cannot be read whole is read 4 KiB at a time and zeroed where it cannot.
+    // False when a write interrupted a copy: the slot is to be copied again.
+    template<class Copy>
+    bool copy_page(std::uint8_t* to, Address page, Copy& copy) {
+        const auto* from = reinterpret_cast<const std::uint8_t*>(page);
+        auto result = copy(to, from, tile_size);
+        if (result == GeometryCopy::unreadable) {
+            constexpr std::size_t piece = leonida::geometry_writes::page_size;
+            result = GeometryCopy::copied;
+            for (std::size_t at = 0; at < tile_size; at += piece) {
+                const auto one = copy(to + at, from + at, piece);
+                if (one == GeometryCopy::copied) continue;
+                std::memset(to + at, 0, piece);
+                cleared_ += piece;
+                if (one == GeometryCopy::interrupted) result = one;
+            }
+        }
+        if (result == GeometryCopy::copied) {
+            ++page_copies_;
+            uploaded_ += tile_size;
+            return true;
+        }
+        return false;
+    }
+    template<class Device>
+    static bool device_has_pages(const Device& d) {
+        if constexpr (requires { d.geometry_pages_supported(); }) {
+            return d.geometry_pages_supported();
+        } else {
+            (void)d;
+            return false;
+        }
+    }
+    // resolve()'s answer from the pages: 0 with `why` set when the request needs a copy of its own after all.
+    template<class Device, class Copy>
+    std::uint64_t resolve_paged(Device& device, const Key& key, std::uint64_t limit, Copy& copy,
+                                GeometryOwnReason& why) {  // mutex_ held
+        const Address cpu = key.first;
+        const std::size_t bytes = key.second;
+        if (cpu % 4) {  // translated shaders declare every access 4-byte aligned
+            why = own_unaligned;
+            return 0;
+        }
+        if (bytes > GeometryPages::overhang_bytes) {
+            why = own_too_large;
+            return 0;
+        }
+        const std::uint64_t taken = pool_.reserved() + pages_.reserved();
+        std::uint64_t va = 0;
+        {
+            std::unique_lock structure(structure_mutex_);
+            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::geometry);
+            const auto refusal = pages_.prepare(device, cpu, bytes, limit > taken ? limit - taken : 0, limit,
+                                                pool_.system_memory());
+            if (refusal != GeometryPages::Refusal::none) {
+                why = refusal == GeometryPages::Refusal::no_window ? own_no_window : own_no_room;
+                return 0;
+            }
+            va = pages_.address(cpu) - device.arena.address;
+        }
+        std::size_t id{};
+        {
+            std::unique_lock structure(structure_mutex_);
+            const View view{cpu, bytes, nullptr, va, device.arena.address + va, true, false, true, {}, true};
+            if (!refreshing_ && !free_ids_.empty()) {
+                id = free_ids_.back();
+                free_ids_.pop_back();
+                views_[id] = view;
+            } else {
+                id = views_.size();
+                views_.push_back(view);
+            }
+        }
+        for (auto p = cpu & ~(tile_size - 1); p < cpu + bytes; p += tile_size) {
+            auto& tile = tiles_[p];
+            if (!tile.primary) update(p, tile);
+            auto& page = *pages_.find(p);
+            if (page.stale || page.version != tile.version || written_since(tile)) {
+                if (!tile.retry) {
+                    page.stale = !copy_page(page.data, p, copy);
+                    page.version = tile.version;
+                    if (page.stale) tile.retry = retry_ = true;
+                } else if (page.stale) {  // cannot be guarded yet: zeros until a refresh can copy it
+                    std::memset(page.data, 0, tile_size);
+                    cleared_ += tile_size;
+                }
+            }
+            tile.views.push_back(id);
+        }
+        {
+            std::unique_lock structure(structure_mutex_);
+            pages_.bind(cpu, bytes);  // after the copies: the next submission binds what is listed here
+            page_keys_[key] = id;
+        }
+        refused_.erase(key);
+        if (bytes > max_view_bytes_) max_view_bytes_ = bytes;
+        ++live_views_;
+        ++ready_;
+        ++page_views_;
+        page_views_in_process().fetch_add(1, std::memory_order_relaxed);
+        page_view_bytes_ += bytes;
+        publish(key, va, 0, true);
+        return va;
     }
 
 public:
@@ -235,6 +426,82 @@ public:
 
     std::uint64_t effective_cap() const { return cap_override_ ? cap_override_ : cap(); }
 
+    // LOCAL FIX (a junk V# took the whole budget): LEONIDA_GEOMETRY_VIEW_MB, 256 by default, 0 for no limit: a single
+    // view of more bytes gets no copy. A heap slot holding other data can read as a buffer of gigabytes; in run bis44
+    // such views took 2.9 of the 3 GiB budget within a minute, and the world drew without most of its geometry.
+    static std::uint64_t view_limit() {
+        static const std::uint64_t value = []() -> std::uint64_t {
+            const char* opt = std::getenv("LEONIDA_GEOMETRY_VIEW_MB");
+            return (opt && *opt ? (std::min)(std::strtoull(opt, nullptr, 10), 8192ull) : 256ull) << 20;
+        }();
+        return value;
+    }
+    std::uint64_t oversize_refusals() const {
+        std::lock_guard lock(mutex_);
+        return oversize_refusals_;
+    }
+
+    // LEONIDA_GEOMETRY_SHARE=1: resolve() may answer from inside a copy that holds the whole request. Off by default.
+    static bool share_setting() {
+        static const bool value = [] {
+            const char* v = std::getenv("LEONIDA_GEOMETRY_SHARE");
+            return v && *v && *v != '0';
+        }();
+        return value;
+    }
+    void set_sharing(bool on) {  // for tests
+        std::lock_guard lock(mutex_);
+        share_ = on;
+    }
+    struct Duplication {
+        std::uint64_t copied_bytes, held_bytes, inside_copies, inside_bytes, share_answers, share_bytes;
+        std::size_t live_shares;
+    };
+    Duplication duplication() const {
+        std::lock_guard lock(mutex_);
+        return {copied_bytes_, held_bytes_, inside_copies_, inside_bytes_, share_answers_, share_bytes_, shared_.size()};
+    }
+
+    // LEONIDA_GEOMETRY_PAGES: which views are answered from the page store, on a device that can bind pages
+    // (geometry_pages_supported()). 2: every view the GPU is not known to write; 1 (and any other value but 0): only
+    // views known to be read. Off by default.
+    static unsigned paging_setting() {
+        static const unsigned value = []() -> unsigned {
+            const char* v = std::getenv("LEONIDA_GEOMETRY_PAGES");
+            return !v || !*v || !std::strcmp(v, "0") ? 0u : !std::strcmp(v, "2") ? 2u : 1u;
+        }();
+        return value;
+    }
+    unsigned paging_level() const { return paging_; }
+    void set_paging_level(unsigned level) {  // for tests
+        std::lock_guard lock(mutex_);
+        paging_ = level;
+    }
+    // Whether a request of this use is one the pages answer at the level set.
+    bool pages_take(GeometryUse use) const {
+        return paging_ >= 2 ? use != GeometryUse::written : paging_ == 1 && use == GeometryUse::read;
+    }
+    // The page runs listed for binding since the last call, appended to `out`. From any thread, without mutex_.
+    void take_page_binds(std::vector<leonida::GeometryPageBind>& out) { pages_.take_binds(out); }
+    void note_bind_failure() { bind_failures_.fetch_add(1, std::memory_order_relaxed); }
+    struct PageUse {
+        std::size_t pages, windows, live_views;
+        std::uint64_t reserved, views, view_bytes, copies;
+        std::uint64_t own[own_reasons];
+    };
+    // Views answered from pages by any device of this process (for the card check, which cannot reach a device's own).
+    static std::atomic<std::uint64_t>& page_views_in_process() {
+        static std::atomic<std::uint64_t> n{0};
+        return n;
+    }
+    PageUse page_use() const {
+        std::lock_guard lock(mutex_);
+        PageUse u{pages_.page_count(), pages_.window_count(), page_keys_.size(),
+                  pages_.reserved(), page_views_, page_view_bytes_, page_copies_, {}};
+        for (unsigned i = 0; i < own_reasons; ++i) u.own[i] = own_count_[i];
+        return u;
+    }
+
     // LEONIDA_GEOMETRY_HOST: where the copies live. Unset or 0: device-local memory (the BAR) while the driver gives it;
     // 1: system memory, write-back (cached) where the device offers it; 2: system memory, write-combined. The GPU then
     // reads the copies over the bus (VRAM saved, each read of a vertex or index slower).
@@ -256,7 +523,7 @@ public:
     }
     std::uint64_t reserved() const {
         std::lock_guard lock(mutex_);
-        return pool_.reserved();
+        return pool_.reserved() + pages_.reserved();
     }
     std::size_t live_views() const {
         std::lock_guard lock(mutex_);
@@ -292,49 +559,93 @@ public:
     std::uint64_t find(Address cpu, std::size_t bytes) const {
         if (VkDeviceSize va = 0; fast_find({cpu, bytes}, va)) return va;
         std::shared_lock lock(structure_mutex_);
-        const auto it = keys_.find({cpu, bytes});
-        return it == keys_.end() || !views_[it->second].alive ? 0 : views_[it->second].va;
+        auto it = keys_.find({cpu, bytes});
+        if (it != keys_.end() && views_[it->second].alive) return views_[it->second].va;
+        it = page_keys_.find({cpu, bytes});
+        return it == page_keys_.end() || !views_[it->second].alive ? 0 : views_[it->second].va;
     }
 
     // True when resolve() would answer without reading the title's memory or the pool: there is a copy (`va`), or the
     // key was refused at the cap and no budget has been freed since (`va` 0). A caller that must ask the system about
     // the title's pages before resolve() asks this first.
-    bool answered(Address cpu, std::size_t bytes, std::uint64_t& va) const {
+    bool answered(Address cpu, std::size_t bytes, std::uint64_t& va, GeometryUse use = GeometryUse::read) const {
         VkDeviceSize known = 0;
-        if (!bytes || !effective_cap() || !fast_find_resolve(std::make_pair(cpu, bytes), known)) return false;
+        const bool indirect = !paging_ || pages_take(use);
+        if (!bytes || !effective_cap() || !fast_find_resolve(std::make_pair(cpu, bytes), known, indirect)) return false;
         va = known;
         return true;
     }
 
+    // The address of a copy of [cpu, cpu + bytes), made now if there is none; 0 when it cannot be had. `may_share`: an
+    // address inside a larger copy will do (LEONIDA_GEOMETRY_SHARE=1). Without it the answer is the request's own copy,
+    // for a caller that keeps what the GPU writes there, or keeps account of the copy's address. With pages on, `use`
+    // decides instead (pages_take): the request is answered from the pages, or gets its own copy.
     template<class Device, class Copy>
-    std::uint64_t resolve(Device& device, Address cpu, std::size_t bytes, Copy copy) {
+    std::uint64_t resolve(Device& device, Address cpu, std::size_t bytes, Copy copy, bool may_share = false,
+                          GeometryUse use = GeometryUse::written) {
         if (!bytes || bytes > UINTPTR_MAX - cpu) return 0;
         const std::uint64_t limit = effective_cap();
         if (!limit) return 0;
         const Key key = std::make_pair(cpu, bytes);
-        if (VkDeviceSize known = 0; fast_find_resolve(key, known)) return known;
+        const bool pages_on = paging_ && device_has_pages(device);
+        const bool paged = pages_on && pages_take(use);
+        const bool indirect = pages_on ? paged : may_share;  // an address that is not the request's own copy will do
+        if (VkDeviceSize known = 0; fast_find_resolve(key, known, indirect)) return known;
         std::lock_guard lock(mutex_);
         if (const auto it = keys_.find(key); it != keys_.end()) {
             const VkDeviceSize known = views_[it->second].va;
             publish(key, known, 0);
             return known;
         }
+        if (paged)
+            if (const auto it = page_keys_.find(key); it != page_keys_.end()) {
+                const VkDeviceSize known = views_[it->second].va;
+                publish(key, known, 0, true);
+                return known;
+            }
+        if (indirect && !pages_on)
+            if (const auto it = shared_.find(key); it != shared_.end()) return it->second.va;
         const std::uint64_t gen = free_generation_.load(std::memory_order_acquire);
+        if (const std::uint64_t most = view_limit(); most && bytes > most) {
+            publish_refusal(key, gen, indirect);
+            if (const std::uint64_t n = ++oversize_refusals_; n <= 8 || !(n & (n - 1)))
+                std::fprintf(stderr, "[rt] geometry view of %zu bytes refused as larger than LEONIDA_GEOMETRY_VIEW_MB, "
+                                     "%llu so far\n",
+                             bytes, static_cast<unsigned long long>(n));
+            return 0;
+        }
+        GeometryOwnReason why = use == GeometryUse::written ? own_written : own_unknown;
+        if (paged)
+            if (const std::uint64_t va = resolve_paged(device, key, limit, copy, why)) return va;
+        if (indirect && !pages_on && share_) {
+            if (const std::size_t id = containing_locked(cpu, bytes); id != SIZE_MAX) {
+                View& v = views_[id];
+                const VkDeviceSize va = v.va + (cpu - v.source);
+                v.shares.emplace_back(key, va);
+                shared_.emplace(key, Share{id, va});
+                if (refused_.erase(key)) ++retries_succeeded_;
+                ++share_answers_;
+                share_bytes_ += bytes;
+                publish(key, va, 0, true);
+                return va;
+            }
+        }
         const auto refused_it = refused_.find(key);
         if (refused_it != refused_.end() && refused_it->second == gen) {
-            publish(key, 0, gen);
+            publish_refusal(key, gen, indirect);
             return 0;
         }
         std::uint8_t* mapped{};
         VkDeviceSize va{};
         bool at_cap = false;
-        const bool over_bytes = bytes_ >= limit || bytes > limit - bytes_;
+        const std::uint64_t own_limit = limit > pages_.reserved() ? limit - pages_.reserved() : 0;
+        const bool over_bytes = bytes_ >= own_limit || bytes > own_limit - bytes_;
         leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::geometry);
-        if (over_bytes || !pool_.allocate(device, bytes, va, mapped, true, limit, &at_cap)) {
+        if (over_bytes || !pool_.allocate(device, bytes, va, mapped, true, own_limit, &at_cap)) {
             if (at_cap || over_bytes) {
                 refused_[key] = gen;
                 if (bytes > max_refused_bytes_) max_refused_bytes_ = bytes;
-                publish(key, 0, gen);
+                publish_refusal(key, gen, indirect);
                 if (++cap_refusals_ <= 4)
                     std::fprintf(stderr, "[rt] geometry buffer cap refused %zu bytes, %llu bytes already reserved\n",
                                  bytes, static_cast<unsigned long long>(pool_.reserved()));
@@ -362,7 +673,20 @@ public:
             keys_[key] = id;
             by_address_.emplace(bda, id);
         }
+        shared_.erase(key);  // it has a copy of its own now; the view it shared still names the old address as it goes
+        if (containing_locked(cpu, bytes) != SIZE_MAX) {  // the new view is not listed over any tile yet
+            ++inside_copies_;
+            inside_bytes_ += bytes;
+        }
+        copied_bytes_ += bytes;
+        if (pages_on) {
+            ++own_count_[why];
+            own_bytes_[why] += bytes;
+        }
         if (bytes > max_view_bytes_) max_view_bytes_ = bytes;
+        if (bytes >= (std::size_t{32} << 20) && ++large_views_ <= 32)
+            std::fprintf(stderr, "[rt] geometry view of %zu bytes copied (a large one, %llu so far)\n", bytes,
+                         static_cast<unsigned long long>(large_views_));
         ++live_views_;
         bytes_ += bytes;
         bool ready = true;
@@ -370,6 +694,7 @@ public:
             auto& tile = tiles_[p];
             // Previously watched tiles may have other dirty views waiting for refresh().
             if (!tile.primary) update(p, tile);
+            held_bytes_ += held_in(tile, (std::max)(p, cpu), (std::min)(p + tile_size, cpu + bytes));
             tile.views.push_back(id);
             ready &= !tile.retry;
         }
@@ -449,14 +774,19 @@ public:
             VkDeviceSize va;
         };
         std::vector<CallbackItem> callbacks;
+        std::size_t retired_views = 0;
         {
             std::lock_guard lock(mutex_);
             std::vector<std::size_t> ids;
             const Key key_start{begin > max_view_bytes_ ? begin - max_view_bytes_ : Address(0), 0};
-            for (auto it = keys_.lower_bound(key_start); it != keys_.end(); ++it) {
-                const auto& [key, id] = *it;
-                if (key.first >= end) break;
-                if (begin < key.first + key.second) ids.push_back(id);
+            std::size_t own = 0;  // the first `own` ids have copies of their own, the rest are answered from pages
+            for (const auto* keys : {&keys_, &page_keys_}) {
+                for (auto it = keys->lower_bound(key_start); it != keys->end(); ++it) {
+                    const auto& [key, id] = *it;
+                    if (key.first >= end) break;
+                    if (begin < key.first + key.second) ids.push_back(id);
+                }
+                if (keys == &keys_) own = ids.size();
             }
             std::vector<Key> stale_refused;
             const Key refused_start{begin > max_refused_bytes_ ? begin - max_refused_bytes_ : Address(0), 0};
@@ -466,14 +796,27 @@ public:
                 if (begin < key.first + key.second) stale_refused.push_back(key);
             }
             if (ids.empty() && stale_refused.empty()) return 0;
-            if (retire_ticket == kAfterExecutes && !ids.empty()) unstamped_.store(true, std::memory_order_release);
+            if (retire_ticket == kAfterExecutes && own) unstamped_.store(true, std::memory_order_release);
+            retired_views = ids.size();
             callbacks.reserve(ids.size());
+            std::vector<Key> unshared;  // shared answers that go with their views
             const std::size_t first_retired = retired_.size();
             for (const auto id : ids) {
                 View& v = views_[id];
                 if constexpr (!std::is_same_v<std::decay_t<Copy>, NoCopy>) {
-                    if (v.ready && final_copy(v.dst, reinterpret_cast<const std::uint8_t*>(v.source), v.size) ==
-                                       GeometryCopy::copied) {
+                    if (v.paged) {  // the view's bytes, into the slots of its pages
+                        bool copied = false;
+                        for (auto p = v.source & ~(tile_size - 1); p < v.source + v.size; p += tile_size) {
+                            const Address a = (std::max)(p, v.source), b = (std::min)(p + tile_size, v.source + v.size);
+                            if (final_copy(pages_.find(p)->data + (a - p), reinterpret_cast<const std::uint8_t*>(a),
+                                           b - a) != GeometryCopy::copied)
+                                continue;
+                            copied = true;
+                            uploaded_ += b - a;
+                        }
+                        final_copies_ += copied;
+                    } else if (v.ready && final_copy(v.dst, reinterpret_cast<const std::uint8_t*>(v.source), v.size) ==
+                                              GeometryCopy::copied) {
                         ++final_copies_;
                         uploaded_ += v.size;
                     }
@@ -484,21 +827,37 @@ public:
                     v.ready = false;
                 }
                 callbacks.push_back({v.source, v.size, v.va});
-                retired_.push_back({v.va, v.size, retire_ticket, 0});
+                if (!v.paged) retired_.push_back({v.va, v.size, retire_ticket, 0});  // a page keeps its slot
+                // The requests answered inside this view lose their answer with it, and what was made through those
+                // addresses is told to the caller as the view's own is.
+                for (const auto& [key, va] : v.shares) {
+                    callbacks.push_back({key.first, key.second, va});
+                    if (const auto it = shared_.find(key); it != shared_.end() && it->second.view == id) {
+                        shared_.erase(it);
+                        unshared.push_back(key);
+                    }
+                }
+                v.shares.clear();
             }
             if (!ids.empty()) {
                 std::unique_lock structure(structure_mutex_);
                 for (const auto id : ids) {
                     View& v = views_[id];
-                    keys_.erase({v.source, v.size});
-                    by_address_.erase(v.bda);
+                    if (v.paged) {
+                        page_keys_.erase({v.source, v.size});
+                    } else {
+                        keys_.erase({v.source, v.size});
+                        by_address_.erase(v.bda);
+                    }
                     v.alive = false;
                 }
             }
             {
                 std::unique_lock fast(fast_mutex_);
                 for (const auto id : ids) fast_.erase({views_[id].source, views_[id].size});
-                for (const auto& k : stale_refused) fast_.erase(k);
+                for (const auto& k : unshared) fast_.erase(k);
+                for (const auto& k : stale_refused)
+                    if (!shared_.contains(k)) fast_.erase(k);
             }
             // No resolve() or find() answers these views from here on, so a replay that begins now cannot name them:
             // they wait only for the replays begun so far.
@@ -519,7 +878,7 @@ public:
             retired_count_.store(retired_.size(), std::memory_order_release);
         }
         for (const auto& item : callbacks) on_retire(item.source, item.size, item.va);
-        return callbacks.size();
+        return retired_views;
     }
 
     // Frees backing storage for retired views whose GPU retire_ticket <= completed_ticket, returning their budget
@@ -630,13 +989,28 @@ public:
         for (const Address va : written_vas_) {
             const auto tile_it = tiles_.find(va);
             if (tile_it == tiles_.end()) continue;
-            const Tile& tile = tile_it->second;
+            Tile& tile = tile_it->second;
             const std::uint8_t* read = nullptr;
             bool read_done = false;
+            if (auto* page = pages_.find(va)) {  // once, however many views cover it
+                read = read_tile(va, copy);
+                read_done = true;
+                bool ok = true;
+                if (read) {
+                    std::memcpy(page->data, read, tile_size);
+                    ++page_copies_;
+                    uploaded_ += tile_size;
+                } else {
+                    ok = copy_page(page->data, va, copy);
+                }
+                page->stale = !ok;
+                page->version = tile.version;
+                if (!ok) tile.retry = retry_ = true;
+            }
             for (const auto id : tile.views) {
                 if (id >= marks_.size()) continue;  // made by resolve() during the walk above: filled whole there
                 View& v = views_[id];
-                if (!v.alive) continue;
+                if (!v.alive || v.paged) continue;
                 std::uint8_t& mark = marks_[id];
                 if (mark & (kPinned | kWhole)) continue;
                 if (!(mark & kTouched)) {
@@ -697,22 +1071,36 @@ public:
         }
     }
 
-    // The blocks the copies live in (TitleBufferWindows::for_each_block), without the views' locks.
-    const TitleBufferWindows& pool() const { return pool_; }
+    // The blocks the copies live in and the page store's windows (a window whole: where it has no page it reads zero),
+    // without the views' locks. f(device address, bytes).
+    template<class F>
+    void for_each_block(F&& f) const {
+        pool_.for_each_block(f);
+        pages_.for_each_window(f);
+    }
+    std::uint64_t layout_generation() const { return pool_.layout_generation() + pages_.layout_generation(); }
 
+    // What the device address `bda` reaches: `bytes` from it on, `host` the same bytes in the runtime's memory, of which
+    // `host_bytes` (when asked) follow there: all of them for a copy of its own, up to the end of the page in a window.
     bool lookup(VkDeviceAddress bda, std::uint64_t& host, std::uint64_t& bytes, std::uint64_t* source = nullptr,
-                bool* populated = nullptr) const {
+                bool* populated = nullptr, std::uint64_t* host_bytes = nullptr) const {
         std::shared_lock lock(structure_mutex_);
         auto it = by_address_.upper_bound(bda);
-        if (it == by_address_.begin()) return false;
-        --it;
-        const auto offset = bda - it->first;
-        const auto& v = views_[it->second];
-        if (!v.alive || offset >= v.size) return false;
-        bytes = v.size - offset;
-        host = reinterpret_cast<Address>(v.dst) + offset;
-        if (source) *source = v.source + offset;
-        if (populated) *populated = v.ready;
+        if (it != by_address_.begin()) {
+            --it;
+            const auto offset = bda - it->first;
+            const auto& v = views_[it->second];
+            if (v.alive && offset < v.size) {
+                bytes = v.size - offset;
+                host = reinterpret_cast<Address>(v.dst) + offset;
+                if (source) *source = v.source + offset;
+                if (populated) *populated = v.ready;
+                if (host_bytes) *host_bytes = bytes;
+                return true;
+            }
+        }
+        if (!pages_.lookup(bda, host, bytes, source, host_bytes)) return false;
+        if (populated) *populated = true;
         return true;
     }
     void report() const {
@@ -722,7 +1110,8 @@ public:
                              "cap refused %llu, retried ok %llu, evicted %llu (reaped %llu, retired %zu, copied at "
                              "retirement %llu), allocation failures %llu, uploads %llu (%llu bytes), watched tiles %zu, "
                              "reserved %llu bytes (%s)\n",
-                     keys_.size() + refused_.size(), live_views_, (unsigned long long)bytes_, (unsigned long long)ready_,
+                     keys_.size() + page_keys_.size() + refused_.size(), live_views_, (unsigned long long)bytes_,
+                     (unsigned long long)ready_,
                      (unsigned long long)(effective_cap() >> 20), (unsigned long long)cap_refusals_,
                      (unsigned long long)retries_succeeded_, (unsigned long long)evicted_,
                      (unsigned long long)reaped_, retired_.size(), (unsigned long long)final_copies_,
@@ -735,6 +1124,28 @@ public:
                      static_cast<unsigned long long>(dirty_refreshes_), static_cast<unsigned long long>(submissions_),
                      static_cast<unsigned long long>(refilled_), static_cast<unsigned long long>(tile_fills_),
                      std::chrono::duration<double>(refresh_time_).count(), static_cast<unsigned long long>(cleared_));
+        std::fprintf(stderr, "[rt] geometry duplication: %llu of %llu bytes copied were held by another copy already; "
+                             "%llu copies (%llu bytes) lay wholly inside one; sharing %s: %llu requests answered inside "
+                             "a larger copy (%llu bytes not copied), %zu of them live\n",
+                     static_cast<unsigned long long>(held_bytes_), static_cast<unsigned long long>(copied_bytes_),
+                     static_cast<unsigned long long>(inside_copies_), static_cast<unsigned long long>(inside_bytes_),
+                     share_ ? "on" : "off", static_cast<unsigned long long>(share_answers_),
+                     static_cast<unsigned long long>(share_bytes_), shared_.size());
+        if (!paging_) return;
+        const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::fprintf(stderr, "[rt] geometry pages (level %u): %zu title pages have a slot (%llu bytes reserved in %zu "
+                             "blocks), %zu windows; %zu views live from pages, %llu made (%llu bytes asked), %llu page "
+                             "copies, %llu bind failures; own copies made: written %llu (%llu bytes), not known to be "
+                             "read %llu (%llu), unaligned %llu (%llu), too large %llu (%llu), no window %llu (%llu), "
+                             "no room for pages %llu (%llu)\n",
+                     paging_,
+                     pages_.page_count(), u(pages_.reserved()), pages_.block_count(), pages_.window_count(),
+                     page_keys_.size(), u(page_views_), u(page_view_bytes_), u(page_copies_), u(bind_failures_.load()),
+                     u(own_count_[own_written]), u(own_bytes_[own_written]), u(own_count_[own_unknown]),
+                     u(own_bytes_[own_unknown]), u(own_count_[own_unaligned]),
+                     u(own_bytes_[own_unaligned]), u(own_count_[own_too_large]), u(own_bytes_[own_too_large]),
+                     u(own_count_[own_no_window]), u(own_bytes_[own_no_window]), u(own_count_[own_no_room]),
+                     u(own_bytes_[own_no_room]));
     }
     template<class Device>
     void release(Device& d) {
@@ -747,6 +1158,7 @@ public:
         {
             std::unique_lock structure(structure_mutex_);
             keys_.clear();
+            page_keys_.clear();
             by_address_.clear();
             views_.clear();
         }
@@ -755,6 +1167,7 @@ public:
             fast_.clear();
         }
         refused_.clear();
+        shared_.clear();
         max_view_bytes_ = 0;
         max_refused_bytes_ = 0;
         free_ids_.clear();
@@ -764,7 +1177,9 @@ public:
         live_views_ = 0;
         bytes_ = 0;
         ready_ = 0;
+        std::unique_lock structure(structure_mutex_);
         pool_.release(d);
+        pages_.release(d);
     }
 };
 } // namespace rt::d3d12

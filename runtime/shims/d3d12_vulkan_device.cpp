@@ -2259,6 +2259,15 @@ bool lazy_graphics_pipelines() {
     return lazy;
 }
 
+// LEONIDA_CONSERVATIVE_RASTER_FALLBACK=1: on a device without conservative rasterization (no
+// VK_EXT_conservative_rasterization, as the GCN 4 cards), a pipeline that asks for it is made without it instead of
+// being refused: its draws then miss pixels a triangle only touches, in place of drawing nothing at all. Off by default.
+// Read at each such pipeline, which is rare.
+bool conservative_raster_fallback() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"LEONIDA_CONSERVATIVE_RASTER_FALLBACK", value, 2) == 1 && value[0] == L'1';
+}
+
 // Texture descriptions the console accepts and a PC GPU may not: an R9G9B9E5 render target (RDNA2 renders and
 // stores to it; NVIDIA only samples it) and an sRGB RGBA8 or BGRA8 texture with unordered access. The title asks
 // GetResourceAllocationInfo for them at boot and asserts when the answer is "invalid", so the device gives them a
@@ -3018,6 +3027,9 @@ struct DeviceState {
             prewarm::Options options;
             options.budget_ms = count("LEONIDA_PIPELINE_PREWARM_BUDGET_MS", prewarm::default_budget_ms);
             options.max_entries = std::size_t(count("LEONIDA_PIPELINE_PREWARM_MAX_ENTRIES", prewarm::default_max_entries));
+            char merge[3]{};
+            options.merge_runs = GetEnvironmentVariableA("LEONIDA_PIPELINE_PREWARM_MERGE", merge, sizeof(merge)) == 1 &&
+                                 merge[0] == '1';
             auto plan = prewarm::load_plan(path, pso_identity.vendor, pso_identity.device, options);
             std::fprintf(stderr, "%s\n", plan.message.c_str());
             if (plan) prewarm_plan = std::make_unique<const prewarm::Plan>(std::move(plan));
@@ -3612,14 +3624,15 @@ struct DeviceState {
             *this, rt::d3d12::GeometryViews::kAfterExecutes, completed_ticket,
             [this](std::uintptr_t source, std::size_t size, VkDeviceSize va) {
                 forget_geometry_alias(source, size, va);
-                forget_pool_span(va);
+                forget_pool_span(va, size);
             },
             copy_geometry);
     }
-    void forget_pool_span(VkDeviceSize va) {
+    void forget_pool_span(VkDeviceSize va, std::size_t bytes) {
         std::lock_guard windows(title_window_mutex);
-        const auto it = std::find_if(pool_spans.begin(), pool_spans.end(),
-                                     [&](const PoolSpan& span) { return span.geometry && span.shader_va == va; });
+        const auto it = std::find_if(pool_spans.begin(), pool_spans.end(), [&](const PoolSpan& span) {
+            return span.geometry && span.shader_va == va && span.size == bytes;
+        });
         if (it == pool_spans.end()) return;
         pool_span_bytes -= it->size;
         pool_spans.erase(it);
@@ -3799,6 +3812,19 @@ struct DeviceState {
         if (!leonida::texture_memory_readable(reinterpret_cast<std::uintptr_t>(from), size)) return Result::unreadable;
         return copy_guarded(to, from, size, false) ? Result::copied : Result::interrupted;
     }
+    // LOCAL (geometry pages): what the view being resolved on this thread does with a copy, as the call making it says
+    // (TitleVaAliases::WritingView, ReadingView). A V# in the console's own tables does not say.
+    static rt::d3d12::GeometryUse geometry_use() {
+        if (leonida::TitleVaAliases::writing_depth()) return rt::d3d12::GeometryUse::written;
+        return leonida::TitleVaAliases::reading_depth() ? rt::d3d12::GeometryUse::read
+                                                        : rt::d3d12::GeometryUse::unknown;
+    }
+    // A stream-pool extent is geometry the GPU reads, whoever asks for it, unless the asker writes.
+    static rt::d3d12::GeometryUse pool_use() {
+        return leonida::TitleVaAliases::writing_depth() ? rt::d3d12::GeometryUse::written
+                                                        : rt::d3d12::GeometryUse::read;
+    }
+    bool geometry_pages_supported() const { return context && context->binds_geometry_pages(); }
     std::uint64_t geometry_va(std::uint64_t guest, std::uint64_t span, bool read_only) {
         if (!geometry.cap() || !span || !guest || !watch_shadow_writes()) return 0;
         const auto cpu = leonida::title_gpu_views::to_cpu(guest, span);
@@ -3812,11 +3838,12 @@ struct DeviceState {
             if (!read_only && !leonida::title_gpu_views::other_view(cpu)) {
                 // A copy that exists, or a refusal still standing, is the answer for either kind of page; most of a
                 // console heap's V#s end here, thousands per submission.
-                if (std::uint64_t known = 0; geometry.answered(cpu, span, known)) return known;
+                if (std::uint64_t known = 0; geometry.answered(cpu, span, known, geometry_use())) return known;
                 if (!leonida::address_is_mapped_view(cpu)) return geometry.find(cpu, span);
             }
         }
-        return geometry.resolve(*this, cpu, span, copy_geometry);
+        // A shader or a build reads it: shared will do, and pages unless the view is one the GPU writes through.
+        return geometry.resolve(*this, cpu, span, copy_geometry, true, geometry_use());
     }
 
     // LEONIDA_STREAM_BUFFER_WINDOWS=0: a window may not come from a block outside the arena.
@@ -4079,7 +4106,7 @@ struct DeviceState {
         const auto twin_start = twin_view - (source - extent.start);
         std::uint64_t shader = 0;
         if (geometry.cap() && watch_shadow_writes() && !context->knows_buffer_va(extent.start, extent.size))
-            shader = geometry.resolve(*this, extent.start, extent.size, copy_geometry);
+            shader = geometry.resolve(*this, extent.start, extent.size, copy_geometry, false, pool_use());
         const bool geometry_copy = shader != 0;
         if (!shader) shader = make_title_window(extent.start, extent.size);
         if (!shader) return reuse() || unbacked();
@@ -4142,7 +4169,7 @@ struct DeviceState {
         const std::uint64_t twin_start = twin_view - (source - cover.start);
         std::uint64_t shader = 0;
         if (geometry.cap() && watch_shadow_writes() && !context->knows_buffer_va(cover.start, cover.size))
-            shader = geometry.resolve(*this, cover.start, cover.size, copy_geometry);
+            shader = geometry.resolve(*this, cover.start, cover.size, copy_geometry, false, pool_use());
         const bool geometry_copy = shader != 0;
         if (!shader) shader = make_title_window(cover.start, cover.size, credit);
         if (!shader) return false;
@@ -4327,6 +4354,7 @@ struct DeviceState {
         bytes = std::max<std::uint64_t>(bytes, 1);
         if (va > UINT64_MAX - bytes) return false;
         auto& aliases = leonida::title_va_aliases();
+        const leonida::TitleVaAliases::ReadingView reading(!gpu);  // a build input
         if (!gpu) {
             if (const std::uint64_t copy = geometry_va(va, bytes, true)) {
                 out = copy;
@@ -4335,7 +4363,10 @@ struct DeviceState {
                 return true;
             }
         }
-        const std::uint64_t to = aliases.resolve(va, bytes, leonida::TitleVaAliases::bvh_address);
+        const std::uint64_t to = [&] {
+            const leonida::TitleVaAliases::WritingView writing(gpu);
+            return aliases.resolve(va, bytes, leonida::TitleVaAliases::bvh_address);
+        }();
         std::uint64_t shader = 0, available = 0;
         if (aliases.range_of(va, shader, available)) {
             // The range the address is in must be the one it was translated by, and reach past the last byte: a
@@ -5053,8 +5084,9 @@ struct DeviceState {
                 leonida::mesh_probe::Probe::get().configure(
                     {arena.buffer, mesh_scratch_offset, at, probe_bytes, arena.mapped + at, arena.size,
                      [this](std::uint64_t va, std::uint64_t& room) -> const std::uint8_t* {
-                         std::uint64_t host = 0;
-                         if (!geometry.cap() || !geometry.lookup(arena.address + va, host, room)) return nullptr;
+                         std::uint64_t host = 0, reach = 0;
+                         if (!geometry.cap() || !geometry.lookup(arena.address + va, host, reach, nullptr, nullptr, &room))
+                             return nullptr;
                          return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(host));
                      }});
                 std::fprintf(stderr, "[rt] meshprobe: %llu MiB at arena offset 0x%llx, every %.0f s\n",
@@ -6831,7 +6863,7 @@ struct DeviceState {
     void update_gpu_backed(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& gone) {
         const auto start = std::chrono::steady_clock::now();
         const std::uint64_t generation = backing_generation.load(std::memory_order_relaxed);
-        const std::uint64_t blocks = geometry.pool().layout_generation() + external_windows.layout_generation();
+        const std::uint64_t blocks = geometry.layout_generation() + external_windows.layout_generation();
         const bool changed = generation != gpu_backed_generation || blocks != gpu_backed_blocks;
         if (changed && (gpu_backed_generation == ~0ull || start - gpu_backed_at >= std::chrono::milliseconds(100))) {
             gpu_backed_generation = generation;
@@ -6849,7 +6881,7 @@ struct DeviceState {
                 const std::uint64_t offset = address - arena.address;
                 if (address && bytes && offset <= UINT64_MAX - bytes) gpu_backed.emplace_back(offset, offset + bytes);
             };
-            geometry.pool().for_each_block(block);
+            geometry.for_each_block(block);
             external_windows.for_each_block(block);
             leonida::merge_console_heap_spans(gpu_backed);
             // What a V# can name: 48 bits, or +-2^47 around heap_base with signed offsets.
@@ -6979,7 +7011,7 @@ struct DeviceState {
         }
         std::lock_guard lock(guard.mutex);
         const std::uint64_t generation = backing_generation.load(std::memory_order_relaxed);
-        const std::uint64_t blocks = geometry.pool().layout_generation() + external_windows.layout_generation();
+        const std::uint64_t blocks = geometry.layout_generation() + external_windows.layout_generation();
         if (generation != guard.generation || blocks != guard.blocks || heap_signature != guard.heaps) {
             guard.generation = generation;
             guard.blocks = blocks;
@@ -6998,7 +7030,7 @@ struct DeviceState {
                 const std::uint64_t offset = address - arena.address;
                 if (address && bytes) spans.emplace_back(offset, offset + bytes);
             };
-            geometry.pool().for_each_block(block);
+            geometry.for_each_block(block);
             external_windows.for_each_block(block);
             guard.words_written += guard.table->assign(spans, [&](std::size_t i, std::uint32_t v) {
                 std::atomic_ref(guard.words[i]).store(v, std::memory_order_relaxed);
@@ -13415,10 +13447,16 @@ public:
         const D3D12_RASTERIZER_DESC& r = desc.RasterizerState;
         if (r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF &&
             r.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) return invalid_at(__LINE__);
+        bool conservative_dropped = false;
         if (r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON) {
             if (device_.conservative_raster_tier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) {
-                log_once("conservative rasterization needs enabled VK_EXT_conservative_rasterization and Tier 1 precision", 1);
-                return invalid_at(__LINE__);
+                if (!conservative_raster_fallback()) {
+                    log_once("conservative rasterization needs enabled VK_EXT_conservative_rasterization and Tier 1 precision", 1);
+                    return invalid_at(__LINE__);
+                }
+                log_once("a pipeline that asks for conservative rasterization is made without it "
+                         "(LEONIDA_CONSERVATIVE_RASTER_FALLBACK)", 1);
+                conservative_dropped = true;
             }
             // A mesh pipeline has no input assembler, so its stream need not set the topology type: what is rasterized
             // is the module's output, and it has to be triangles as well.
@@ -13687,7 +13725,7 @@ public:
         recipe_.divisors = std::move(divisors);
         recipe_.assembly = assembly;
         recipe_.raster = raster;
-        recipe_.conservative = r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        recipe_.conservative = r.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON && !conservative_dropped;
         recipe_.multisample = multisample;
         graphics_.samples = samples;
         graphics_.sample_grid_1 = device_.sample_grid_1;
@@ -16260,6 +16298,12 @@ public:
             [](void* device, std::uint64_t table, std::uint32_t descriptors) {
                 static_cast<DeviceState*>(device)->scan_title_table(table, descriptors);
             });
+        if (info.geometry_page_queue &&
+            !state_.context->configure_page_binds(
+                info.geometry_page_queue,
+                [state = &state_](std::vector<leonida::GeometryPageBind>& out) { state->geometry.take_page_binds(out); },
+                [state = &state_] { state->geometry.note_bind_failure(); }))
+            std::fprintf(stderr, "[rt] d3d12: geometry pages are off: their binds cannot be set up\n");
         leonida::title_va_aliases().set_noter([](void* device, std::uint64_t va, std::uint64_t bytes) {
             static_cast<DeviceState*>(device)->note_title_write(va, bytes);
         });
@@ -19867,6 +19911,8 @@ public:
             buffer.oob_select = leonida::gfx10::OobSelect::structured;
         }
         const auto bytes = std::uint64_t(buffer.num_records) * (buffer.stride ? buffer.stride : 1);
+        // A buffer SRV is only read. One bound for a console heap is rewritten from there, as the title's own V#s are.
+        const leonida::TitleVaAliases::ReadingView reading(!state_.has_console_descriptor_copy(destination.ptr));
         const auto copy = placed ? state_.geometry_va(buffer.address, bytes, true) : 0;
         if (copy) {
             // CPU readers and descriptor copies retain the guest address. The heap's shader mirror
@@ -20098,6 +20144,7 @@ public:
         buffer.oob_select = typed ? g::OobSelect::structured
                                   : structured ? g::OobSelect::structured_with_offset : g::OobSelect::raw;
         const std::uint64_t target = buffer.address;
+        const leonida::TitleVaAliases::WritingView writing;  // the view and its counter
         buffer.address = state_.vsharp_address(buffer.address,
                                         std::uint64_t(buffer.num_records) * (buffer.stride ? buffer.stride : 1));
         // No backing: no records, so loads return 0 and stores are dropped (never a raw title base).
@@ -23851,6 +23898,31 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             queue_infos.push_back(q);
         }
     }
+    // LOCAL (geometry pages): a queue of its own for the page binds, taken back from the copy or compute queues where
+    // the family has no other (the RX 580: one of its two DMA queues).
+    leonida::SparseBindQueue page_queue;
+    if (rt::d3d12::GeometryViews::paging_setting()) {
+        if (!graphics_family_only(queue_test_settings) && chosen_features.sparseResidencyBuffer &&
+            leonida::supports_sparse_tile_aliasing(chosen_features, chosen.sparseProperties))
+            page_queue = leonida::pick_sparse_bind_queue(families, picked, compute_count, copy_count);
+        if (page_queue.family == UINT32_MAX) {
+            std::fprintf(stderr, "[rt] d3d12: LEONIDA_GEOMETRY_PAGES: this device has no sparse buffers or no queue to "
+                                 "bind them on; geometry copies are made as without it\n");
+        } else {
+            const auto asked = std::find_if(queue_infos.begin(), queue_infos.end(), [&](const auto& q) {
+                return q.queueFamilyIndex == page_queue.family;
+            });
+            if (asked != queue_infos.end()) {
+                asked->queueCount = std::max(asked->queueCount, page_queue.index + 1);
+            } else {
+                VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                q.queueFamilyIndex = page_queue.family;
+                q.queueCount = page_queue.index + 1;
+                q.pQueuePriorities = priorities.data();
+                queue_infos.push_back(q);
+            }
+        }
+    }
     VkPhysicalDeviceFeatures enable{};
     enable.sparseBinding = chosen_features.sparseBinding;
     enable.sparseResidencyBuffer = chosen_features.sparseResidencyBuffer;
@@ -24335,6 +24407,12 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         VkQueue q = VK_NULL_HANDLE;
         get_queue(owned.device, info.copy_family, i, &q);
         info.copy_queues.push_back(q);
+    }
+    if (page_queue.family != UINT32_MAX) {
+        get_queue(owned.device, page_queue.family, page_queue.index, &info.geometry_page_queue);
+        std::fprintf(stderr, "[rt] d3d12: geometry pages are bound on queue %u of family %u (%u compute and %u copy "
+                             "queues left)\n",
+                     page_queue.index, page_queue.family, compute_count, copy_count);
     }
     info.queue = info.command_queues[0];
     info.max_push_constants_size = chosen.limits.maxPushConstantsSize;
@@ -24961,6 +25039,10 @@ bool has_global_realtime_privilege() {
     }
     CloseHandle(token);
     return enabled != FALSE;
+}
+
+std::uint64_t geometry_page_views_for_test() {
+    return GeometryViews::page_views_in_process().load(std::memory_order_relaxed);
 }
 
 void set_global_realtime_privilege_override_for_test(int state) {

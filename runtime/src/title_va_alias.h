@@ -41,6 +41,38 @@ public:
     static constexpr const char* kKindNames[kind_count] = {"root view", "created view", "table V#", "vertex view",
                                                            "index view", "BVH build address"};
 
+    // LOCAL (geometry pages): while a view the GPU writes through is resolved on this thread, a geometry copy made for
+    // it is its own and not answered from the shared pages (DeviceState::geometry_va). A plain counter on purpose: a
+    // thread_local with a destructor adds TLS callbacks this image must not have.
+    static unsigned& writing_depth() {
+        thread_local unsigned depth = 0;
+        return depth;
+    }
+    class WritingView {
+        const unsigned add_;
+
+    public:
+        explicit WritingView(bool writable = true) : add_(writable ? 1u : 0u) { writing_depth() += add_; }
+        ~WritingView() { writing_depth() -= add_; }
+        WritingView(const WritingView&) = delete;
+        WritingView& operator=(const WritingView&) = delete;
+    };
+    // LOCAL (geometry pages): likewise while a view is resolved that the call making it says is only read
+    // (LEONIDA_GEOMETRY_PAGES=1 pages no other).
+    static unsigned& reading_depth() {
+        thread_local unsigned depth = 0;
+        return depth;
+    }
+    class ReadingView {
+        const unsigned add_;
+
+    public:
+        explicit ReadingView(bool reads = true) : add_(reads ? 1u : 0u) { reading_depth() += add_; }
+        ~ReadingView() { reading_depth() -= add_; }
+        ReadingView(const ReadingView&) = delete;
+        ReadingView& operator=(const ReadingView&) = delete;
+    };
+
     // An address in the title's memory: true, with `shader_va` what a shader must be given (0 when no copy can be
     // made: the view is then written with a zero-size range, never with the raw address). False: not the title's
     // memory (an arena VA, a buffer of the layer's).

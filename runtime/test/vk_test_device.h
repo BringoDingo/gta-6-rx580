@@ -96,6 +96,10 @@ public:
     bool bc = false;  // textureCompressionBC enabled
     bool all_queue_types = false;
     VkQueue compute_queue = VK_NULL_HANDLE, copy_queue = VK_NULL_HANDLE;
+    // LOCAL (geometry pages): set before initialize() to also get a queue for sparse binds
+    // (VulkanDeviceInfo::geometry_page_queue), where the device has sparse buffers and such a queue; else null.
+    bool request_page_queue = false;
+    VkQueue page_queue = VK_NULL_HANDLE;
     std::uint32_t compute_family = 0, copy_family = 0;
     std::vector<VkQueueFamilyProperties> families;
     VkPhysicalDeviceFeatures enabled{};  // the core features enabled on `device`
@@ -486,6 +490,24 @@ private:
             sharing_.push_back(f);
         }
         VkPhysicalDeviceFeatures enable{};
+        leonida::SparseBindQueue pages;
+        if (request_page_queue && features.features.sparseBinding && features.features.sparseResidencyBuffer &&
+            features.features.sparseResidencyAliased) {
+            std::uint32_t compute_count = compute_family != family ? 1u : 0u;
+            std::uint32_t copy_count = copy_family != family && copy_family != compute_family ? 1u : 0u;
+            pages = leonida::pick_sparse_bind_queue(families, {family, compute_family, copy_family}, compute_count,
+                                                    copy_count);
+            if (pages.family != UINT32_MAX && pages.index == 0) {  // a family not asked for yet
+                VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+                q.queueFamilyIndex = pages.family;
+                q.queueCount = 1;
+                q.pQueuePriorities = priority.data();
+                queue_infos.push_back(q);
+                enable.sparseBinding = enable.sparseResidencyBuffer = enable.sparseResidencyAliased = VK_TRUE;
+            } else {
+                pages.family = UINT32_MAX;
+            }
+        }
         storage_image_extended_formats = features.features.shaderStorageImageExtendedFormats == VK_TRUE;
         enable.shaderStorageImageExtendedFormats = storage_image_extended_formats;
         if (request_multi_draw_indirect) enable.multiDrawIndirect = features.features.multiDrawIndirect;
@@ -798,6 +820,7 @@ private:
         queue = queues[0];
         fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, compute_family, 0, &compute_queue);
         fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, copy_family, 0, &copy_queue);
+        if (pages.family != UINT32_MAX) fn<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(device, pages.family, 0, &page_queue);
         instance_fn<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(physical,
                                                                                                     &memory_);
         VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

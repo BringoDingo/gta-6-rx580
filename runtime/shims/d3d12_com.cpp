@@ -377,7 +377,7 @@ public:
         address(compute_, index, va, rt::rootsig::ParamType::Descriptor);
     }
     void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) override {
-        address(compute_, index, va, rt::rootsig::ParamType::Descriptor);
+        address(compute_, index, va, rt::rootsig::ParamType::Descriptor, true);
     }
     void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) override {
         address(compute_, index, table.ptr, rt::rootsig::ParamType::Table);
@@ -395,7 +395,7 @@ public:
         address(graphics_, index, va, rt::rootsig::ParamType::Descriptor);
     }
     void STDMETHODCALLTYPE SetGraphicsRootUnorderedAccessView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) override {
-        address(graphics_, index, va, rt::rootsig::ParamType::Descriptor);
+        address(graphics_, index, va, rt::rootsig::ParamType::Descriptor, true);
     }
     void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable");
@@ -1550,10 +1550,11 @@ private:
                                  "array is not written yet)\n");
     }
 
-    void address(RootState& state, UINT index, std::uint64_t va, rt::rootsig::ParamType type) {
+    // `writable`: a root UAV, which the GPU may write through (a title copy made for it is its own).
+    void address(RootState& state, UINT index, std::uint64_t va, rt::rootsig::ParamType type, bool writable = false) {
         if (list_.closed()) return;
         if (defer([=, compute = &state == &compute_](GraphicsCommandList& l) {
-                l.address(compute ? l.compute_ : l.graphics_, index, va, type);
+                l.address(compute ? l.compute_ : l.graphics_, index, va, type, writable);
             }))
             return;
         const RootArgumentLayout::Parameter* p = parameter(state, index, type);
@@ -1564,6 +1565,8 @@ private:
         // A table in a console descriptor heap is read from the heap's arena copy (console_descriptor_table_va).
         if (type == rt::rootsig::ParamType::Descriptor) {
             const std::uint64_t raw = va;
+            const leonida::TitleVaAliases::WritingView writing(writable);
+            const leonida::TitleVaAliases::ReadingView reading(!writable);  // a root SRV or CBV
             va = leonida::title_va_aliases().resolve(va, kRootViewBytes, leonida::TitleVaAliases::root_view);
             // No copy for the title's memory: the root view is 0, so the shader reads the arena's zero page instead
             // of storing at heap_base + a raw title address.
@@ -1862,7 +1865,8 @@ private:
                 address(graphics_, arg.ShaderResourceView.RootParameterIndex, 0, rt::rootsig::ParamType::Descriptor);
                 break;
             case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
-                address(graphics_, arg.UnorderedAccessView.RootParameterIndex, 0, rt::rootsig::ParamType::Descriptor);
+                address(graphics_, arg.UnorderedAccessView.RootParameterIndex, 0, rt::rootsig::ParamType::Descriptor,
+                        true);
                 break;
             default: return check(false);  // signature creation excludes other non-terminal arguments
             }

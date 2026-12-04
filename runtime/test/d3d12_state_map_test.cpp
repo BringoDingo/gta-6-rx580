@@ -384,6 +384,47 @@ static int state_map_tests() {
         CHECK(bc_copy(0, 16, 16, 1, false, {}, p) == ReplayResult::invalid_copy);
     }
 
+    // A texture made without its top level (mip_drop), as the retail run met it: BC3 sRGB blocks copied from an
+    // RGBA32 uint texture into D3D12 mip 0. That copy alone is left out; any other bad subresource is still refused.
+    {
+        ResourceBinding kept = color;
+        kept.format = VK_FORMAT_BC3_SRGB_BLOCK;
+        kept.width = kept.height = 512;  // the image's own base level: D3D12 mip 1
+        kept.depth = 1;
+        kept.mip_levels = 10;
+        kept.mip_drop = 1;
+        kept.array_layers = 2;
+        ResourceBinding blocks = color;
+        blocks.format = VK_FORMAT_R32G32B32A32_UINT;
+        blocks.width = blocks.height = 256;
+        blocks.depth = 1;
+        blocks.mip_levels = 1;
+        blocks.array_layers = 1;
+        detail::Prepared p{};
+        const auto into = [&](const ResourceBinding& dst, std::uint32_t dst_sub, std::uint32_t src_sub, CopyBox box) {
+            p = {};
+            p.binding = dst;
+            p.source = blocks;
+            CopyTexture c{};
+            c.dst = {1, false, dst_sub, 0, 0, 0, 0, 0};
+            c.src = {2, false, src_sub, 0, 0, 0, 0, 0};
+            c.has_box = true;
+            c.box = box;
+            return detail::prepare_texture_copy(c, p);
+        };
+        const CopyBox top{0, 0, 0, 256, 256, 1}, next{0, 0, 0, 128, 128, 1};
+        CHECK(into(kept, 0, 0, top) == ReplayResult::success && p.skip);  // layer 0, the dropped level
+        CHECK(p.image_copies.empty() && p.staged_reads.empty() && p.staged_writes.empty());
+        CHECK(into(kept, 11, 0, top) == ReplayResult::success && p.skip);  // layer 1, the dropped level
+        CHECK(into(kept, 1, 0, next) == ReplayResult::success && !p.skip);  // the first level that is kept
+        CHECK(p.image_copies.size() == 1 && p.image_copies[0].dstSubresource.mipLevel == 0);
+        CHECK(into(kept, 22, 0, top) == ReplayResult::invalid_subresource && !p.skip);  // past the end
+        CHECK(into(kept, 0, 5, top) == ReplayResult::invalid_subresource && !p.skip);   // no such source level
+        ResourceBinding whole = kept;
+        whole.mip_drop = 0;
+        CHECK(into(whole, 20, 0, top) == ReplayResult::invalid_subresource && !p.skip);
+    }
+
     ResourceBinding depth_stencil = color;
     depth_stencil.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     depth_stencil.mip_levels = 2;

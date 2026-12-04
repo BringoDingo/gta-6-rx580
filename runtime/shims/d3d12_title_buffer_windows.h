@@ -18,6 +18,7 @@ namespace rt::d3d12 {
 // Sub-ranges freed via free() are coalesced for reuse; one empty standard 4 MiB block is kept as a spare and any
 // other empty block releases its Vulkan buffer and memory.
 class TitleBufferWindows {
+    friend class GeometryPages;  // LOCAL (geometry pages): its slot blocks take the same memory types
     static constexpr VkDeviceSize kBlockSize = 4ull << 20;
     struct Block {
         VkBuffer buffer{};
