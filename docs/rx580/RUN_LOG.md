@@ -397,3 +397,53 @@ So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or t
   - Not established: why so many passes are sized to zero groups (some may be unused records by design).
   - After the run the probe gained an input capture (user data, the two descriptor tables, the buffers they name, the
     visible list). Built and tried on made-up data only; not yet run in the game.
+
+- THE WORLD DRAWS (2026-12-03, bis41; pack D, bis40 settings plus the memory budgets below; local run). Ran 28 min,
+  ended when the game window was closed. No hardware error logged during it. Page file 16.9 GB throughout, lowest C:
+  free 16.5 GB, lowest free RAM 5.3 GB, peak commit 37.6 GB.
+  - Settings that were new: LEONIDA_TITLE_WINDOWS_MB=512, LEONIDA_GEOMETRY_MB=3072, LEONIDA_GEOMETRY_HOST=1 (system
+    memory, write-back; this card has no Resizable BAR), LEONIDA_ARENA_MB=3072 (the device caps it at 2048). No earlier
+    run had set the window or geometry budget; every checked log had run out of the 64 MiB window default, and with
+    geometry copies off a console-heap V# into title memory that nothing else mapped read zero records.
+  - Picture: from frame 8506, buildings, ground, fence, a bus and people draw, where bis40's view at its prompt
+    (frames about 13,900 to 14,400) was an empty sky. (Frame numbers are not comparable between runs: they depend on
+    how fast the loading screens ran. bis40's capture ring had wrapped, so its ring_000 is not frame 8506.) The
+    take-control prompt is on screen by frame 8581 and the view turns by frame 8656. Faults seen: flat screen-aligned
+    square blocks, missing walls and roof indoors, people seated on nothing, missing clothing.
+  - Mesh probe: 29,847 visible triangles in the sampled groups of frame 8304 and 140,218 in frame 8364 (bis40's sunrise
+    frames: 10 to 865). Not the same frames or moments, so not a like-for-like count.
+  - Budgets: the geometry cap filled at about 15 min (236k copies, 3.2 GB over about 1.8 GB of watched pages; about 40k
+    further ranges refused; nothing evicted). The arena filled too and fell back to separate buffers. The probe's new
+    input capture mostly failed: the table pointers lay above the arena and outside the geometry copies.
+  - Dropped indexed indirect draws in the census: wind-swayed foliage, distant window emissives, particles and a
+    screen tile grid. The tile grid may be what leaves the square blocks (not tested).
+  - Speed: about 15 to 22 fps early, 0.2 to 0.7 fps once the world was loading, about 0.4 at the end. The submitting
+    thread was busy over 90% of the wall time; the GPU waited on it. Per submission: descriptor heaps 35 to 55 ms,
+    shadow and window refresh 20 to 30 ms, geometry refresh about 8 ms, replay 6 to 16 ms.
+  - Part of the heap time: geometry_va asked VirtualQuery about the title page of each V# not already aliased.
+    VirtualQuery's cost grows with the run of like pages after the address (a test on mapped sections: about 7 us per
+    MiB); in the running game, over 89 addresses, median 9 us, mean 139 to 159 us, worst 6 ms.
+    QueryVirtualMemoryInformation (region information) took a flat 3.3 to 3.7 us and agreed on mapped or not in all 89.
+    vsharp-resolve cost about 27 us a call here against 7 us in bis40.
+- After bis41 (built, not yet run in the game): geometry_va answers from an existing copy or a standing refusal before
+  asking about the page, and otherwise uses the region-information query. A fix for the dropped indexed indirect draws
+  without maintenance5 (index count bounded in the clamp pass) is in the build, off unless LEONIDA_INDEXED_INDIRECT=1.
+  On the card: geometry_views (86 checks), title_memory_map, indirect_clamp, indirect_clamp_safety,
+  indirect_topology_and_stats, d3d12_indirect_zero and d3d12_unmapped_vsharp (also with geometry copies) pass.
+- bis42 (2026-12-03): GPU hang, then the PC reset. bis41 settings with the speed fix, LEONIDA_INDEXED_INDIRECT=1,
+  4096 MiB of geometry copies, and the mesh probe and unbacked-V# listing off. About 7 min in (15,000 submissions,
+  11 to 15 fps just before) the direct queue stopped making progress; Windows reported a graphics driver reset
+  (LiveKernelEvent 141) about 75 s later (TdrDelay is 60 s on this machine) and vkQueueSubmit returned device lost.
+  About half a minute after that the machine reset with a fatal processor error (WHEA 18, cache hierarchy, bank 5; the
+  same code as the two on 12-03 afternoon, one of which was during a build, and one on 11-26). Geometry at the last
+  report: 62.6k copies, 3.8 GB, none refused. Not established: which submission's work hung the card. The indexed
+  draws are the only new GPU work in this run, which makes them the first suspect; they stay off until shown safe.
+  The speed fix was not judged. No frame was captured.
+- bis43 (2026-12-03): GPU hung again with indexed draws off, then the PC reset. bis42 settings without
+  LEONIDA_INDEXED_INDIRECT. Passed bis42's hang point, 11 to 15 fps on the loading screens (the speed fix:
+  vsharp-resolve about 7 ms a submission against 23 in bis41), then a dark 3D scene at about 0.4 to 0.75 fps. The 4096
+  MiB geometry cap filled (about 127k refusals). Submissions stopped about 19 min in; Windows logged six display driver
+  hang-and-recover events over the next 9 min (LiveKernelEvent 141), then an unclean restart with no processor error
+  recorded. The runtime never reported device lost, so the watcher that ends it on VK_ERROR_DEVICE_LOST did not act.
+  So indexed draws are not needed for the hang. Both hung runs had the new build and 4096 MiB of geometry copies; bis41
+  (old build, 3072 MiB) ran 28 min without one. Which of these, or the machine, is at fault is not established.
