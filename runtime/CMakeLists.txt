@@ -4197,6 +4197,15 @@ if(TARGET Vulkan::Headers)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_user_data.comp
         COMMENT "Compiling the compute test shader"
         VERBATIM)
+      # LOCAL: the same for a GPU with 128 bytes of push constants (cs_user_data.comp, TAIL_BLOCK).
+      set(LEONIDA_TEST_CS_TAIL ${CMAKE_CURRENT_BINARY_DIR}/generated/cs_user_data_tail.spv)
+      add_custom_command(
+        OUTPUT ${LEONIDA_TEST_CS_TAIL}
+        COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} -V --target-env vulkan1.3 -DTAIL_BLOCK -o ${LEONIDA_TEST_CS_TAIL}
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_user_data.comp
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_user_data.comp
+        COMMENT "Compiling the compute test shader (tail block)"
+        VERBATIM)
       add_executable(d3d12_compute_test test/d3d12_compute_test.cpp shims/d3d12_xs_device.cpp shims/d3d12_xs_pso_stream.cpp ${LEONIDA_TEST_CS})
       target_link_libraries(d3d12_compute_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -4218,10 +4227,11 @@ if(TARGET Vulkan::Headers)
                            ENVIRONMENT "LEONIDA_COMPILE_THREADS=1")
       # A buffer at the title's own VA (device slot 133) read by the same shader through a root view and a V#.
       add_executable(d3d12_title_va_test test/d3d12_title_va_test.cpp shims/d3d12_xs_device.cpp
-                     test/xmem_geometry_aliases_stub.cpp ${LEONIDA_TEST_CS})
+                     test/xmem_geometry_aliases_stub.cpp ${LEONIDA_TEST_CS} ${LEONIDA_TEST_CS_TAIL})
       target_link_libraries(d3d12_title_va_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_title_va_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
-                                 LEONIDA_TEST_CS_SPV="${LEONIDA_TEST_CS}")
+                                 LEONIDA_TEST_CS_SPV="${LEONIDA_TEST_CS}"
+                                 LEONIDA_TEST_CS_TAIL_SPV="${LEONIDA_TEST_CS_TAIL}")
       target_compile_options(d3d12_title_va_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_title_va COMMAND d3d12_title_va_test)
       add_test(NAME d3d12_title_va_shadow COMMAND d3d12_title_va_test)

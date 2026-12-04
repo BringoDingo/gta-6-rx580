@@ -1858,7 +1858,11 @@ int main(int argc, char** argv) {
     const auto container = shader_container(fssm);
     const testfiles::ScratchDir scratch("leonida_title_va_test");
     const auto& library = scratch.path();
-    EXPECT(testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TEST_CS_SPV), library / "cs_user_data.spv"));
+    // LOCAL: a GPU with less than 144 bytes of push constants gets the shader that reads the tail block.
+    VkPhysicalDeviceProperties limits{};
+    d.instance_fn<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(d.physical, &limits);
+    const char* fixture = limits.limits.maxPushConstantsSize < 144 ? LEONIDA_TEST_CS_TAIL_SPV : LEONIDA_TEST_CS_SPV;
+    EXPECT(testfiles::copy_file(vktest::shader_fixture_path(fixture), library / "cs_user_data.spv"));
     {
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"cs_user_data\": {\"stage\": \"cs\", \"fssm_sha256\": \"" << leonida::sha256_hex(fssm)
