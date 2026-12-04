@@ -160,6 +160,9 @@ struct ClampedIndirect {
     // (the mesh scratch's slots); set by the replay after prepare, read by emit.
     std::uint32_t mesh_vertices_per_group = 0;
     std::uint32_t mesh_group_cap = 0;
+    // Kind draw_indexed on a device that cannot bind an index view with its size: the indices in the view, to which
+    // the pass cuts each record; 0 leaves the records' ranges alone. Set by the replay after prepare, read by emit.
+    std::uint32_t index_bound = 0;
 
     // The clamp pass itself (emit_indirect_clamp).
     VkDeviceAddress arguments = 0;  // the application's first record
@@ -730,7 +733,8 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
                                                   indirect_clamp_dispatch_limit(limits_, 0),
                                                   indirect_clamp_dispatch_limit(limits_, 1),
                                                   indirect_clamp_dispatch_limit(limits_, 2),
-                                                  job.mesh_vertices_per_group};
+                                                  job.kind == indirect_clamp_draw_indexed ? job.index_bound
+                                                                                          : job.mesh_vertices_per_group};
         push(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
         dispatch(cb, (records - 1u) / 64u + 1u, 1, 1);
         first += records;

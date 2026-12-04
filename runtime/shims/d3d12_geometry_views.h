@@ -296,6 +296,16 @@ public:
         return it == keys_.end() || !views_[it->second].alive ? 0 : views_[it->second].va;
     }
 
+    // True when resolve() would answer without reading the title's memory or the pool: there is a copy (`va`), or the
+    // key was refused at the cap and no budget has been freed since (`va` 0). A caller that must ask the system about
+    // the title's pages before resolve() asks this first.
+    bool answered(Address cpu, std::size_t bytes, std::uint64_t& va) const {
+        VkDeviceSize known = 0;
+        if (!bytes || !effective_cap() || !fast_find_resolve(std::make_pair(cpu, bytes), known)) return false;
+        va = known;
+        return true;
+    }
+
     template<class Device, class Copy>
     std::uint64_t resolve(Device& device, Address cpu, std::size_t bytes, Copy copy) {
         if (!bytes || bytes > UINTPTR_MAX - cpu) return 0;

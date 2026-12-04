@@ -53,6 +53,33 @@ private:
     bool pending_ = false, retry_ = false, probed_ = false;
 };
 
+// Whether the page at `address` belongs to a mapped view of a file or a pagefile-backed section (VirtualQuery's
+// MEM_MAPPED). VirtualQuery measures a region by walking the pages that follow, so its cost grows with the run of like
+// pages: milliseconds for a run of hundreds of MiB. MemoryRegionInformation reads the allocation's record only. Where
+// that call is missing or fails (a free address), VirtualQuery answers.
+inline bool address_is_mapped_view(std::uintptr_t address) {
+    using Query = BOOL(WINAPI*)(HANDLE, const void*, int, void*, SIZE_T, SIZE_T*);
+    static const auto query = [] {
+        const HMODULE module = GetModuleHandleW(L"kernelbase.dll");
+        return module ? reinterpret_cast<Query>(
+                            reinterpret_cast<void*>(GetProcAddress(module, "QueryVirtualMemoryInformation")))
+                      : nullptr;
+    }();
+    struct Region {  // WIN32_MEMORY_REGION_INFORMATION
+        void* allocation_base;
+        ULONG allocation_protect;
+        ULONG flags;  // 1 private, 2 mapped data file, 4 mapped image, 8 mapped pagefile section
+        SIZE_T region_size, commit_size;
+        ULONG_PTR partition_id, node_preference;
+    } region{};
+    SIZE_T got = 0;
+    const auto* pointer = reinterpret_cast<const void*>(address);
+    if (query && query(GetCurrentProcess(), pointer, 0 /* MemoryRegionInfo */, &region, sizeof(region), &got))
+        return (region.flags & (2u | 8u)) != 0;
+    MEMORY_BASIC_INFORMATION basic{};
+    return VirtualQuery(pointer, &basic, sizeof(basic)) && basic.Type == MEM_MAPPED;
+}
+
 using TexturePageCommitter = bool (*)(const void*, std::size_t);
 
 // How many of the bytes from `base` are readable, up to the first page that is not (at most `size`).

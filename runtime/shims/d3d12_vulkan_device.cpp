@@ -3810,9 +3810,10 @@ struct DeviceState {
             if (!aliases.title_memory(guest, lo, hi) || span > hi - guest || context->knows_buffer_va(guest))
                 return 0;
             if (!read_only && !leonida::title_gpu_views::other_view(cpu)) {
-                MEMORY_BASIC_INFORMATION region{};
-                if (!VirtualQuery(reinterpret_cast<void*>(cpu), &region, sizeof region) || region.Type != MEM_MAPPED)
-                    return geometry.find(cpu, span);
+                // A copy that exists, or a refusal still standing, is the answer for either kind of page; most of a
+                // console heap's V#s end here, thousands per submission.
+                if (std::uint64_t known = 0; geometry.answered(cpu, span, known)) return known;
+                if (!leonida::address_is_mapped_view(cpu)) return geometry.find(cpu, span);
             }
         }
         return geometry.resolve(*this, cpu, span, copy_geometry);
@@ -5050,7 +5051,12 @@ struct DeviceState {
             VkDeviceSize at = 0;
             if (arena.mapped && arena_allocate(probe_bytes, 256, at, arena_buffer)) {
                 leonida::mesh_probe::Probe::get().configure(
-                    {arena.buffer, mesh_scratch_offset, at, probe_bytes, arena.mapped + at, arena.size});
+                    {arena.buffer, mesh_scratch_offset, at, probe_bytes, arena.mapped + at, arena.size,
+                     [this](std::uint64_t va, std::uint64_t& room) -> const std::uint8_t* {
+                         std::uint64_t host = 0;
+                         if (!geometry.cap() || !geometry.lookup(arena.address + va, host, room)) return nullptr;
+                         return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(host));
+                     }});
                 std::fprintf(stderr, "[rt] meshprobe: %llu MiB at arena offset 0x%llx, every %.0f s\n",
                              static_cast<unsigned long long>(probe_bytes >> 20), static_cast<unsigned long long>(at),
                              leonida::mesh_probe::period_seconds());

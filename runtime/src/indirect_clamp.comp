@@ -48,7 +48,8 @@ layout(push_constant) uniform Params {
     uint max_x;          // the device's maxComputeWorkGroupCount: a dispatch's x, y and z run up to these
     uint max_y;          // (three words, not a uvec3, whose 16-byte alignment would move it past the C++ struct)
     uint max_z;
-    uint reserved;       // kind 4: vertices the vertex draw covers per thread group (mesh_max_primitives * 3)
+    uint reserved;       // kind 4: vertices the vertex draw covers per thread group (mesh_max_primitives * 3);
+                         // kind 1: indices in the bound view when each record is to be cut to it, else 0
 } p;
 
 // One ExecuteIndirect batch's limits. A record that asks for more runs empty instead of for seconds.
@@ -137,6 +138,12 @@ void main() {
         // An unfilled record (a count of 2^23 or more) runs empty, free: cost 0, so it leaves the budget alone.
         uint index_count = count >= unfilled_draw ? 0u : min(count, max_vertices);
         uint instance_count = min(instances, max_vertex_instances / max(index_count, 1u));
+        if (p.kind == 1u && p.reserved != 0u) {
+            // No VK_KHR_maintenance5 to bind the view with its size: the record's [firstIndex, firstIndex + count)
+            // is cut to the view here, so the draw never fetches past it.
+            const uint first_index = p.arguments.data[src + 2u];
+            index_count = first_index >= p.reserved ? 0u : min(index_count, p.reserved - first_index);
+        }
         if (index_count == 0u) instance_count = 0u;
         clamped = index_count != count || instance_count != instances ? 1u : 0u;
         cost = index_count * instance_count;

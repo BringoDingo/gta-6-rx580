@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,7 +39,7 @@ inline constexpr std::uint32_t max_slots = 4;
 inline constexpr std::uint32_t max_inputs = 24;
 inline constexpr std::uint32_t blob_magic = 0x424c424d;  // "MBLB"
 enum Role : std::uint32_t { table_a = 0, table_b = 1, visible_list = 2, raw_a = 3, raw_b = 4, draw_slot = 5, direct_list = 6 };
-enum Status : std::uint32_t { not_a_buffer = 0, copied = 1, outside_arena = 2, no_room = 3 };
+enum Status : std::uint32_t { not_a_buffer = 0, copied = 1, outside_arena = 2, no_room = 3, copied_host = 4 };
 inline constexpr std::uint32_t magic = 0x4252504d;     // "MPRB"
 inline constexpr std::uint32_t unwritten = 0xdeadbeef;  // filled into the scratch before a sampled pass
 
@@ -58,6 +59,10 @@ struct Config {
     VkDeviceSize bytes = 0;
     std::uint8_t* mapped = nullptr;    // the probe's range, host side
     VkDeviceSize arena_bytes = 0;      // the whole arena
+    // A shader VA past the arena that a geometry copy backs: its host view, with `room` set to the bytes from there to
+    // the copy's end; null when nothing does. Such a range is read by the CPU when the pass is recorded (status
+    // copied_host), so it can be one refresh older than what the GPU reads.
+    std::function<const std::uint8_t*(std::uint64_t va, std::uint64_t& room)> outside;
 };
 
 struct Pass {
@@ -168,19 +173,35 @@ private:
         return config_.mapped - config_.region + va;
     }
 
-    // Copies [source, source + bytes) of the arena aside (once per captured frame).
+    // Host view of `bytes` at shader VA `va`: in the arena, or in a geometry copy past it.
+    const std::uint8_t* view(std::uint64_t va, std::uint64_t bytes) const {
+        if (const std::uint8_t* p = arena_at(va, bytes)) return p;
+        if (va < config_.arena_bytes || !config_.outside) return nullptr;
+        std::uint64_t room = 0;
+        const std::uint8_t* p = config_.outside(va, room);
+        return p && room >= bytes ? p : nullptr;
+    }
+
+    // Copies [source, source + bytes) of the arena, or of a geometry copy, aside (once per captured frame).
     std::uint32_t blob(std::uint64_t source, std::uint64_t bytes, Sample& out) {
-        if (!bytes || !arena_at(source, bytes)) return outside_arena;
-        if (source < config_.region + config_.bytes && config_.region < source + bytes) return outside_arena;
-        if (blobs_.count({source, bytes})) return copied;
+        const std::uint8_t* host = bytes ? view(source, bytes) : nullptr;
+        if (!host) return outside_arena;
+        const bool in_arena = arena_at(source, bytes) != nullptr;
+        const std::uint32_t status = in_arena ? copied : copied_host;
+        if (in_arena && source < config_.region + config_.bytes && config_.region < source + bytes) return outside_arena;
+        if (blobs_.count({source, bytes})) return status;
         const VkDeviceSize total = (bytes + 255) & ~VkDeviceSize(255);
         if (used_ + blob_used_ + total > config_.bytes) return no_room;
         blob_used_ += total;
         const VkDeviceSize at = config_.bytes - blob_used_;
-        std::memset(config_.mapped + at, 0xcd, bytes);
         blobs_[{source, bytes}] = Blob{at, source, bytes};
-        out.inputs.push_back({source, config_.region + at, bytes});
-        return copied;
+        if (in_arena) {
+            std::memset(config_.mapped + at, 0xcd, bytes);
+            out.inputs.push_back({source, config_.region + at, bytes});
+        } else {
+            std::memcpy(config_.mapped + at, host, bytes);
+        }
+        return status;
     }
 
     void inputs(const std::uint32_t* user, std::uint8_t* header, Sample& out) {
@@ -195,7 +216,7 @@ private:
         // A V# in a table: its range, capped, is copied aside.
         const auto buffer = [&](std::uint32_t role, std::uint32_t offset, std::uint64_t at, std::uint64_t cap) {
             std::uint32_t v[4] = {};
-            const std::uint8_t* p = arena_at(at, sizeof v);
+            const std::uint8_t* p = view(at, sizeof v);
             if (!p) return;
             std::memcpy(v, p, sizeof v);
             const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffffu) << 32);
@@ -203,7 +224,12 @@ private:
             std::uint64_t bytes = stride ? std::uint64_t(stride) * v[2] : v[2];
             bytes = std::min(bytes, cap);
             if (!base || !bytes || (v[3] >> 30)) return entry(role, offset, v, 0, not_a_buffer);
-            if (base < config_.arena_bytes) bytes = std::min<std::uint64_t>(bytes, config_.arena_bytes - base);
+            if (base < config_.arena_bytes) {
+                bytes = std::min<std::uint64_t>(bytes, config_.arena_bytes - base);
+            } else if (config_.outside) {
+                std::uint64_t room = 0;
+                if (config_.outside(base, room)) bytes = std::min(bytes, room);
+            }
             entry(role, offset, v, bytes, blob(base, bytes, out));
         };
         const std::uint64_t a = user[8], b = user[9];
@@ -219,13 +245,13 @@ private:
         // The visible list: its descriptor's index is dword 0x7f8/4 of the buffer at a+0x400, in the table at user 13.
         const auto vsharp_base = [&](std::uint64_t at) -> std::uint64_t {
             std::uint32_t v[2] = {};
-            const std::uint8_t* p = arena_at(at, sizeof v);
+            const std::uint8_t* p = view(at, sizeof v);
             if (!p) return 0;
             std::memcpy(v, p, sizeof v);
             return v[0] | (std::uint64_t(v[1] & 0xffffu) << 32);
         };
         if (const std::uint64_t constants = vsharp_base(a + 0x400)) {
-            if (const std::uint8_t* p = arena_at(constants + 0x7f8, 4)) {
+            if (const std::uint8_t* p = view(constants + 0x7f8, 4)) {
                 std::uint32_t index = 0;
                 std::memcpy(&index, p, 4);
                 if (index < (1u << 22)) buffer(visible_list, index, user[13] + std::uint64_t(index) * 32, 1u << 20);

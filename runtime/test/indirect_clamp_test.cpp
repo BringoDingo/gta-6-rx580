@@ -65,7 +65,8 @@ struct Env {
     // counters once that call's batch has been released, exactly as a completed submission does.
     bool run(std::uint32_t kind, std::uint32_t stride, std::uint32_t records, std::uint32_t words,
              const std::uint32_t* values, const std::uint32_t* count_value, Clamped& out,
-             std::uint32_t mesh_vertices_per_group = 0, std::uint32_t mesh_group_cap = 0, std::uint32_t census = 0) {
+             std::uint32_t mesh_vertices_per_group = 0, std::uint32_t mesh_group_cap = 0, std::uint32_t census = 0,
+             std::uint32_t index_bound = 0) {
         std::memset(arguments_map, 0, size_t(argument_bytes));
         for (std::uint32_t r = 0; r < records; ++r)
             std::memcpy(static_cast<std::uint8_t*>(arguments_map) + r * stride, values + r * words, words * 4);
@@ -80,6 +81,7 @@ struct Env {
             job.mesh_vertices_per_group = mesh_vertices_per_group;
             job.mesh_group_cap = mesh_group_cap;
             job.census = census;
+            job.index_bound = index_bound;
             const bool ok = device.run([&](VkCommandBuffer cb) {
                 clamp.emit(cb, job);
                 // The clamp's last barrier orders its writes before anything that follows, this copy included. The
@@ -267,6 +269,19 @@ int main() {
         CHECK(words[0] == 3000 && words[1] == leonida::indirect_clamp_max_vertex_instances / 3000);
         CHECK(words[2] == 10 && words[3] == 20 && words[4] == 30);
         CHECK(out.counters.records_clamped == 1);
+    }
+
+    // 4b. With a bound on the index view (a device without maintenance5): a record inside it is untouched, one that
+    //     runs past it is cut at its end, and one that starts at or past it runs empty. The other words stay.
+    {
+        const std::uint32_t values[5 * 4] = {60, 2, 30, 7, 9,  60, 2, 70, 7, 9,  60, 2, 100, 7, 9,  60, 2, 0xFFFFFFF0u, 7, 9};
+        Clamped out{};
+        CHECK(env.run(leonida::indirect_clamp_draw_indexed, 20, 4, 5, values, nullptr, out, 0, 0, 0, 100));
+        CHECK(record(out, 0, 5) == std::vector<std::uint32_t>(values, values + 5));
+        CHECK(record(out, 1, 5) == (std::vector<std::uint32_t>{30, 2, 70, 7, 9}));
+        CHECK(record(out, 2, 5) == (std::vector<std::uint32_t>{0, 0, 100, 7, 9}));
+        CHECK(record(out, 3, 5) == (std::vector<std::uint32_t>{0, 0, 0xFFFFFFF0u, 7, 9}));
+        CHECK(out.counters.records_clamped == 3);
     }
 
     // 5. An in-range dispatch is copied untouched; a record with no groups costs nothing and is not clamped.

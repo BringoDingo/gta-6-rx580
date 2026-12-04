@@ -1006,6 +1006,16 @@ enum class ReplayResult {
 // time it fires (a list that fails this way is not submitted at all, so the first lines name what stops rendering).
 // LEONIDA_STRICT_REPLAY=1: an unresolvable draw or dispatch fails its list again instead of being dropped. Read with
 // the C runtime, not the Win32 API: this header is built into tests without windows.h too.
+// LEONIDA_INDEXED_INDIRECT=1: on a device without VK_KHR_maintenance5, run indexed indirect draws with each record cut to
+// the index view by the clamp pass (vulkan_indirect_clamp.h index_bound) instead of dropping them. Off by default.
+inline bool indexed_indirect_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("LEONIDA_INDEXED_INDIRECT");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return on;
+}
+
 inline bool strict_replay() {
     static const bool strict = [] {
 #ifdef _WIN32
@@ -1579,11 +1589,15 @@ struct PreparedDraw {
     bool mesh_indirect = false;
     // LOCAL DIAGNOSTIC (geometry_census.h): dropped because an indexed indirect draw needs maintenance5.
     bool dropped_indexed = false;
+    // An indexed indirect draw on such a device that runs because its clamp pass cuts every record to the index view
+    // (LEONIDA_INDEXED_INDIRECT=1); dropped when that pass cannot be prepared.
+    bool bounded_indexed = false;
 
     // Back to a new draw's state, keeping the vectors' storage.
     void reset() {
         skipped = false;
         dropped_indexed = false;
+        bounded_indexed = false;
         mesh_indirect = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
@@ -2896,8 +2910,12 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         if (!draw.mesh && !vk.draw_indirect_first_instance) return skip(indirect_stats::first_instance);
         if (!entry_available) return skip(indirect_stats::entry);
         if (draw.indexed && !vk.bind_robust_index_view) {
-            p.dropped_indexed = true;
-            return skip(indirect_stats::robust_index);
+            if (!indexed_indirect_enabled() || !leonida::indirect_clamp_enabled() || !vk.prepare_indirect_clamp ||
+                !vk.emit_indirect_clamp) {
+                p.dropped_indexed = true;
+                return skip(indirect_stats::robust_index);
+            }
+            p.bounded_indexed = true;
         }
         // A mesh draw run as compute issues one plain indirect command per record, and the clamp pass zeroes the records past
         // the count, so none of the count or multi-draw limits apply to it.
@@ -4529,6 +4547,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     // is the list's (one per command list, shared with the legacy ExecuteIndirect clamps above), and
                     // the prepared draw carries the clamped arguments too.
                     p.indirect_clamp.share_list_budget(indirect_list_budget);
+                    if (prepared_draw.bounded_indexed) {
+                        const std::uint64_t width = prepared_draw.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+                        p.indirect_clamp.index_bound = std::uint32_t(
+                            std::min<std::uint64_t>(draw.state->index.size / width, UINT32_MAX));
+                        if (!p.indirect_clamp.index_bound) prepared_draw.skipped = true;
+                    }
                     if (mesh_compute_indirect) {
                         const GraphicsPipeline* mesh_graphics = prepared_draw.graphics;
                         p.indirect_clamp.mesh_vertices_per_group = mesh_graphics ? mesh_graphics->mesh_max_primitives * 3u : 0u;
@@ -4542,6 +4566,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     prepared_draw.indirect_offset = p.indirect_clamp.offset;
                     prepared_draw.indirect_count_buffer = p.indirect_clamp.count_buffer;
                     prepared_draw.indirect_count_offset = p.indirect_clamp.count_offset;
+                } else if (prepared_draw.bounded_indexed) {
+                    // Unclamped, nothing keeps the records inside the index view: not drawn.
+                    indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::robust_index);
+                    prepared_draw.skipped = true;
                 } else if (mesh) {
                     // Unclamped, a mesh record's y and z are whatever the title left there: not drawn.
                     indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::mesh);
@@ -6111,7 +6139,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             } else if (raster.arguments) {
                 indirect_stats::note(indirect_stats::Event::emitted);
                 const auto& arg = *raster.arguments;
-                if (draw->indexed) {
+                if (draw->indexed && d.bounded_indexed) {
+                    // The clamp pass cut every record to the view, so the binding needs no size.
+                    vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
+                } else if (draw->indexed) {
                     // Bind only complete indices in the captured D3D12 view, never any trailing storage.
                     const VkDeviceSize width = d.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
                     const VkDeviceSize bytes = draw->index.size - draw->index.size % width;

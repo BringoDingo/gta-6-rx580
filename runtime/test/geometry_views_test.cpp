@@ -32,6 +32,7 @@
 
 #include "../shims/d3d12_geometry_views.h"
 #include "../src/title_va_alias.h"
+#include "../src/title_texture_memory.h"
 
 namespace {
 
@@ -221,6 +222,27 @@ int main() {
     const std::uint64_t va_c2 = capped.resolve(device, range_c, kView, copy);
     check(va_c2 == 0 && capped.cap_refusals() == 1,
           "repeated resolve of a refused range short-circuits while nothing has been freed");
+    std::uint64_t answer = 1;
+    check(capped.answered(range_c, kView, answer) && answer == 0, "a standing refusal is answered with 0");
+    answer = 0;
+    check(capped.answered(range_a, kView, answer) && answer == va_a, "an existing copy is answered with its address");
+    check(!capped.answered(range_a + 16, kView, answer), "a range never asked for is not answered");
+    check(!leonida::address_is_mapped_view(sbase), "private memory is not a mapped view");
+    if (HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, 1 << 20,
+                                            nullptr)) {
+        void* view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        check(view && leonida::address_is_mapped_view(reinterpret_cast<std::uintptr_t>(view)),
+              "a reserved page of a section's view is a mapped view");
+        check(view && VirtualAlloc(view, 65536, MEM_COMMIT, PAGE_READWRITE) &&
+                  leonida::address_is_mapped_view(reinterpret_cast<std::uintptr_t>(view) + 4096),
+              "a committed page of a section's view is a mapped view");
+        if (view) UnmapViewOfFile(view);
+        check(view && !leonida::address_is_mapped_view(reinterpret_cast<std::uintptr_t>(view)),
+              "an unmapped address is not a mapped view");
+        CloseHandle(section);
+    } else {
+        check(false, "a pagefile section can be made");
+    }
 
     // 6. Retire A while GPU ticket 5 is still in flight: A disappears from lookup/find immediately, but its storage
     // and budget are held until completed_ticket reaches 5.
