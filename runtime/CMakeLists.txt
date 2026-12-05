@@ -4254,6 +4254,9 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_geometry_pages_known COMMAND d3d12_title_va_test --geometry-pages)
       set_tests_properties(d3d12_geometry_pages_known PROPERTIES
                            ENVIRONMENT "LEONIDA_GEOMETRY_MB=16;LEONIDA_GEOMETRY_PAGES=1" SKIP_RETURN_CODE 77)
+      add_test(NAME d3d12_geometry_pages_shifted COMMAND d3d12_title_va_test --geometry-pages)
+      set_tests_properties(d3d12_geometry_pages_shifted PROPERTIES SKIP_RETURN_CODE 77
+                           ENVIRONMENT "LEONIDA_GEOMETRY_MB=64;LEONIDA_GEOMETRY_PAGES=2;LEONIDA_GEOMETRY_PAGES_SHIFT=1")
       set_tests_properties(d3d12_title_va PROPERTIES SKIP_RETURN_CODE 77)
       # Past LEONIDA_TITLE_WINDOWS_MB a view of the title's memory is never its raw VA (#1537): with no other backing it
       # is written zero-size, and a dispatch through it reads zeros.

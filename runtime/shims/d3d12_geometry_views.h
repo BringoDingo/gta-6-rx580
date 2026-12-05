@@ -5,10 +5,12 @@
 #include "../src/memory_breakdown.h"
 #include "../src/title_geometry_watch.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -30,6 +32,9 @@ namespace rt::d3d12 {
 // answered by its place in a window over title memory, where each 64 KiB page has one slot however many views cover it.
 // 2: every view the GPU is not known to write; 1: only views known to be read. The others, and ones a window cannot
 // take, keep a copy of their own as before.
+// LOCAL (LEONIDA_GEOMETRY_PAGES_SHIFT=1, with pages on): a view whose address is k = 1..3 past a multiple of 4 is
+// answered from a page store of its own for that k, whose page P holds the title's bytes [P + k, P + k + 64 KiB).
+// Its address there is a multiple of 4 and holds the view's first byte, as the start of a copy of its own does.
 enum class GeometryCopy { copied, unreadable, interrupted };
 // What a caller does with resolve()'s answer: `written` if the GPU may write through it (its own copy then); `read` if
 // the call that made the view says it is only read; `unknown` if it does not say (a V# in the console's own tables).
@@ -58,6 +63,7 @@ class GeometryViews {
         bool ready{}, zeroed{}, alive{};
         std::vector<std::pair<Key, VkDeviceSize>> shares;  // requests answered inside this copy, and the address of each
         bool paged{};  // no copy of its own (dst null): va lies in a window of the page store
+        std::uint8_t shift{};  // paged: which store (title byte a is at a - shift in it)
     };
     struct Tile {
         Cell* primary{};
@@ -87,6 +93,11 @@ class GeometryViews {
     TitleBufferWindows pool_;
     std::map<Key, std::size_t> keys_;  // live views with a copy of their own
     GeometryPages pages_;
+    // LEONIDA_GEOMETRY_PAGES_SHIFT: stores for shifts 1, 2 and 3. On the heap: a store is large (its published windows).
+    std::unique_ptr<std::array<GeometryPages, 3>> shifted_stores_{std::make_unique<std::array<GeometryPages, 3>>()};
+    std::array<GeometryPages, 3>& shifted_{*shifted_stores_};
+    bool shift_{shift_setting()};
+    std::uint64_t shift_views_[3]{}, shift_view_bytes_[3]{};
     unsigned paging_{paging_setting()};  // LEONIDA_GEOMETRY_PAGES' level, 0 off
     std::map<Key, std::size_t> page_keys_;  // live views answered from pages (changed as keys_ is)
     std::uint64_t page_views_{}, page_view_bytes_{}, page_copies_{};
@@ -185,6 +196,174 @@ class GeometryViews {
     std::uint64_t cleared_{};
     bool retry_{};
 
+public:
+    // What the checks of LEONIDA_GEOMETRY_PAGES_CHECK found, summed.
+    struct PageCheck {
+        std::uint64_t checks, parts, gpu_parts, gpu_bytes, unseen_parts, unseen_bytes, main_parts, main_differ;
+    };
+
+private:
+    // LOCAL DIAGNOSTIC (LEONIDA_GEOMETRY_PAGES_CHECK=1): every few seconds, at the start of a refresh, the shifted
+    // slots against what was copied into them (kept_) and against the title's memory. A slot that no longer holds what
+    // was copied was written by the GPU; title memory that no longer holds it, on a tile the watch calls unwritten, was
+    // written unseen. Main store pages keep no such record: a sample of them is only compared with the title's memory.
+    std::chrono::milliseconds check_every_{check_setting() ? 5000 : -1};  // negative: off
+    std::chrono::steady_clock::time_point checked_{};
+    // By slot page address | shift: two 64 KiB, the bytes last copied into the slot, then the slot as last looked at.
+    std::unordered_map<Address, std::unique_ptr<std::uint8_t[]>> kept_;
+    std::vector<std::uint8_t> check_scratch_;
+    PageCheck check_{};
+    std::size_t check_gpu_lines_{}, check_unseen_lines_{}, check_main_lines_{}, check_cursor_{};
+
+    // The bytes [into, into + size) of a shifted slot were just copied there.
+    void keep(unsigned shift, Address slot, const GeometryPages::Page& page, std::size_t into, std::size_t size) {
+        if (check_every_.count() < 0 || !shift) return;
+        auto& k = kept_[slot | shift];
+        if (!k) k = std::make_unique<std::uint8_t[]>(2 * tile_size);
+        std::memcpy(k.get() + into, page.data + into, size);
+        std::memcpy(k.get() + tile_size + into, k.get() + into, size);
+    }
+    struct Differing {
+        std::size_t first, bytes;
+    };
+    static Differing differing(const std::uint8_t* a, const std::uint8_t* b, std::size_t size) {
+        Differing d{size, 0};
+        if (!std::memcmp(a, b, size)) return d;
+        for (std::size_t i = 0; i < size; ++i)
+            if (a[i] != b[i]) {
+                if (!d.bytes) d.first = i;
+                ++d.bytes;
+            }
+        return d;
+    }
+    // One difference, with the views that read its first byte.
+    void check_line(const char* what, unsigned shift, Address title, std::size_t bytes, const std::uint8_t* held,
+                    const std::uint8_t* other, std::size_t room) const {  // mutex_ held
+        char text[640];
+        int n = std::snprintf(text, sizeof(text), "[rt] geometry check: %s, shift %u, %zu bytes from title 0x%llx; slot",
+                              what, shift, bytes, static_cast<unsigned long long>(title));
+        const auto add = [&](const char* format, auto... values) {
+            if (n >= 0 && std::size_t(n) < sizeof(text)) n += std::snprintf(text + n, sizeof(text) - n, format, values...);
+        };
+        for (std::size_t i = 0; i < (std::min)(room, std::size_t(12)); ++i) add(" %02x", unsigned(held[i]));
+        add(", %s", "other");
+        for (std::size_t i = 0; i < (std::min)(room, std::size_t(12)); ++i) add(" %02x", unsigned(other[i]));
+        add("%s", "; views:");
+        if (const auto tile = tiles_.find(title & ~(tile_size - 1)); tile != tiles_.end()) {
+            unsigned listed = 0, over = 0;
+            for (const auto id : tile->second.views) {
+                const View& v = views_[id];
+                if (!v.alive || title < v.source || title - v.source >= v.size) continue;
+                ++over;
+                if (listed < 6) {
+                    ++listed;
+                    add(" 0x%llx+%zu(%s%u)", static_cast<unsigned long long>(v.source), v.size,
+                        v.paged ? "page " : "own ", unsigned(v.source % 4));
+                }
+            }
+            add(" of %u", over);
+        }
+        std::fprintf(stderr, "%s\n", text);
+    }
+    template<class Copy>
+    void check_pages(Copy& copy) {  // mutex_ held
+        const auto now = std::chrono::steady_clock::now();
+        if (check_every_.count() < 0 || now - checked_ < check_every_) return;
+        checked_ = now;
+        ++check_.checks;
+        check_scratch_.resize(tile_size);
+        PageCheck found{};
+        // The watched tile whose bytes a slot part holds, armed and unwritten since the slot was copied.
+        const auto clean = [&](Address va) -> const Tile* {
+            const auto it = tiles_.find(va);
+            return it == tiles_.end() || it->second.retry || written_since(it->second) ? nullptr : &it->second;
+        };
+        const auto title_now = [&](const Tile& tile, Address from, std::size_t size) {
+            return copy(check_scratch_.data(), reinterpret_cast<const std::uint8_t*>(from), size) ==
+                       GeometryCopy::copied &&
+                   !written_since(tile);
+        };
+        for (unsigned shift = 1; shift <= shifted_.size(); ++shift)
+            shifted_[shift - 1].for_each_page([&](Address slot, const GeometryPages::Page& page) {
+                const auto kept = kept_.find(slot | shift);
+                if (kept == kept_.end()) return;
+                const auto part = [&](bool stale, Address tile_va, Address from, std::size_t into, std::size_t size) {
+                    const Tile* tile = stale ? nullptr : clean(tile_va);
+                    if (!tile || !title_now(*tile, from, size)) return;
+                    ++found.parts;
+                    const std::uint8_t* held = page.data + into;
+                    std::uint8_t* copied = kept->second.get() + into;
+                    std::uint8_t* seen = kept->second.get() + tile_size + into;
+                    const auto gpu = differing(held, seen, size);
+                    const auto unseen = differing(check_scratch_.data(), copied, size);
+                    if (gpu.bytes) {
+                        ++found.gpu_parts;
+                        found.gpu_bytes += gpu.bytes;
+                        if (check_gpu_lines_ < 80) {
+                            ++check_gpu_lines_;
+                            check_line("the GPU wrote a shifted slot (other: before)", shift, from + gpu.first,
+                                       gpu.bytes, held + gpu.first, seen + gpu.first, size - gpu.first);
+                        }
+                    }
+                    if (unseen.bytes) {
+                        ++found.unseen_parts;
+                        found.unseen_bytes += unseen.bytes;
+                        if (check_unseen_lines_ < 40) {
+                            ++check_unseen_lines_;
+                            check_line("title memory changed unseen (other: now)", shift, from + unseen.first,
+                                       unseen.bytes, held + unseen.first, check_scratch_.data() + unseen.first,
+                                       size - unseen.first);
+                        }
+                    }
+                    if (gpu.bytes) std::memcpy(seen, held, size);  // each change is counted once
+                    if (unseen.bytes) std::memcpy(copied, check_scratch_.data(), size);
+                };
+                part(page.stale, slot, slot + shift, 0, tile_size - shift);
+                part(page.tail_stale, slot + tile_size, slot + tile_size, tile_size - shift, shift);
+            });
+        constexpr std::size_t sample = 1024;
+        const std::size_t main = pages_.page_count();
+        if (check_cursor_ >= main) check_cursor_ = 0;
+        std::size_t index = 0;
+        pages_.for_each_page([&](Address va, const GeometryPages::Page& page) {
+            const std::size_t i = index++;
+            if (i < check_cursor_ || i - check_cursor_ >= sample || page.stale) return;
+            const Tile* tile = clean(va);
+            if (!tile || page.version != tile->version || !title_now(*tile, va, tile_size)) return;
+            ++found.main_parts;
+            const auto d = differing(page.data, check_scratch_.data(), tile_size);
+            if (!d.bytes) return;
+            ++found.main_differ;
+            if (check_main_lines_ < 40) {
+                ++check_main_lines_;
+                check_line("a main page differs (other: title now)", 0, va + d.first, d.bytes, page.data + d.first,
+                           check_scratch_.data() + d.first, tile_size - d.first);
+            }
+        });
+        check_cursor_ += sample;
+        check_.parts += found.parts;
+        check_.gpu_parts += found.gpu_parts;
+        check_.gpu_bytes += found.gpu_bytes;
+        check_.unseen_parts += found.unseen_parts;
+        check_.unseen_bytes += found.unseen_bytes;
+        check_.main_parts += found.main_parts;
+        check_.main_differ += found.main_differ;
+        std::fprintf(stderr,
+                     "[rt] geometry check %llu: %llu shifted slot parts compared, the GPU wrote %llu (%llu bytes; %llu "
+                     "parts so far), title memory changed unseen under %llu (%llu bytes); %llu main pages sampled, %llu "
+                     "differ from title memory (%llu of %llu so far); %.1f ms\n",
+                     static_cast<unsigned long long>(check_.checks), static_cast<unsigned long long>(found.parts),
+                     static_cast<unsigned long long>(found.gpu_parts), static_cast<unsigned long long>(found.gpu_bytes),
+                     static_cast<unsigned long long>(check_.gpu_parts),
+                     static_cast<unsigned long long>(found.unseen_parts),
+                     static_cast<unsigned long long>(found.unseen_bytes),
+                     static_cast<unsigned long long>(found.main_parts),
+                     static_cast<unsigned long long>(found.main_differ),
+                     static_cast<unsigned long long>(check_.main_differ),
+                     static_cast<unsigned long long>(check_.main_parts),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count());
+    }
+
     void detach_tiles_locked(std::size_t id, Address source, std::size_t size) {  // mutex_ held
         for (auto p = source & ~(tile_size - 1); p < source + size; p += tile_size) {
             const auto it = tiles_.find(p);
@@ -192,6 +371,10 @@ class GeometryViews {
             std::erase(it->second.views, id);
             if (it->second.views.empty()) {
                 pages_.mark_stale(p);  // unwatched from here: copied again before anything new reads it
+                for (auto& store : shifted_) {  // its bytes in the shifted slots: this page's, and the end of the one before
+                    store.mark_stale(p);
+                    if (p >= tile_size) store.mark_tail_stale(p - tile_size);
+                }
                 for (auto [peer, cell] : it->second.peers) leonida::geometry_writes::release(peer);
                 if (it->second.primary) leonida::geometry_writes::release(p);
                 tiles_.erase(it);
@@ -333,13 +516,95 @@ class GeometryViews {
             return false;
         }
     }
+    GeometryPages& store(unsigned shift) { return shift ? shifted_[shift - 1] : pages_; }
+    std::uint64_t page_reserved() const {
+        std::uint64_t n = pages_.reserved();
+        for (const auto& s : shifted_) n += s.reserved();
+        return n;
+    }
+    // Title bytes [from, from + size), within one tile, into a slot; what cannot be read whole is read by the title's
+    // 4 KiB pages and zeroed where it cannot. False when a write interrupted a copy: it is to be made again.
+    template<class Copy>
+    bool copy_span(std::uint8_t* to, Address from, std::size_t size, Copy& copy) {
+        auto result = copy(to, reinterpret_cast<const std::uint8_t*>(from), size);
+        if (result == GeometryCopy::unreadable) {
+            constexpr Address piece = leonida::geometry_writes::page_size;
+            result = GeometryCopy::copied;
+            for (std::size_t at = 0; at < size;) {
+                const std::size_t n = (std::min)(std::size_t(piece - ((from + at) & (piece - 1))), size - at);
+                const auto one = copy(to + at, reinterpret_cast<const std::uint8_t*>(from + at), n);
+                if (one != GeometryCopy::copied) {
+                    std::memset(to + at, 0, n);
+                    cleared_ += n;
+                    if (one == GeometryCopy::interrupted) result = one;
+                }
+                at += n;
+            }
+        }
+        if (result != GeometryCopy::copied) return false;
+        uploaded_ += size;
+        return true;
+    }
+    // The slots of a shifted store that the view [cpu, cpu + bytes) reads, brought up to date: each holds the end of
+    // its own title page and the first `shift` bytes of the next, which are copied and kept apart. The view's tiles are
+    // watched already.
+    template<class Copy>
+    void fill_shifted(GeometryPages& pages, Address cpu, std::size_t bytes, unsigned shift, Copy& copy) {
+        const Address at = cpu - shift, end = at + bytes;
+        for (Address p = at & ~(tile_size - 1); p < end; p += tile_size) {
+            auto& page = *pages.find(p);
+            const auto part = [&](bool& stale, Address tile_va, Address from, std::size_t into, std::size_t size) {
+                Tile& tile = tiles_.at(tile_va);
+                if (!stale && !written_since(tile)) return;
+                if (!tile.retry) {
+                    stale = !copy_span(page.data + into, from, size, copy);
+                    keep(shift, p, page, into, size);
+                    if (stale) tile.retry = retry_ = true;
+                    else ++page_copies_;
+                } else if (stale) {
+                    std::memset(page.data + into, 0, size);
+                    cleared_ += size;
+                }
+            };
+            part(page.stale, p, p + shift, 0, tile_size - shift);
+            if (end > p + tile_size - shift)
+                part(page.tail_stale, p + tile_size, p + tile_size, tile_size - shift, shift);
+            else if (page.tail_stale)
+                std::memset(page.data + tile_size - shift, 0, shift);  // nothing reads it yet
+        }
+    }
+    // refresh(): a written tile into the shifted slots that hold its bytes. `read` is its 64 KiB, or null.
+    template<class Copy>
+    void refresh_shifted(Address va, Tile& tile, const std::uint8_t* read, Copy& copy) {
+        for (unsigned shift = 1; shift <= shifted_.size(); ++shift) {
+            const auto part = [&](Address slot, GeometryPages::Page& page, bool& stale, Address from, std::size_t into,
+                                  std::size_t size) {
+                bool ok = true;
+                if (read) {
+                    std::memcpy(page.data + into, read + (from - va), size);
+                    uploaded_ += size;
+                } else {
+                    ok = copy_span(page.data + into, from, size, copy);
+                }
+                keep(shift, slot, page, into, size);
+                stale = !ok;
+                if (ok) ++page_copies_;
+                else tile.retry = retry_ = true;
+            };
+            if (auto* page = shifted_[shift - 1].find(va)) part(va, *page, page->stale, va + shift, 0, tile_size - shift);
+            if (va >= tile_size)
+                if (auto* page = shifted_[shift - 1].find(va - tile_size))
+                    part(va - tile_size, *page, page->tail_stale, va, tile_size - shift, shift);
+        }
+    }
     // resolve()'s answer from the pages: 0 with `why` set when the request needs a copy of its own after all.
     template<class Device, class Copy>
     std::uint64_t resolve_paged(Device& device, const Key& key, std::uint64_t limit, Copy& copy,
                                 GeometryOwnReason& why) {  // mutex_ held
         const Address cpu = key.first;
         const std::size_t bytes = key.second;
-        if (cpu % 4) {  // translated shaders declare every access 4-byte aligned
+        const unsigned shift = unsigned(cpu % 4);
+        if (shift && !shift_) {  // translated shaders declare every access 4-byte aligned
             why = own_unaligned;
             return 0;
         }
@@ -347,23 +612,27 @@ class GeometryViews {
             why = own_too_large;
             return 0;
         }
-        const std::uint64_t taken = pool_.reserved() + pages_.reserved();
+        GeometryPages& pages = store(shift);
+        const Address at = cpu - shift;  // the view's address in that store
+        const std::uint64_t taken = pool_.reserved() + page_reserved();
         std::uint64_t va = 0;
         {
             std::unique_lock structure(structure_mutex_);
             leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::geometry);
-            const auto refusal = pages_.prepare(device, cpu, bytes, limit > taken ? limit - taken : 0, limit,
-                                                pool_.system_memory());
+            const auto refusal = pages.prepare(device, at, bytes, limit > taken ? limit - taken : 0,
+                                               shift ? limit / 8 : limit,  // the shifted stores' blocks are smaller
+                                               pool_.system_memory());
             if (refusal != GeometryPages::Refusal::none) {
                 why = refusal == GeometryPages::Refusal::no_window ? own_no_window : own_no_room;
                 return 0;
             }
-            va = pages_.address(cpu) - device.arena.address;
+            va = pages.address(at) - device.arena.address;
         }
         std::size_t id{};
         {
             std::unique_lock structure(structure_mutex_);
-            const View view{cpu, bytes, nullptr, va, device.arena.address + va, true, false, true, {}, true};
+            const View view{cpu, bytes, nullptr, va, device.arena.address + va, true, false, true, {}, true,
+                            std::uint8_t(shift)};
             if (!refreshing_ && !free_ids_.empty()) {
                 id = free_ids_.back();
                 free_ids_.pop_back();
@@ -376,6 +645,10 @@ class GeometryViews {
         for (auto p = cpu & ~(tile_size - 1); p < cpu + bytes; p += tile_size) {
             auto& tile = tiles_[p];
             if (!tile.primary) update(p, tile);
+            if (shift) {
+                tile.views.push_back(id);
+                continue;
+            }
             auto& page = *pages_.find(p);
             if (page.stale || page.version != tile.version || written_since(tile)) {
                 if (!tile.retry) {
@@ -389,9 +662,14 @@ class GeometryViews {
             }
             tile.views.push_back(id);
         }
+        if (shift) {
+            fill_shifted(pages, cpu, bytes, shift, copy);
+            ++shift_views_[shift - 1];
+            shift_view_bytes_[shift - 1] += bytes;
+        }
         {
             std::unique_lock structure(structure_mutex_);
-            pages_.bind(cpu, bytes);  // after the copies: the next submission binds what is listed here
+            pages.bind(at, bytes);  // after the copies: the next submission binds what is listed here
             page_keys_[key] = id;
         }
         refused_.erase(key);
@@ -472,6 +750,33 @@ public:
         }();
         return value;
     }
+    // LEONIDA_GEOMETRY_PAGES_SHIFT=1: unaligned views are paged too (shifted_). Off by default.
+    static bool shift_setting() {
+        static const bool value = [] {
+            const char* v = std::getenv("LEONIDA_GEOMETRY_PAGES_SHIFT");
+            return v && *v && *v != '0';
+        }();
+        return value;
+    }
+    void set_page_shift(bool on) {  // for tests
+        std::lock_guard lock(mutex_);
+        shift_ = on;
+    }
+    static bool check_setting() {
+        static const bool value = [] {
+            const char* v = std::getenv("LEONIDA_GEOMETRY_PAGES_CHECK");
+            return v && *v && *v != '0';
+        }();
+        return value;
+    }
+    void set_page_check(std::chrono::milliseconds every) {  // for tests; negative: off
+        std::lock_guard lock(mutex_);
+        check_every_ = every;
+    }
+    PageCheck page_check() const {
+        std::lock_guard lock(mutex_);
+        return check_;
+    }
     unsigned paging_level() const { return paging_; }
     void set_paging_level(unsigned level) {  // for tests
         std::lock_guard lock(mutex_);
@@ -482,7 +787,10 @@ public:
         return paging_ >= 2 ? use != GeometryUse::written : paging_ == 1 && use == GeometryUse::read;
     }
     // The page runs listed for binding since the last call, appended to `out`. From any thread, without mutex_.
-    void take_page_binds(std::vector<leonida::GeometryPageBind>& out) { pages_.take_binds(out); }
+    void take_page_binds(std::vector<leonida::GeometryPageBind>& out) {
+        pages_.take_binds(out);
+        for (auto& s : shifted_) s.take_binds(out);
+    }
     void note_bind_failure() { bind_failures_.fetch_add(1, std::memory_order_relaxed); }
     struct PageUse {
         std::size_t pages, windows, live_views;
@@ -497,7 +805,8 @@ public:
     PageUse page_use() const {
         std::lock_guard lock(mutex_);
         PageUse u{pages_.page_count(), pages_.window_count(), page_keys_.size(),
-                  pages_.reserved(), page_views_, page_view_bytes_, page_copies_, {}};
+                  page_reserved(), page_views_, page_view_bytes_, page_copies_, {}};
+        for (const auto& s : shifted_) u.pages += s.page_count(), u.windows += s.window_count();
         for (unsigned i = 0; i < own_reasons; ++i) u.own[i] = own_count_[i];
         return u;
     }
@@ -523,7 +832,7 @@ public:
     }
     std::uint64_t reserved() const {
         std::lock_guard lock(mutex_);
-        return pool_.reserved() + pages_.reserved();
+        return pool_.reserved() + page_reserved();
     }
     std::size_t live_views() const {
         std::lock_guard lock(mutex_);
@@ -638,7 +947,7 @@ public:
         std::uint8_t* mapped{};
         VkDeviceSize va{};
         bool at_cap = false;
-        const std::uint64_t own_limit = limit > pages_.reserved() ? limit - pages_.reserved() : 0;
+        const std::uint64_t own_limit = limit > page_reserved() ? limit - page_reserved() : 0;
         const bool over_bytes = bytes_ >= own_limit || bytes > own_limit - bytes_;
         leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::geometry);
         if (over_bytes || !pool_.allocate(device, bytes, va, mapped, true, own_limit, &at_cap)) {
@@ -806,11 +1115,15 @@ public:
                 if constexpr (!std::is_same_v<std::decay_t<Copy>, NoCopy>) {
                     if (v.paged) {  // the view's bytes, into the slots of its pages
                         bool copied = false;
-                        for (auto p = v.source & ~(tile_size - 1); p < v.source + v.size; p += tile_size) {
-                            const Address a = (std::max)(p, v.source), b = (std::min)(p + tile_size, v.source + v.size);
-                            if (final_copy(pages_.find(p)->data + (a - p), reinterpret_cast<const std::uint8_t*>(a),
-                                           b - a) != GeometryCopy::copied)
-                                continue;
+                        GeometryPages& pages = store(v.shift);
+                        const Address at = v.source - v.shift;
+                        for (auto p = at & ~(tile_size - 1); p < at + v.size; p += tile_size) {
+                            const Address a = (std::max)(p, at), b = (std::min)(p + tile_size, at + v.size);
+                            GeometryPages::Page& page = *pages.find(p);
+                            const auto result =
+                                final_copy(page.data + (a - p), reinterpret_cast<const std::uint8_t*>(a + v.shift), b - a);
+                            keep(v.shift, p, page, a - p, b - a);
+                            if (result != GeometryCopy::copied) continue;
                             copied = true;
                             uploaded_ += b - a;
                         }
@@ -934,6 +1247,7 @@ public:
         std::lock_guard serial(refresh_mutex_);
         std::unique_lock lock(mutex_);
         ++submissions_;
+        check_pages(copy);
         auto now = leonida::geometry_writes::state().serial.load(std::memory_order_acquire);
         if (serial_ == now && !retry_) return;
         const auto start = std::chrono::steady_clock::now();
@@ -1007,6 +1321,13 @@ public:
                 page->version = tile.version;
                 if (!ok) tile.retry = retry_ = true;
             }
+            if (shift_) {
+                if (!read_done) {
+                    read = read_tile(va, copy);
+                    read_done = true;
+                }
+                refresh_shifted(va, tile, read, copy);
+            }
             for (const auto id : tile.views) {
                 if (id >= marks_.size()) continue;  // made by resolve() during the walk above: filled whole there
                 View& v = views_[id];
@@ -1077,8 +1398,13 @@ public:
     void for_each_block(F&& f) const {
         pool_.for_each_block(f);
         pages_.for_each_window(f);
+        for (const auto& s : shifted_) s.for_each_window(f);
     }
-    std::uint64_t layout_generation() const { return pool_.layout_generation() + pages_.layout_generation(); }
+    std::uint64_t layout_generation() const {
+        std::uint64_t n = pool_.layout_generation() + pages_.layout_generation();
+        for (const auto& s : shifted_) n += s.layout_generation();
+        return n;
+    }
 
     // What the device address `bda` reaches: `bytes` from it on, `host` the same bytes in the runtime's memory, of which
     // `host_bytes` (when asked) follow there: all of them for a copy of its own, up to the end of the page in a window.
@@ -1099,7 +1425,12 @@ public:
                 return true;
             }
         }
-        if (!pages_.lookup(bda, host, bytes, source, host_bytes)) return false;
+        bool found = pages_.lookup(bda, host, bytes, source, host_bytes);
+        for (unsigned shift = 1; !found && shift <= shifted_.size(); ++shift) {
+            found = shifted_[shift - 1].lookup(bda, host, bytes, source, host_bytes);
+            if (found && source) *source += shift;
+        }
+        if (!found) return false;
         if (populated) *populated = true;
         return true;
     }
@@ -1146,6 +1477,12 @@ public:
                      u(own_bytes_[own_unaligned]), u(own_count_[own_too_large]), u(own_bytes_[own_too_large]),
                      u(own_count_[own_no_window]), u(own_bytes_[own_no_window]), u(own_count_[own_no_room]),
                      u(own_bytes_[own_no_room]));
+        if (!shift_) return;
+        for (unsigned k = 0; k < shifted_.size(); ++k)
+            std::fprintf(stderr, "[rt] geometry pages shifted by %u: %zu title pages have a slot (%llu bytes reserved), "
+                                 "%zu windows; %llu views made (%llu bytes asked)\n",
+                         k + 1, shifted_[k].page_count(), u(shifted_[k].reserved()), shifted_[k].window_count(),
+                         u(shift_views_[k]), u(shift_view_bytes_[k]));
     }
     template<class Device>
     void release(Device& d) {
@@ -1168,6 +1505,8 @@ public:
         }
         refused_.clear();
         shared_.clear();
+        kept_.clear();
+        check_cursor_ = 0;
         max_view_bytes_ = 0;
         max_refused_bytes_ = 0;
         free_ids_.clear();
@@ -1180,6 +1519,7 @@ public:
         std::unique_lock structure(structure_mutex_);
         pool_.release(d);
         pages_.release(d);
+        for (auto& s : shifted_) s.release(d);
     }
 };
 } // namespace rt::d3d12

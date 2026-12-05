@@ -46,6 +46,7 @@ public:
         std::uint64_t version{};  // the write watch's version the slot was copied at
         std::uint8_t bound{};     // bit 0: in the window of its own stretch; bit 1: in the one before
         bool stale = true;        // the slot must be copied before anything new reads it
+        bool tail_stale = true;   // a shifted store's slot: the same for its last bytes, which the next page holds
     };
 
     enum class Refusal { none, no_window, no_room };
@@ -86,8 +87,17 @@ public:
         const auto it = pages_.find(page);
         return it == pages_.end() ? nullptr : &it->second;
     }
+    // f(title page address, page), in no order.
+    template<class F>
+    void for_each_page(F&& f) const {
+        for (const auto& [address, page] : pages_) f(address, page);
+    }
     void mark_stale(std::uintptr_t page) {
         if (Page* p = find(page)) p->stale = true;
+    }
+
+    void mark_tail_stale(std::uintptr_t page) {
+        if (Page* p = find(page)) p->tail_stale = true;
     }
 
     // The device address of `cpu` in its stretch's window, which prepare() made.

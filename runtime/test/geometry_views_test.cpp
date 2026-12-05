@@ -28,7 +28,11 @@
 //      64 KiB title page however they overlap, a written page is copied once, a fake GPU that sees only what was bound
 //      reads the title's bytes at every view's address (across a 1 GiB window boundary too), and views the GPU writes,
 //      unaligned ones, ones past the budget or without a window are told apart and copied as before;
-//  20. the queue picked to bind them.
+//  20. the queue picked to bind them;
+//  21. with LEONIDA_GEOMETRY_PAGES_SHIFT on, views 1 to 3 bytes past a multiple of 4 read the title's bytes through
+//      shifted page stores at 4-byte aligned addresses, through writes, retirement and across page ends.
+//  22. with LEONIDA_GEOMETRY_PAGES_CHECK on, a write into a shifted slot and title memory changed without the write
+//      watch seeing it are counted, and told apart.
 #include <windows.h>
 
 #include <algorithm>
@@ -204,6 +208,7 @@ int main() {
     _putenv_s("LEONIDA_GEOMETRY_MB", "64");
     _putenv_s("LEONIDA_GEOMETRY_SHARE", "");  // off but where test 18 turns it on
     _putenv_s("LEONIDA_GEOMETRY_PAGES", "");  // off but where test 19 turns it on
+    _putenv_s("LEONIDA_GEOMETRY_PAGES_SHIFT", "");  // off but where test 21 turns it on
     constexpr std::size_t kTile = 65536, kView = 16 * kTile;
     auto* title = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!title) return 1;
@@ -1054,6 +1059,151 @@ int main() {
         check(picked_on({family(g | c | t | s, 4), family(c | t, 2), family(t, 2)}, 2, 2)[0] == UINT32_MAX &&
                   picked_on({family(g | c | t | s, 4)}, 0, 0)[0] == UINT32_MAX,
               "never the graphics family, so none where only it binds");
+    }
+
+    // 21. Shifted page stores for unaligned views.
+    {
+        constexpr auto read = rt::d3d12::GeometryUse::read;
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return 1;
+        for (std::size_t i = 0; i < kView; ++i) page[i] = std::uint8_t(i * 41 + i / kTile * 5 + 3);
+        const auto at = reinterpret_cast<std::uintptr_t>(page);
+        PageDevice dev;
+        const int buffers = g_live_buffers, allocs = g_live_allocs;
+        {
+            const auto owner = std::make_unique<rt::d3d12::GeometryViews>(16 * kView);
+            auto& v = *owner;
+            v.set_paging_level(2);
+            v.set_page_shift(true);
+            PageGpu gpu;
+            std::uint64_t a[4]{};
+            bool aligned = true;
+            for (unsigned k = 1; k <= 3; ++k) {
+                a[k] = v.resolve(dev, at + k, 3 * kTile, copy, true, read);
+                aligned &= a[k] && !((dev.arena.address + a[k]) % 4);
+            }
+            gpu.take(v);
+            auto use = v.page_use();
+            check(aligned && v.bytes() == 0 && use.own[rt::d3d12::own_unaligned] == 0 && use.pages == 9 && gpu.well_formed &&
+                      gpu.equals(a[1], page + 1, 3 * kTile) && gpu.equals(a[2], page + 2, 3 * kTile) &&
+                      gpu.equals(a[3], page + 3, 3 * kTile),
+                  "views 1, 2 and 3 bytes past a multiple of 4 read the title's bytes at aligned addresses");
+            g_copies.clear();
+            const std::uint64_t inner = v.resolve(dev, at + kTile + 5, 100, copy, true, read);
+            check(inner == a[1] + kTile + 4 && g_copies.empty() && v.page_use().pages == 9 &&
+                      gpu.equals(inner, page + kTile + 5, 100),
+                  "a second view with the same shift inside them takes no slot and no copy");
+            std::uint64_t host = 0, left = 0, source = 0, here = 0;
+            check(v.lookup(dev.arena.address + a[2] + 100, host, left, &source, nullptr, &here) && source == at + 102 &&
+                      here == kTile - 100 && *reinterpret_cast<const std::uint8_t*>(host) == page[102],
+                  "lookup answers with the title's address and the slot's bytes");
+
+            title_write(at + kTile, 0x99);      // the first byte of a title page: the end of the slot before
+            title_write(at + kTile + 7, 0x66);  // and one inside it
+            v.refresh(copy);
+            check(gpu.read(a[1] + kTile - 1) == 0x99 && gpu.read(a[2] + kTile - 2) == 0x99 &&
+                      gpu.read(a[3] + kTile - 3) == 0x99 && gpu.equals(a[1], page + 1, 3 * kTile) &&
+                      gpu.equals(a[2], page + 2, 3 * kTile) && gpu.equals(a[3], page + 3, 3 * kTile),
+                  "writes either side of a page end reach every shifted slot that holds them");
+
+            title_write(at + 3 * kTile, 0x31);  // not refreshed yet
+            const std::uint64_t fresh = v.resolve(dev, at + 2 * kTile + 9, kTile, copy, true, read);
+            gpu.take(v);
+            check(fresh && gpu.equals(fresh, page + 2 * kTile + 9, kTile), "a new view over a page just written is fresh");
+            v.refresh(copy);
+
+            std::vector<VkDeviceSize> told;
+            check(v.retire_range(at, at + 4 * kTile, 1, [&](std::uintptr_t, std::size_t, VkDeviceSize va) { told.push_back(va); }) ==
+                          5 &&
+                      told.size() == 5 && v.live_views() == 0 && v.retired_count() == 0,
+                  "retiring the views tells of their addresses and frees nothing");
+            title_write(at + 5, 0x12);          // nothing watches these pages now
+            title_write(at + 2 * kTile, 0x34);
+            v.refresh(copy);
+            const std::uint64_t again = v.resolve(dev, at + 1, 3 * kTile, copy, true, read);
+            check(again == a[1] && gpu.take(v) == 0 && gpu.equals(again, page + 1, 3 * kTile),
+                  "made again at the same address, with what was written while nothing watched");
+
+            const std::uint64_t low = v.resolve(dev, at + 8 * kTile + 1, 64, copy, true, read);
+            const std::uint64_t over = v.resolve(dev, at + 9 * kTile - 3, 8, copy, true, read);
+            gpu.take(v);
+            check(low && over && gpu.equals(low, page + 8 * kTile + 1, 64) && gpu.equals(over, page + 9 * kTile - 3, 8),
+                  "a slot's end is copied once a view reads it");
+
+            bool interrupt = true;
+            const auto once = [&](std::uint8_t* to, const std::uint8_t* from, std::size_t size) {
+                if (interrupt) {
+                    interrupt = false;
+                    std::memset(to, 0xee, size);
+                    return rt::d3d12::GeometryCopy::interrupted;
+                }
+                return copy(to, from, size);
+            };
+            const std::uint64_t torn = v.resolve(dev, at + 11 * kTile + 2, kTile, once, true, read);
+            gpu.take(v);
+            v.refresh(copy);
+            check(torn && gpu.equals(torn, page + 11 * kTile + 2, kTile), "a copy a write interrupted is made again");
+
+            title_write(at + 8 * kTile + 9, 0x77);
+            check(v.retire_range(at + 8 * kTile, at + 8 * kTile + 4, 2, {}, copy) == 1 && gpu.read(low + 8) == 0x77,
+                  "a retired view is copied once more into its shifted slot");
+
+            const std::uint64_t last = v.resolve(dev, at + kView - kTile + 1, kTile - 1, copy, true, read);
+            gpu.take(v);
+            check(last && gpu.equals(last, page + kView - kTile + 1, kTile - 1),
+                  "a view ending where the title's memory does");
+            v.report();
+            v.release(dev);
+        }
+        check(g_live_buffers == buffers && g_live_allocs == allocs, "shifted teardown destroys the windows and the blocks");
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    // 22. The check of the pages against what was copied and against the title's memory.
+    {
+        constexpr auto read = rt::d3d12::GeometryUse::read;
+        auto* page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kView, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) return 1;
+        for (std::size_t i = 0; i < kView; ++i) page[i] = std::uint8_t(i * 29 + 7);
+        const auto at = reinterpret_cast<std::uintptr_t>(page);
+        PageDevice dev;
+        {
+            const auto owner = std::make_unique<rt::d3d12::GeometryViews>(16 * kView);
+            auto& v = *owner;
+            v.set_paging_level(2);
+            v.set_page_shift(true);
+            v.set_page_check(std::chrono::milliseconds(0));
+            const std::uint64_t one = v.resolve(dev, at + 1, 2 * kTile, copy, true, read);
+            const std::uint64_t even = v.resolve(dev, at + 4 * kTile, kTile, copy, true, read);
+            v.refresh(copy);
+            auto found = v.page_check();
+            check(one && even && found.checks == 1 && found.parts == 4 && !found.gpu_parts && !found.unseen_parts &&
+                      found.main_parts == 1 && !found.main_differ,
+                  "untouched pages hold what was copied");
+            std::uint64_t host = 0, left = 0;
+            const bool reached = v.lookup(dev.arena.address + one + 40, host, left);
+            if (reached) std::memset(reinterpret_cast<void*>(host), 0xa5, 8);  // as a shader's store would
+            v.refresh(copy);
+            v.refresh(copy);
+            found = v.page_check();
+            check(reached && found.gpu_parts == 1 && found.gpu_bytes >= 7 && found.gpu_bytes <= 8 && !found.unseen_parts,
+                  "a write into a shifted slot is counted, once");
+            DWORD old = 0, ignored = 0;
+            VirtualProtect(page + 3 * kTile / 2, 1, PAGE_READWRITE, &old);
+            page[3 * kTile / 2] ^= 0xff;  // the watch is not told
+            VirtualProtect(page + 3 * kTile / 2, 1, old, &ignored);
+            v.refresh(copy);
+            found = v.page_check();
+            check(found.gpu_parts == 1 && found.unseen_parts == 1 && found.unseen_bytes == 1,
+                  "title memory changed unseen under a shifted slot is told apart");
+            title_write(at + 60, 0x44);
+            v.refresh(copy);
+            const std::uint64_t before = v.page_check().gpu_parts;
+            v.refresh(copy);
+            check(v.page_check().gpu_parts == before, "a slot copied again after a title write is not the GPU's");
+            v.release(dev);
+        }
+        VirtualFree(page, 0, MEM_RELEASE);
     }
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

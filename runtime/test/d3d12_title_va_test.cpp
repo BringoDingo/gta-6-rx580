@@ -1604,9 +1604,13 @@ int check_window_orphans(Context& c) {
 // LOCAL (geometry pages): console V#s over title memory (a mapped view, as the title's own is) that overlap each other
 // and cross a 64 KiB page boundary, read by a shader through the console heap; then the title writes under them and the
 // next submission reads the new words. Run with LEONIDA_GEOMETRY_MB, with LEONIDA_GEOMETRY_PAGES=2, 1 or without it.
+// With LEONIDA_GEOMETRY_PAGES_SHIFT=1 three of the V#s start 1, 2 and 3 bytes past a multiple of 4: the shader reads
+// the words from the title's first byte on, as from a copy of the view's own.
 int check_geometry_pages(Context& c) {
     constexpr DWORD title_bytes = 4 * 65536;
-    constexpr std::uint32_t offsets[4] = {0x1000, 0x1010, 0x1FFF8, 0x30004};
+    const char* shifting = std::getenv("LEONIDA_GEOMETRY_PAGES_SHIFT");
+    const std::uint32_t skew = shifting && *shifting && *shifting != '0';
+    const std::uint32_t offsets[4] = {0x1000, 0x1010 + 1 * skew, 0x1FFF8 + 2 * skew, 0x30004 + 3 * skew};
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, title_bytes, nullptr);
     EXPECT(section);
     auto* title = static_cast<std::uint32_t*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0));
@@ -1695,7 +1699,11 @@ int check_geometry_pages(Context& c) {
         const auto* got = static_cast<const std::uint32_t*>(mapped);
         UINT good[4] = {};
         for (UINT k = 0; k < 4; ++k)
-            for (UINT i = 0; i < kElements; ++i) good[k] += got[k * kElements + i] == title[offsets[k] / 4 + i % 4];
+            for (UINT i = 0; i < kElements; ++i) {
+                std::uint32_t expect;
+                std::memcpy(&expect, reinterpret_cast<const std::uint8_t*>(title) + offsets[k] + 4 * (i % 4), 4);
+                good[k] += got[k * kElements + i] == expect;
+            }
         readback->Unmap(0, nullptr);
         std::printf("geometry pages, submission %d: words read right through the four V#s: %u %u %u %u of %u\n",
                     round + 1, good[0], good[1], good[2], good[3], kElements);
@@ -1703,7 +1711,10 @@ int check_geometry_pages(Context& c) {
         // The title writes under every view; the next submission must read the new words.
         if (!round)
             for (UINT k = 0; k < 4; ++k)
-                for (UINT i = 0; i < 4; ++i) title[offsets[k] / 4 + i] = 0x20000000u + k * 16 + i;
+                for (UINT i = 0; i < 4; ++i) {
+                    const std::uint32_t word = 0x20000000u + k * 16 + i;
+                    std::memcpy(reinterpret_cast<std::uint8_t*>(title) + offsets[k] + 4 * i, &word, 4);
+                }
     }
     // The words alone would also be right from a copy of each view's own: with pages on, they must have been the pages'.
     const std::uint64_t page_views = rt::d3d12::geometry_page_views_for_test() - page_views_before;
