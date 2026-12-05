@@ -1,42 +1,35 @@
-GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-02 (evening)
-===========================================================================
+GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-05
+=================================================================================
 
 CONFIRMED
-- The game boots, loads (about 12 minutes), plays the intro and reaches the take-control prompt ("Move around / Move
-  the camera") on this RX 580. HUD and menus render. One crash in recent runs: bis30 (pack C), the title's own int3
-  on a full 96 KiB buffer about 4 minutes in; cause unknown, did not recur in bis31 or bis32.
-- WORKING PACK, complete and fresh: spirv_nounwrap_C (every stage translated with the current translator, fnv1a hash,
-  plain table, --no-unwrap-pc-guards for the library only). It draws the world (bis32), with the same 64-row stripes.
-  Its run before that (bis31) stayed black, most likely because too few of its new pipelines were ready. It is the
-  default pack: `spirv` is now a directory link to it (BASELINES.md).
-- CAUSE of the missing world with the current translator: `cfg_structure.unwrap_known_pc_guards` (upstream commit
-  0681b9d28). `rdna2spirv.py --no-unwrap-pc-guards` turns it off.
-- Also working: spirv_nounwrap_B (old-pack graphics + the fresh library of pack C), bis29.
-- The tagged descriptor-table layout makes library compute 3 to 20 times slower; the plain layout does not.
-- The former default pack (2026-11-29, now `spirv_default_1129`) has no mesh vertex stages (make_game.py does not run
-  tools/mesh_compute_vs.py), so it cannot draw mesh geometry. tools/rx580/translate_full_pack.sh builds a complete
-  pack.
+- The game boots, loads, plays the intro, reaches the take-control prompt and draws the opening yard scene: walls,
+  buildings, people, watchtower (best runs: bis48, bis52, bis57).
+- Needed for that: LEONIDA_TITLE_WINDOWS_MB=512, LEONIDA_GEOMETRY_MB=3072, LEONIDA_GEOMETRY_HOST=1,
+  LEONIDA_GEOMETRY_VIEW_MB (256 by default), and a pack translated with --wave32-split-compute (removed the 64-row
+  stripes).
+- Speed in the 3D scenes: about 0.5 to 0.9 fps. GPU and submitting thread are both far over budget.
+- The buffer arena is system memory on this card. Moving the mesh scratch to card memory
+  (LEONIDA_MESH_SCRATCH_LOCAL=1) saved about 35 ms a frame at most.
 
 NOT YET KNOWN
-- Whether the fnv1a_fmix32 hash works. The complete fresh pack with it (pack A) drew a black world twice, but so did
-  pack C in bis31, before bis32 drew it with more pipelines cached. With synchronous builds (bis33) pack A drew the
-  opening 3D scenes, the last one looking like the striped world, but waiting on builds used up the run before the
-  take-control prompt: inconclusive.
-- Why the unwrap breaks the world, and which of the 87 modules matter (nine instance-culling-led modules alone are not
-  enough, bis26b).
-- The 64-row banding, the overexposure against the dark reference clip, and the indirect draws skipped per run.
+- Why parts of detailed models go missing in some runs.
+- Why lib_cs_01891 costs about 36, 190 or 328 ms a run, and whether the cheap case draws correctly.
+- Whether a fnv1a_fmix32 pack like the working one is correct (built, not run). The fnv1a table still grows to
+  2.5 GiB of system memory in some runs.
+- Whether a person can play past the take-control prompt (input in the runs is scripted).
 
 OPEN PROBLEMS
-1. Run pack A with synchronous builds again, now that bis33's builds are cached, to judge the fmix32 hash (262k-slot
-   descriptor table instead of 8.4M).
-2. Fix the unwrap itself rather than opting out (narrow with the reverse test; suitable for upstream).
-3. Rendering defects shared with the old pack: banding, exposure, skipped indirect draws.
-4. Slow test loop (about 40 minutes a run); runs commit up to 41 GB on 16 GB RAM (page file).
+1. Missing model parts (watchtower roof and shaft in bis50, bis51, bis56; heads in bis54).
+2. A lost write in GeometryViews::refresh (confirmed offline, not fixed).
+3. The cost flip of lib_cs_01891.
+4. Submitting-thread time; GPU time; the neural upscaler alone takes about 60 ms of GPU time a frame.
+5. 40 of 517 tests fail on this card (list in FINDINGS_2026-12-05.md), not yet looked into.
 
 SETUP
-- Game: Xbox Series 1.0.2.1 dump on a local hard drive (not included here).
-- Runtime: branch publish/ours-local, runtime/build/gta6rt.exe (Vulkan).
-- PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 16 GB RAM. Test runs stay under 45 minutes.
-- Docs: RUN_LOG.md (every run), EXPERIMENTS.md (method), BASELINES.md (known packs), ARCHITECTURE.md, DIFF_EXEC.md.
-  Helper scripts: tools/rx580/. Per-exe addresses are not published; measure them from your own dump.
-- A valid run reaches the take-control prompt. Runs that do not are inconclusive.
+- Game: Xbox Series 1.0.2.1 dump (not included here).
+- Runtime: this repository, runtime/ (Vulkan).
+- PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5, no Resizable BAR), Ryzen 5 3600, 32 GB RAM. Test runs
+  stay under 45 minutes.
+- Docs: FINDINGS_2026-12-05.md (latest write-up), RUN_LOG.md (every run), EXPERIMENTS.md (method), BASELINES.md
+  (known packs), ARCHITECTURE.md, DIFF_EXEC.md. Helper scripts: tools/rx580/. Per-exe addresses are not published;
+  measure them from your own dump.

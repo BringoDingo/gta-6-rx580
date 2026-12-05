@@ -7,6 +7,7 @@ runtime contract ([`docs/design.md`](../design.md)).
 | File | What it is for | Read it when |
 | --- | --- | --- |
 | [STATUS.txt](STATUS.txt) | The current state, the open problems and what would help | you want to know where things stand |
+| [FINDINGS_2026-12-05.md](FINDINGS_2026-12-05.md) | The latest write-up: what was added, what was measured, what is open | you are picking the work up |
 | [RUN_LOG.md](RUN_LOG.md) | Every run, in order, with settings and results | you need the evidence behind a claim |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | What this fork adds to the runtime and translator, where it lives, its switches | you are changing or debugging the RX 580 path |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | How a valid experiment is run, recorded and judged | you are planning or reading a run |

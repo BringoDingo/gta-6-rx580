@@ -447,3 +447,40 @@ So pack A's failure lies in what A changes beyond B: the fnv1a_fmix32 hash, or t
   recorded. The runtime never reported device lost, so the watcher that ends it on VK_ERROR_DEVICE_LOST did not act.
   So indexed draws are not needed for the hang. Both hung runs had the new build and 4096 MiB of geometry copies; bis41
   (old build, 3072 MiB) ran 28 min without one. Which of these, or the machine, is at fault is not established.
+
+## 2026-12-04: view limit, shared and paged geometry copies (bis44 to bis56)
+
+From the local notes of the sessions that ran them. All on pack D (wave32-split compute), 30 minutes unless said.
+Frame rates and times are from 1200 to 1800 s unless said; scenes start at different times, so small differences mean
+little. "Per-frame refresh" is `LEONIDA_REFRESH_PER_FRAME=1` (copied title memory refreshed once a frame).
+
+| Run | Change from the run before it | fps | Picture and outcome |
+|---|---|---|---|
+| bis44 | bis41's 3 GiB geometry budget on the newer build | 0.62 | walls and buildings missing: very large junk requests filled the budget (inferred) |
+| bis45 | plus per-frame refresh | 0.87 | walls missing |
+| bis47 | conservative raster fallback | - | access violation in game code at 519 s; cause unknown; did not recur in bis48 |
+| bis48 | `LEONIDA_GEOMETRY_VIEW_MB=256`, per-frame refresh off | 0.47 | walls back, watchtower whole; budget full after about 16 min |
+| bis49 | plus per-frame refresh | 0.66 | budget full by 10 min, walls missing |
+| bis50 | plus `LEONIDA_GEOMETRY_SHARE=1` | 0.58 | walls; watchtower only its top. 53% of copied bytes were already held by another copy; sharing saved about 4% |
+| bis51 | plus `LEONIDA_GEOMETRY_PAGES=2` | 0.76 | refused copies 2,733 to 10; watchtower only its top |
+| bis52 | per-frame refresh off | 0.53 | watchtower whole; 6,073 refused copies late in the run |
+| bis53 | plus `LEONIDA_GEOMETRY_PAGES_SHIFT=1` | 0.56 | unaligned own copies and refused copies to 0; no frames saved |
+| bis54 | same, frames saved | 0.56 | watchtower whole; people in the yard have no heads |
+| bis55 | plus `LEONIDA_GEOMETRY_PAGES_CHECK=1` | - | stopped within a minute (launch mistake) |
+| bis56 | same as bis55, 20 minutes (12-05) | - | heads present; watchtower loses roof and shaft; the check ran 236 times and found nothing (it cannot see pages rewritten between two checks) |
+
+No hardware error or display driver reset in bis44 to bis56. Offline, on the card: the RX 580 rounds unaligned dword
+loads and stores down, which is why unaligned views need the shifted page stores.
+
+## 2026-12-05: mesh scratch in card memory (bis57)
+
+- The GPU address arena is system memory on this card (host-visible, no Resizable BAR), and with it the scratch mesh
+  shaders run as compute write. A standalone probe measured shader loads there at 20x (scattered) to 104x (in order)
+  slower than card memory above cache size. `LEONIDA_MESH_SCRATCH_LOCAL=1` (new, off by default) gives the scratch a
+  device-local buffer. Card tests `d3d12_mesh_compute` and `d3d12_mesh_compute_local_scratch` pass.
+- bis57: bis52's settings plus the switch, frames saved from 5000, ran its full 1804 s, no faults, no hardware error
+  or driver reset. 1200 to 1800 s against bis52: mesh passes 204.6 to 186.7 ms a frame, draws 333.4 to 316.2 (35 ms
+  together; the target was 100). Frame rate 0.53 to 0.69, mostly NOT the switch: `lib_cs_01891` ran at 36 ms against
+  328, a flip also seen in bis41, bis45 and bis51 without it. Watchtower whole and people drawn in the final frames.
+  The bindless descriptor table grew to 2,560 MiB at about 1,600 s; free RAM fell to 180 MB then. Write-up:
+  `FINDINGS_2026-12-05.md`.
