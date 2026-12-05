@@ -1961,6 +1961,18 @@ public:
         room = b->size - offset;
         return true;
     }
+    // The Vulkan buffer a buffer resource lies in, where in it, and its CPU mapping if it has one (compute input probe).
+    bool diagnostic_binding(ResourceId id, VkBuffer& buffer, VkDeviceSize& offset, std::uint64_t& size,
+                            const std::uint8_t*& host) {
+        std::shared_lock lock(resource_mutex_);
+        const auto* b = resolve(id);
+        if (!b || !b->buffer) return false;
+        buffer = b->buffer;
+        offset = b->buffer_offset;
+        size = b->size;
+        host = b->host;
+        return true;
+    }
     const char* diagnostic_compute_name(std::uintptr_t id) {
         std::shared_lock lock(pipeline_mutex_);
         if (!device_fault_) return nullptr;

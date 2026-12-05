@@ -1,0 +1,19 @@
+#version 460
+// A translated-shader stand-in for d3d12_diff_swap_test: stores TEST_SWAP_VALUE through the root UAV (s4:s5, the
+// first two user SGPRs of the console compute layout). It reads the heap base from the uniform block at set 1, as the
+// translated modules built for a GPU with 128 bytes of push constants do (the index entry says so, with pc_tail).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifndef TEST_SWAP_VALUE
+#define TEST_SWAP_VALUE 1u
+#endif
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform UserData { uint s[32]; } pc;
+layout(set = 1, binding = 0, std140) uniform Tail { uvec2 heap_base; uvec2 code_base; } tail;
+void main() {
+    uint carry;
+    const uint low = uaddCarry(tail.heap_base.x, pc.s[4], carry);
+    Words result = Words(uvec2(low, tail.heap_base.y + pc.s[5] + carry));
+    result.w[0] = TEST_SWAP_VALUE;
+}

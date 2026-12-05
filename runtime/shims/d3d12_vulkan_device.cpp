@@ -12542,6 +12542,8 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
+        if (pipeline_.alternate && diff_alt_)  // LEONIDA_DIFF_SWAP: the other pack's pipeline, if it was built
+            if (const VkPipeline other = diff_alt_->pipeline.exchange(VK_NULL_HANDLE)) vk.vkDestroyPipeline(dev, other, nullptr);
         if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
@@ -14039,7 +14041,8 @@ public:
         if (!pipeline_.skipped)
             if (DiffExec* diff = DiffExec::get(device_); diff && diff->wants(entry->name)) {
                 diff_alt_ = std::make_shared<DiffAlt>();
-                pipeline_.diff = &PipelineState::diff_thunk;
+                if (diff->swapping()) pipeline_.alternate = &PipelineState::alternate_thunk;
+                else pipeline_.diff = &PipelineState::diff_thunk;
                 pipeline_.diff_context = this;
             }
         if (!pipeline_.skipped) order_install(pipeline_.requested, pipeline_.request_context, 'c', entry->name);
@@ -14745,6 +14748,24 @@ private:
         return static_cast<PipelineState*>(self)->diff_dispatch(cb, vk, normal, run, x, y, z);
     }
 
+    // LEONIDA_DIFF_SWAP: the other pack's pipeline while it is its turn and it is built; else null.
+    static VkPipeline alternate_thunk(void* self) {
+        return static_cast<PipelineState*>(self)->alternate_pipeline();
+    }
+
+    VkPipeline alternate_pipeline() {
+        DiffExec* const diff = DiffExec::get(device_);
+        const std::shared_ptr<DiffAlt> alt = diff_alt_;
+        if (!diff || !alt || !compute_entry_) return VK_NULL_HANDLE;
+        int state = alt->state.load();
+        if (state == 0) {
+            if (diff->active() && alt->state.compare_exchange_strong(state, 1)) start_diff_alt(*diff, alt);
+            return VK_NULL_HANDLE;
+        }
+        if (state != 2 || !diff->other_turn()) return VK_NULL_HANDLE;
+        return alt->pipeline.load();
+    }
+
     bool diff_dispatch(VkCommandBuffer cb, const leonida::ReplayFunctions& vk, VkPipeline normal,
                        const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
         DiffExec* const diff = DiffExec::get(device_);
@@ -14788,8 +14809,11 @@ private:
                 if (built.result == VK_SUCCESS && built.pipeline) {
                     alt->pipeline = built.pipeline;
                     alt->state = 2;
+                    std::fprintf(stderr, "[diff] %s: the other pack's pipeline is built\n", twin->entry.name.c_str());
                 } else {
                     alt->state = 3;
+                    std::fprintf(stderr, "[diff] %s: the other pack's pipeline did not build (%d)\n",
+                                 twin->entry.name.c_str(), int(built.result));
                 }
             } catch (...) {
                 alt->state = 3;
@@ -16961,8 +16985,23 @@ public:
                          static_cast<unsigned long long>(size.requested >> 20), leonida::arena_cap_name(size.capped));
         {
             leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::arena);
-            arena.memory = state_.allocate(requirements, leonida::kArenaRequiredMemory,
-                                           leonida::kArenaPreferredMemory, nullptr, true, &arena.memory_type);
+            // LOCAL (RX 580). LEONIDA_ARENA_CACHED=1: host-cached memory, where the device offers it. The CPU reads
+            // the arena (bound descriptor tables at submission), and without Resizable BAR the type picked otherwise is
+            // uncached system memory, which it reads far more slowly.
+            char cached[4] = {};
+            if (GetEnvironmentVariableA("LEONIDA_ARENA_CACHED", cached, sizeof(cached)) > 0 && cached[0] == '1') {
+                arena.memory = state_.allocate(requirements,
+                                               leonida::kArenaRequiredMemory | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0,
+                                               nullptr, true, &arena.memory_type);
+                if (arena.memory)
+                    std::fprintf(stderr, "[rt] d3d12: GPU address arena in host-cached memory (LEONIDA_ARENA_CACHED), "
+                                         "memory type %u\n", unsigned(arena.memory_type));
+                else
+                    std::fprintf(stderr, "[rt] d3d12: LEONIDA_ARENA_CACHED: no host-cached memory takes the arena\n");
+            }
+            if (!arena.memory)
+                arena.memory = state_.allocate(requirements, leonida::kArenaRequiredMemory,
+                                               leonida::kArenaPreferredMemory, nullptr, true, &arena.memory_type);
         }
         void* mapped = nullptr;
         if (!arena.memory || vk.vkBindBufferMemory(state_.info.device, arena.buffer, arena.memory, 0) != VK_SUCCESS ||

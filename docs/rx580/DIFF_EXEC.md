@@ -71,6 +71,7 @@ exists): a twin compile makes the game's submissions wait on the driver, and loa
 | `LEONIDA_DIFF_WINDOW_MB` | 1024 | most of the arena a job compares (two snapshot buffers of this size are allocated) |
 | `LEONIDA_DIFF_HOST_SNAPSHOTS` | 0 | 1 allows the snapshots in system memory (slower jobs, keeps video memory free) |
 | `LEONIDA_DIFF_LOG` | none | JSON-lines file of the results |
+| `LEONIDA_DIFF_SWAP` | 0 | seconds a turn. Not 0: no jobs; the dispatches (direct and indirect) of the programs both packs hold alternate between the main pack's module and the other's, the main pack first, counted from `LEONIDA_DIFF_AFTER`. Each change of turn is logged (`[diff] swap: turn …`), so the GPU profile's per-program times can be split by turn. The other pack then needs only the modules to swap: `index.json` (may be `{}`), `library/index.json` and the `.spv` files. For timing a variant that changes the picture on purpose |
 
 Setup logs where the snapshots were placed. By default they must be in video memory, or the diagnostic stays off.
 

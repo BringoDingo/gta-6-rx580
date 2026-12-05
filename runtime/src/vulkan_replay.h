@@ -922,6 +922,9 @@ struct ComputePipeline {
                  VkPipeline pipeline, const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y,
                  std::uint32_t z) = nullptr;
     void* diff_context = nullptr;
+    // LOCAL DIAGNOSTIC (LEONIDA_DIFF_SWAP): asked, with diff_context, at every dispatch that names this pipeline, direct
+    // or indirect: a pipeline to run the dispatch with in its place (same layout, push constants and sets), or null.
+    VkPipeline (*alternate)(void* context) = nullptr;
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -5729,7 +5732,9 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
                 data.heap_base = vk.heap_base;
                 data.code_base = p.pipeline.code_base;
-                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
+                const VkPipeline other =
+                    p.pipeline.alternate ? p.pipeline.alternate(p.pipeline.diff_context) : VK_NULL_HANDLE;
+                vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, other ? other : p.pipeline.pipeline);
                 if (p.pipeline.bindless_set) {
                     const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
                     vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
@@ -5867,9 +5872,13 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                   p.pipeline.push_bytes ? p.pipeline.push_bytes : sizeof(data), &data);
                 vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
             };
-            if (!(p.pipeline.diff &&
-                  p.pipeline.diff(p.pipeline.diff_context, command_buffer, vk, p.pipeline.pipeline, record,
-                                  dispatch->x, dispatch->y, dispatch->z)))
+            const VkPipeline other =
+                p.pipeline.alternate ? p.pipeline.alternate(p.pipeline.diff_context) : VK_NULL_HANDLE;
+            if (other)
+                record(other);
+            else if (!(p.pipeline.diff &&
+                       p.pipeline.diff(p.pipeline.diff_context, command_buffer, vk, p.pipeline.pipeline, record,
+                                       dispatch->x, dispatch->y, dispatch->z)))
                 record(p.pipeline.pipeline);
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (raster.state) {

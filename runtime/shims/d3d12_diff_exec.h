@@ -43,6 +43,22 @@ public:
         return instance;
     }
 
+    // LEONIDA_DIFF_SWAP=<seconds>: no comparison jobs. Instead the title's dispatches of the programs the other pack
+    // holds alternate between the two modules: that many seconds with the main pack's, then as many with the other
+    // pack's, from LEONIDA_DIFF_AFTER on. For timing one module against another in one run (the GPU profile).
+    bool swapping() const { return swap_ms_ != 0; }
+    // Whether the other pack's modules are the ones to run now. Logs each change of turn once.
+    bool other_turn() {
+        const std::uint64_t now = GetTickCount64();
+        if (!swap_ms_ || now < after_ms_ || !armed()) return false;
+        const std::uint64_t turn = (now - after_ms_) / swap_ms_;
+        if (turn_.exchange(turn) != turn)
+            std::fprintf(stderr, "[diff] swap: turn %llu, %s modules from here (%llu s a turn)\n",
+                         static_cast<unsigned long long>(turn), (turn & 1) ? "the other pack's" : "the main pack's",
+                         static_cast<unsigned long long>(swap_ms_ / 1000));
+        return (turn & 1) != 0;
+    }
+
     // Is this library program a candidate at all.
     bool wants(const std::string& name) const {
         if (name.rfind("library/", 0) != 0) return false;
@@ -315,6 +331,12 @@ private:
                 at = end + 1;
             }
         }
+        swap_ms_ = std::uint64_t(env_unsigned("LEONIDA_DIFF_SWAP", 0)) * 1000;
+        if (swap_ms_) {  // swapping runs no job: no snapshot buffers, compare pass or poller
+            std::fprintf(stderr, "[diff] swap: the main pack and %s take turns of %llu s; no comparison jobs\n",
+                         alt_dir_.string().c_str(), static_cast<unsigned long long>(swap_ms_ / 1000));
+            return true;
+        }
         cap_bytes_ = VkDeviceSize(env_unsigned("LEONIDA_DIFF_WINDOW_MB", 1024)) << 20;
         cap_bytes_ = std::min<VkDeviceSize>(cap_bytes_, dev_.arena.size) & ~VkDeviceSize(4095);
         bits_bytes_ = cap_bytes_ / 32;  // a bit per dword of the window
@@ -508,6 +530,8 @@ private:
     std::unordered_map<std::string, const leonida::ShaderEntry*> alt_by_name_;
     unsigned runs_ = 3, every_ = 100;
     std::uint64_t after_ms_ = 0;
+    std::uint64_t swap_ms_ = 0;                  // LEONIDA_DIFF_SWAP, in ms; 0: comparison jobs
+    std::atomic<std::uint64_t> turn_{~0ull};     // the last turn logged
     std::vector<std::string> only_;
     std::string arm_path_;
     std::atomic<std::uint64_t> arm_checked_ms_{0};

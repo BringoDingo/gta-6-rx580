@@ -3396,6 +3396,26 @@ if(TARGET Vulkan::Headers)
       target_compile_options(d3d12_compute_journal_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_compute_journal COMMAND d3d12_compute_journal_test)
       set_tests_properties(d3d12_compute_journal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # LOCAL (LEONIDA_DIFF_SWAP): two packs' modules of one program take turns, direct and indirect.
+      set(_swap_spvs "")
+      foreach(_value 1 2)
+        set(_swap_spv ${CMAKE_CURRENT_BINARY_DIR}/generated/cs_diff_swap_${_value}.spv)
+        add_custom_command(OUTPUT ${_swap_spv}
+          COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} -V --target-env vulkan1.2 -DTEST_SWAP_VALUE=${_value}u
+            -o ${_swap_spv} ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_diff_swap.comp
+          DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_diff_swap.comp
+          COMMENT "Compiling the diff swap test shader ${_value}" VERBATIM)
+        list(APPEND _swap_spvs ${_swap_spv})
+      endforeach()
+      list(GET _swap_spvs 0 _swap_one)
+      list(GET _swap_spvs 1 _swap_two)
+      add_executable(d3d12_diff_swap_test test/d3d12_diff_swap_test.cpp ${_swap_spvs})
+      target_link_libraries(d3d12_diff_swap_test PRIVATE gta6rt_d3d12_com)
+      target_compile_definitions(d3d12_diff_swap_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
+        LEONIDA_TEST_SWAP_ONE_SPV="${_swap_one}" LEONIDA_TEST_SWAP_TWO_SPV="${_swap_two}")
+      target_compile_options(d3d12_diff_swap_test PRIVATE /W4 /permissive- /utf-8)
+      add_test(NAME d3d12_diff_swap COMMAND d3d12_diff_swap_test)
+      set_tests_properties(d3d12_diff_swap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
     endif()
 
     # The cache vk_pipeline_check saves has to hit on the runtime's device (docs/pipeline_check.md): the test
@@ -4534,7 +4554,10 @@ if(TARGET Vulkan::Headers)
       target_compile_options(d3d12_mesh_compute_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_mesh_compute COMMAND d3d12_mesh_compute_test)
       add_test(NAME d3d12_mesh_compute_local_scratch COMMAND d3d12_mesh_compute_test --local)
-      set_tests_properties(d3d12_mesh_compute d3d12_mesh_compute_local_scratch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      add_test(NAME d3d12_mesh_compute_cached_arena COMMAND d3d12_mesh_compute_test)
+      set_tests_properties(d3d12_mesh_compute d3d12_mesh_compute_local_scratch d3d12_mesh_compute_cached_arena
+                           PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      set_tests_properties(d3d12_mesh_compute_cached_arena PROPERTIES ENVIRONMENT "LEONIDA_ARENA_CACHED=1")
       # D3D-309: D24 depth bias and 24-bit depth in draws, with and without a pixel shader and with a geometry shader
       # (src/depth24_fragment.h).
       set(LEONIDA_TEST_VS_DEPTH ${CMAKE_CURRENT_BINARY_DIR}/generated/vs_depth.spv)

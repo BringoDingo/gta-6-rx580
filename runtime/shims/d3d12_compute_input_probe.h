@@ -41,10 +41,15 @@ inline bool matches(const char* name) {
     return false;
 }
 
-// Each decimal pair selects a table root dword and a 32-byte descriptor index.
+// Each decimal pair selects a table root dword and a 32-byte descriptor index. `@<byte offset>` (decimal, or hex with
+// 0x) after a pair samples the buffer from there instead of from its start.
+struct Slot {
+    unsigned reg{}, slot{};
+    std::uint64_t at{};
+};
 inline const auto& slots() {
-    static const auto pairs = [] {
-        std::vector<std::pair<unsigned, unsigned>> result;
+    static const auto list = [] {
+        std::vector<Slot> result;
         const char* p = std::getenv("LEONIDA_COMPUTE_INPUT_SLOTS");
         if (!p) return result;
         const char* end = p + std::strlen(p);
@@ -53,13 +58,24 @@ inline const auto& slots() {
             auto r = std::from_chars(p, end, root);
             if (r.ec != std::errc{} || r.ptr == end || *r.ptr != '/') break;
             auto s = std::from_chars(r.ptr + 1, end, slot);
-            if (s.ec != std::errc{} || (s.ptr != end && *s.ptr != ',')) break;
-            if (root < 32 && slot < (1u << 21)) result.emplace_back(root, slot);
-            p = s.ptr == end ? end : s.ptr + 1;
+            if (s.ec != std::errc{}) break;
+            const char* next = s.ptr;
+            std::uint64_t at{};
+            if (next != end && *next == '@') {
+                ++next;
+                int radix = 10;
+                if (end - next > 2 && next[0] == '0' && (next[1] == 'x' || next[1] == 'X')) next += 2, radix = 16;
+                auto a = std::from_chars(next, end, at, radix);
+                if (a.ec != std::errc{}) break;
+                next = a.ptr;
+            }
+            if (next != end && *next != ',') break;
+            if (root < 32 && slot < (1u << 21)) result.push_back({root, slot, at & ~std::uint64_t(3)});
+            p = next == end ? end : next + 1;
         }
         return result;
     }();
-    return pairs;
+    return list;
 }
 
 inline constexpr const char* writers[] = {"unobserved", "CreateConstantBufferView", "CreateShaderResourceView",
@@ -264,7 +280,7 @@ void recheck(State& state) {
 template<class State>
 Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
                 const std::array<std::uint32_t, 32>& roots, unsigned reg, unsigned slot,
-                std::array<std::uint32_t, 8>* words = nullptr) {
+                std::array<std::uint32_t, 8>* words = nullptr, std::uint64_t sample_at = 0) {
     const auto at = std::uint64_t(roots[reg]) + std::uint32_t(slot * 32u);
     std::array<std::uint32_t, 8> raw{}, gpu{};
     const char* origin = "no-heap";
@@ -328,9 +344,11 @@ Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_
         (unsigned long long)base, (unsigned long long)(state.arena.address + signed_base), stride, gpu[2],
         b.kind, (unsigned long long)b.title);
     std::array<std::uint32_t, 16> data{};
-    const auto n = std::min<std::uint64_t>({span, b.available, sizeof(data)}) / 4;
-    if (n && read_backing(b, 0, data.data(), 4 * n))
-        std::fprintf(stderr, " cpu-sample=[%s]", leonida::fsdraw::hex_words(data.data(), n).c_str());
+    const auto room = std::min<std::uint64_t>(span, b.available);
+    const auto n = room > sample_at ? std::min<std::uint64_t>(room - sample_at, sizeof(data)) / 4 : 0;
+    if (n && read_backing(b, sample_at, data.data(), 4 * n))
+        std::fprintf(stderr, " cpu-sample@0x%llx=[%s]", (unsigned long long)sample_at,
+                     leonida::fsdraw::hex_words(data.data(), n).c_str());
     if (std::string_view(b.kind) == "untranslated-title") {
         std::uint64_t created_at{};
         const bool from_cbv = leonida::fsdraw::cbv_origin(base, created_at);
@@ -341,9 +359,9 @@ Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_
         std::fprintf(stderr, " source=0x%llx source-alias=0x%llx state=0x%lx protect=0x%lx",
                      (unsigned long long)source, (unsigned long long)aliased, region.State, region.Protect);
         if (from_cbv) std::fprintf(stderr, " recorded-CBV-location=0x%llx", (unsigned long long)created_at);
-        const auto size = std::min<std::uint64_t>(span, sizeof(data)) / 4;
+        const auto size = span > sample_at ? std::min<std::uint64_t>(span - sample_at, sizeof(data)) / 4 : 0;
         if (size && region.State == MEM_COMMIT && !(region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            read_cpu(source, data.data(), size * 4))
+            read_cpu(source + sample_at, data.data(), size * 4))
             std::fprintf(stderr, " source-only=[%s]", leonida::fsdraw::hex_words(data.data(), size).c_str());
     }
     std::fputc('\n', stderr);
@@ -518,6 +536,35 @@ void culling_records(State& state, std::uint64_t seq, std::size_t list, std::siz
     }
 }
 
+// The group counts an indirect dispatch's argument record holds as this submission is prepared. A GPU pass writes them,
+// so what the CPU reads here is what an earlier submission last left: right for a workload that changes slowly.
+template<class State>
+void indirect_arguments(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
+                        const leonida::ExecuteIndirect& ind) {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize at = 0;
+    std::uint64_t size = 0;
+    const std::uint8_t* host = nullptr;
+    std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu indirect-args max-records=%u ",
+                 (unsigned long long)seq, list, cmd, ind.max_count);
+    if (!state.context->diagnostic_binding(ind.argument_buffer, buffer, at, size, host)) {
+        std::fputs("argument buffer unknown\n", stderr);
+        return;
+    }
+    at += ind.argument_offset;
+    std::uint32_t groups[3]{};
+    const bool arena = buffer == state.arena.buffer && state.arena.mapped && at <= state.arena.size &&
+                       sizeof(groups) <= state.arena.size - at;
+    const bool mapped = host && ind.argument_offset <= size && sizeof(groups) <= size - ind.argument_offset;
+    if (!arena && !mapped) {
+        std::fputs("neither in the arena nor mapped: not readable here\n", stderr);
+        return;
+    }
+    std::memcpy(groups, arena ? state.arena.mapped + at : host + ind.argument_offset, sizeof(groups));
+    std::fprintf(stderr, "%s+0x%llx last-written=%u,%u,%u\n", arena ? "arena" : "mapped",
+                 (unsigned long long)(arena ? at : ind.argument_offset), groups[0], groups[1], groups[2]);
+}
+
 template<class State>
 void inspect(State& state, std::span<const leonida::CommandList* const> lists, std::uint64_t seq, const char* queue) {
     for (std::size_t l = 0; l < lists.size(); ++l) {
@@ -541,9 +588,10 @@ void inspect(State& state, std::span<const leonida::CommandList* const> lists, s
                          "heap-base=0x%llx roots=[%s]\n", (unsigned long long)seq, l, i, queue, name, reinterpret_cast<void*>(d ? d->pipeline : ind->pipeline),
                          d ? "direct" : "indirect", d ? d->x : 0, d ? d->y : 0, d ? d->z : 0,
                          (unsigned long long)state.arena.address, leonida::fsdraw::hex_words(roots.data(), roots.size()).c_str());
+            if (ind) indirect_arguments(state, seq, l, i, *ind);
             Backing indices{}, records{};
-            for (const auto& [reg, slot] : slots()) {
-                const auto b = descriptor(state, seq, l, i, roots, reg, slot);
+            for (const auto& [reg, slot, at] : slots()) {
+                const auto b = descriptor(state, seq, l, i, roots, reg, slot, nullptr, at);
                 if (reg == 5 && slot == 0) indices = b;
                 if (reg == 4 && slot == 86) records = b;
             }
