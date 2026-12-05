@@ -484,3 +484,17 @@ loads and stores down, which is why unaligned views need the shifted page stores
   328, a flip also seen in bis41, bis45 and bis51 without it. Watchtower whole and people drawn in the final frames.
   The bindless descriptor table grew to 2,560 MiB at about 1,600 s; free RAM fell to 180 MB then. Write-up:
   `FINDINGS_2026-12-05.md`.
+- bis58: bis57's settings plus `LEONIDA_ARENA_CACHED=1` (new, off by default: the arena in host-cached system memory),
+  ran 30 minutes, no faults, no hardware error or driver reset. 1200 to 1800 s against bis52, which had the same cost
+  for `lib_cs_01891`: 0.547 against 0.533 frames a second, no gain. Leave it off. The watchtower was only partly drawn
+  at the end, as also in bis50, bis51 and bis56 without the switch. `lib_cs_01891`'s time per run settles at a different
+  level from run to run (about 20, 36, 192 or 325 ms) and moves with the scene; cause unknown.
+- bis59: bis58's settings without the cached arena; `LEONIDA_DIFF_SWAP=100` (new) lets `lib_cs_01891` and `lib_cs_01871`
+  (each local light's glow in haze) take turns with local copies that march half as many steps and treat every light as
+  having no projected texture; compute input probe on both. Ran its full 1811 s, no faults, no hardware error or driver
+  reset. 1274 to 1800 s, one view, same tile counts: `lib_cs_01891` 36.0 to 23.7 ms, `lib_cs_01871` 8.3 to 5.5 (about
+  15 ms a frame); 0.600 against 0.615 frames a second, within noise. Earlier, one turn each at the high cost: 327 to 234
+  and 62 to 46 ms (about 110 ms), with no clear frame-rate difference. Saved frames differ across a change of version no
+  more than within one. The original fell from 327 to 36 ms at about 1,264 s with the tile counts unchanged, so tile
+  count does not explain the levels. Bindless table 2,560 MiB from about 1,260 s; free RAM about 100 MB at the lowest.
+  Watchtower whole in the frames looked at.
