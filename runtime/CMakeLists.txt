@@ -4507,6 +4507,34 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_graphics_direct_heaps_off COMMAND d3d12_graphics_direct_heaps_test --off)
       set_tests_properties(d3d12_graphics_direct_heaps d3d12_graphics_direct_heaps_off PROPERTIES SKIP_RETURN_CODE 77)
       set_tests_properties(d3d12_graphics_direct_heaps_off PROPERTIES ENVIRONMENT LEONIDA_GRAPHICS_DIRECT_HEAPS=0)
+      # LOCAL (RX 580): a mesh pipeline run as compute, on any card, with its scratch in the arena and with
+      # LEONIDA_MESH_SCRATCH_LOCAL=1 in a buffer of its own.
+      set(LEONIDA_TEST_MC_CS ${CMAKE_CURRENT_BINARY_DIR}/generated/mc_window_cs.spv)
+      set(LEONIDA_TEST_MC_VS ${CMAKE_CURRENT_BINARY_DIR}/generated/mc_window_vs.spv)
+      set(LEONIDA_TEST_MC_PS ${CMAKE_CURRENT_BINARY_DIR}/generated/mc_window_ps.spv)
+      foreach(pair "mc_window.comp;${LEONIDA_TEST_MC_CS}" "mc_window.vert;${LEONIDA_TEST_MC_VS}"
+                   "mc_window.frag;${LEONIDA_TEST_MC_PS}")
+        list(GET pair 0 source)
+        list(GET pair 1 output)
+        add_custom_command(
+          OUTPUT ${output}
+          COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} -V --target-env vulkan1.2 -o ${output}
+                  ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/${source}
+          DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/${source}
+          COMMENT "Compiling the mesh-as-compute test shader ${source}"
+          VERBATIM)
+      endforeach()
+      add_executable(d3d12_mesh_compute_test test/d3d12_mesh_compute_test.cpp shims/d3d12_xs_device.cpp
+                     ${LEONIDA_TEST_MC_CS} ${LEONIDA_TEST_MC_VS} ${LEONIDA_TEST_MC_PS})
+      target_link_libraries(d3d12_mesh_compute_test PRIVATE gta6rt_d3d12_com)
+      target_compile_definitions(d3d12_mesh_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
+                                 LEONIDA_TEST_MC_CS_SPV="${LEONIDA_TEST_MC_CS}"
+                                 LEONIDA_TEST_MC_VS_SPV="${LEONIDA_TEST_MC_VS}"
+                                 LEONIDA_TEST_MC_PS_SPV="${LEONIDA_TEST_MC_PS}")
+      target_compile_options(d3d12_mesh_compute_test PRIVATE /W4 /permissive- /utf-8)
+      add_test(NAME d3d12_mesh_compute COMMAND d3d12_mesh_compute_test)
+      add_test(NAME d3d12_mesh_compute_local_scratch COMMAND d3d12_mesh_compute_test --local)
+      set_tests_properties(d3d12_mesh_compute d3d12_mesh_compute_local_scratch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
       # D3D-309: D24 depth bias and 24-bit depth in draws, with and without a pixel shader and with a geometry shader
       # (src/depth24_fragment.h).
       set(LEONIDA_TEST_VS_DEPTH ${CMAKE_CURRENT_BINARY_DIR}/generated/vs_depth.spv)

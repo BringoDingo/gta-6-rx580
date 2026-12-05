@@ -5074,6 +5074,22 @@ struct DeviceState {
         unsigned long long mb = n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 128;
         if (!mb) mb = 128;
         const VkDeviceSize bytes = VkDeviceSize(mb) << 20;
+        // LOCAL (RX 580). LEONIDA_MESH_SCRATCH_LOCAL=1: a device-local buffer of its own. The arena is host-visible,
+        // so without Resizable BAR it is system memory, and only the GPU writes or reads the scratch.
+        char local[4] = {};
+        if (GetEnvironmentVariableA("LEONIDA_MESH_SCRATCH_LOCAL", local, sizeof(local)) > 0 && local[0] == '1') {
+            const char* kept = nullptr;
+            if (leonida::mesh_probe::period_seconds()) kept = "LEONIDA_MESH_PROBE reads it through the arena";
+            else if (!create_mesh_scratch_buffer(bytes)) kept = "no device-local buffer of that size could be made";
+            if (!kept) {
+                mesh_scratch_size = bytes;
+                std::fprintf(stderr, "[rt] d3d12: mesh shaders run as compute; %llu MiB of mesh scratch in a buffer of "
+                                     "its own, memory type %u\n", mb, mesh_scratch_memory_type);
+                return true;
+            }
+            std::fprintf(stderr, "[rt] d3d12: LEONIDA_MESH_SCRATCH_LOCAL: the mesh scratch stays in the arena (%s)\n",
+                         kept);
+        }
         if (!arena_allocate(bytes, 256, mesh_scratch_offset, arena_buffer)) return false;
         mesh_scratch_size = bytes;
         if (leonida::mesh_probe::period_seconds()) {  // LOCAL DIAGNOSTIC (mesh_probe.h)
@@ -5098,7 +5114,52 @@ struct DeviceState {
                      mb, static_cast<unsigned long long>(mesh_scratch_offset));
         return true;
     }
-    std::uint64_t mesh_scratch_address() const { return static_cast<std::uint64_t>(arena.address) + mesh_scratch_offset; }
+    std::uint64_t mesh_scratch_address() const {
+        if (mesh_scratch_buffer) return static_cast<std::uint64_t>(mesh_scratch_buffer_address);
+        return static_cast<std::uint64_t>(arena.address) + mesh_scratch_offset;
+    }
+
+    // The mesh scratch's own buffer (LEONIDA_MESH_SCRATCH_LOCAL=1); null while the scratch is a range of the arena.
+    // Shaders reach it by the 64-bit address in the set-1 tail block, and the mesh pass's global memory barriers
+    // cover it as they cover the arena.
+    VkBuffer mesh_scratch_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory mesh_scratch_memory = VK_NULL_HANDLE;
+    VkDeviceAddress mesh_scratch_buffer_address = 0;
+    std::uint32_t mesh_scratch_memory_type = 0;
+
+    bool create_mesh_scratch_buffer(VkDeviceSize bytes) {
+        auto& vk = context->vk;
+        VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        create.size = bytes;
+        create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        share(create);
+        VkBuffer buffer = VK_NULL_HANDLE;
+        if (vk.vkCreateBuffer(info.device, &create, nullptr, &buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements requirements{};
+        vk.vkGetBufferMemoryRequirements(info.device, buffer, &requirements);
+        const VkDeviceMemory memory_made = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, nullptr,
+                                                    /*device_address=*/true, &mesh_scratch_memory_type);
+        if (!memory_made || vk.vkBindBufferMemory(info.device, buffer, memory_made, 0) != VK_SUCCESS) {
+            vk.vkDestroyBuffer(info.device, buffer, nullptr);
+            if (memory_made) vk.vkFreeMemory(info.device, memory_made, nullptr);
+            return false;
+        }
+        VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        address.buffer = buffer;
+        mesh_scratch_buffer_address = vk.vkGetBufferDeviceAddress(info.device, &address);
+        mesh_scratch_buffer = buffer;
+        mesh_scratch_memory = memory_made;
+        return true;
+    }
+
+    // At device teardown, with the queues idle.
+    void destroy_mesh_scratch_buffer() {
+        if (!context || !mesh_scratch_buffer) return;
+        context->vk.vkDestroyBuffer(info.device, mesh_scratch_buffer, nullptr);
+        context->vk.vkFreeMemory(info.device, mesh_scratch_memory, nullptr);
+        mesh_scratch_buffer = VK_NULL_HANDLE;
+        mesh_scratch_memory = VK_NULL_HANDLE;
+    }
 
     bool tail_fallback() const {
         return info.push_constants_need_fallback && info.max_push_constants_size >= kTailPushBytes;
@@ -17079,6 +17140,7 @@ public:
         }
         state_.report_arena();
         state_.destroy_address_guard();
+        state_.destroy_mesh_scratch_buffer();
         if (state_.context && state_.arena.buffer) {
             leonida::fsdraw::forget_arena(state_.arena.mapped);
             auto& vk = state_.context->vk;

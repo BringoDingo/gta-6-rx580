@@ -1,0 +1,48 @@
+#version 460
+// A mesh shader run as compute (rdna2spirv.py --mesh-compute --pc-tail-ubo), written by hand for
+// d3d12_mesh_compute_test. Each workgroup writes one slot at the output address in the set-1 tail block: one
+// triangle over its own pixel, the first root constant (push dword 8 of the graphics root window) with the group
+// number, and how far the output address lies from the arena's base, which says where the runtime put the scratch.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform UserData { uint s[32]; } pc;
+layout(set = 1, binding = 0) uniform Tail {
+    uvec2 heap_base;
+    uvec2 code_base;
+    uvec2 mesh_out;
+} tail;
+
+struct Vertex {
+    vec4 position;
+    uvec4 words;
+    uvec4 where_;
+};
+
+// 176 bytes: header at 0, one primitive at 16, three 48-byte vertices from 32.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Slot {
+    uvec4 header;     // vertex count, primitive count
+    uvec4 primitive;  // three indices, culled
+    Vertex vertices[3];
+};
+
+void main() {
+    const uint group = gl_WorkGroupID.x;
+    Slot slot = Slot(packUint2x32(tail.mesh_out) + uint64_t(group) * 176ul);
+    if (gl_LocalInvocationIndex == 0) {
+        slot.header = uvec4(3, 1, 0, 0);
+        slot.primitive = uvec4(0, 1, 2, 0);
+    }
+    const uint i = gl_LocalInvocationIndex;
+    if (i < 3) {
+        // The viewport is two pixels wide: group g covers the centre of pixel g and no other.
+        const float centre = -0.5 + float(group);
+        const vec2 corners[3] = vec2[](vec2(centre - 0.4, -1.0), vec2(centre + 0.4, -1.0), vec2(centre, 1.0));
+        const uvec2 away = unpackUint2x32(packUint2x32(tail.mesh_out) - packUint2x32(tail.heap_base));
+        slot.vertices[i].position = vec4(corners[i], 0.0, 1.0);
+        slot.vertices[i].words = uvec4(pc.s[8], group, 0x4d43u, 0u);
+        slot.vertices[i].where_ = uvec4(away, 0u, 0u);
+    }
+}
