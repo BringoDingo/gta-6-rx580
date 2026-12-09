@@ -259,6 +259,18 @@ int main() {
     check(g_copies.size() == 2 && g_copies[0] == kTile && g_copies[1] == kTile, "two written tiles, two tile copies");
     check(!std::memcmp(copy_bytes, title, kView), "the copy matches the title's pages");
 
+    // 4b. A view that spans a pinned tile (a file read in flight into it) is left alone while the pin lasts, and a write
+    // into another of its tiles in the meantime is not lost: the copy gets it once the pin ends.
+    title_write(base + 0 * kTile + 77, 0x5e);
+    const std::uint64_t pin = leonida::kernel_writes::hold(title + 1 * kTile, kTile);
+    // The kernel's write into the pinned tile (it opened the page, the tile's version moved): it cannot be guarded again.
+    leonida::geometry_writes::notify(base + 1 * kTile, base + 1 * kTile + 1, leonida::geometry_writes::Event::write);
+    views.refresh(copy);
+    leonida::kernel_writes::release(pin);
+    for (int i = 0; i < 4; ++i) views.refresh(copy);
+    check(copy_bytes[77] == 0x5e && !std::memcmp(copy_bytes, title, kView),
+          "a write beside a pinned tile reaches the copy after the pin ends");
+
     views.release(device);
     VirtualFree(title, 0, MEM_RELEASE);
 

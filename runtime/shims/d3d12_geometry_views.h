@@ -1333,7 +1333,13 @@ public:
                 View& v = views_[id];
                 if (!v.alive || v.paged) continue;
                 std::uint8_t& mark = marks_[id];
-                if (mark & (kPinned | kWhole)) continue;
+                if (mark & kPinned) {
+                    // update() has taken this tile's write, and a view that waits on another of its tiles (a read in
+                    // flight) is left as it is, so the write would never be reported again. Report it next time.
+                    tile.retry = retry_ = true;
+                    continue;
+                }
+                if (mark & kWhole) continue;
                 if (!(mark & kTouched)) {
                     mark |= kTouched;
                     ++changed_views;
