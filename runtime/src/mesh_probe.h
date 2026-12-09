@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -346,6 +347,127 @@ private:
     std::uint32_t count_ = 0, dropped_ = 0;
     VkDeviceSize blob_used_ = 0;  // taken from the top of the range
     std::map<std::pair<std::uint64_t, std::uint64_t>, Blob> blobs_;
+};
+
+// LOCAL DIAGNOSTIC. LEONIDA_MESH_LEDGER=<seconds>: every <seconds>, for one presented frame, log EVERY mesh-as-compute
+// draw and every dropped draw of that frame (not a sample): which pipeline (census row), which argument buffer and
+// offset, what became of it (run, dropped with a reason, no pass could be built, direct with its groups) and, for an
+// indirect mesh pass, the clamped record the GPU saw ({x, y, z, vertices of the draw...}, copied into the entry after
+// the clamp pass). Written to LEONIDA_MESH_PROBE_DIR/ledger_<frame>.txt. Needs LEONIDA_GEOMETRY_CENSUS (it names rows).
+// LEONIDA_MESH_LEDGER_START=<seconds> delays the first one. Unset, nothing here runs.
+inline double ledger_period() {
+    static const double s = env_seconds("LEONIDA_MESH_LEDGER", 0.0);
+    return s > 0 ? s : 0.0;
+}
+enum LedgerKind : std::uint32_t { ledger_indirect_pass = 1, ledger_indirect_no_pass = 2, ledger_dropped = 3, ledger_direct = 4 };
+// flags: bit 0 mesh, 1 indexed, 2 dropped for an indexed indirect draw, 3 records cut at the record cap, 4 direct groups
+// clipped to the scratch, 5 mesh pass could not be built; bits 8..15 the drop reason (indirect_stats::Reason, 0xff: unresolved)
+struct LedgerEntry {  // 128 bytes
+    std::uint32_t frame = 0, kind = 0, row = 0, pass = 0;
+    std::uint64_t pipeline = 0, argument_buffer = 0, argument_offset = 0;
+    std::uint32_t records = 0, passes = 0, gx = 0, gy = 0, gz = 0, flags = 0;
+    std::uint32_t user[8] = {};  // user data dwords 8..15
+    std::uint32_t gpu[7] = {};   // the clamped record, copied by the GPU
+    std::uint32_t pad = 0;
+};
+static_assert(sizeof(LedgerEntry) == 128);
+inline constexpr VkDeviceSize ledger_gpu_offset = offsetof(LedgerEntry, gpu);
+
+class Ledger {
+public:
+    static Ledger& get() {
+        static Ledger l;
+        return l;
+    }
+    void configure(VkBuffer buffer, VkDeviceSize region, VkDeviceSize bytes, std::uint8_t* mapped,
+                   std::function<std::string(std::uint32_t)> describe) {
+        std::lock_guard lock(mutex_);
+        buffer_ = buffer, region_ = region, slots_ = bytes / sizeof(LedgerEntry), mapped_ = mapped;
+        describe_ = std::move(describe);
+        started_ = last_ = Clock::now();
+    }
+    bool enabled() const { return mapped_ && ledger_period() > 0; }
+    VkBuffer buffer() const { return buffer_; }
+
+    // Logs `e` when `frame` is the logged one. Returns the arena offset the GPU should copy the clamped record to (0: none).
+    VkDeviceSize note(std::uint64_t frame, LedgerEntry e) {
+        std::lock_guard lock(mutex_);
+        if (!mapped_) return 0;
+        const auto now = Clock::now();
+        if (state_ == State::idle) {
+            if (seconds(started_, now) < env_seconds("LEONIDA_MESH_LEDGER_START", 0.0)) return 0;
+            if (seconds(last_, now) < ledger_period()) return 0;
+            state_ = State::armed, frame_ = frame + 1, count_ = 0, dropped_ = 0;
+        }
+        if (state_ == State::armed && frame >= frame_) state_ = State::logging, frame_ = frame;
+        if (state_ == State::logging && frame != frame_) state_ = State::settling, last_ = now;
+        if (state_ == State::settling && seconds(last_, now) >= 5.0) {
+            state_ = State::saving;
+            std::thread([this] { save(); }).detach();
+            return 0;
+        }
+        if (state_ != State::logging) return 0;
+        if (count_ >= slots_) return ++dropped_, 0;
+        e.frame = std::uint32_t(frame);
+        for (auto& w : e.gpu) w = 0xcdcdcdcdu;
+        std::memcpy(mapped_ + count_ * sizeof(LedgerEntry), &e, sizeof e);
+        return region_ + count_++ * sizeof(LedgerEntry) + ledger_gpu_offset;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    enum class State { idle, armed, logging, settling, saving };
+    static double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+    void save() {
+        std::uint64_t count = 0, frame = 0, dropped = 0;
+        {
+            std::lock_guard lock(mutex_);
+            count = count_, frame = frame_, dropped = dropped_;
+        }
+        const char* dir = std::getenv("LEONIDA_MESH_PROBE_DIR");
+        const std::string path = std::string(dir && *dir ? dir : ".") + "/ledger_" + std::to_string(frame) + ".txt";
+        std::uint64_t kinds[5] = {};
+        bool ok = false;
+        if (std::FILE* f = std::fopen(path.c_str(), "w")) {
+            ok = true;
+            std::fprintf(f, "# frame %llu entries %llu not logged (ledger full) %llu\n"
+                            "# kind(1 indirect pass,2 no pass,3 dropped,4 direct) row pass pipeline argbuf argoff records passes gx gy gz "
+                            "flags user8..15 clamped[7] | row description\n",
+                         static_cast<unsigned long long>(frame), static_cast<unsigned long long>(count),
+                         static_cast<unsigned long long>(dropped));
+            for (std::uint64_t i = 0; i < count; ++i) {
+                LedgerEntry e;
+                std::memcpy(&e, mapped_ + i * sizeof(LedgerEntry), sizeof e);
+                ++kinds[e.kind < 5 ? e.kind : 0];
+                std::fprintf(f, "%u %u %u %llx %llx %llx %u %u %u %u %u %x", e.kind, e.row, e.pass,
+                             static_cast<unsigned long long>(e.pipeline), static_cast<unsigned long long>(e.argument_buffer),
+                             static_cast<unsigned long long>(e.argument_offset), e.records, e.passes, e.gx, e.gy, e.gz, e.flags);
+                for (std::uint32_t w : e.user) std::fprintf(f, " %x", w);
+                for (std::uint32_t w : e.gpu) std::fprintf(f, " %x", w);
+                std::fprintf(f, " | %s\n", describe_ ? describe_(e.row).c_str() : "?");
+            }
+            ok = !std::fclose(f) && ok;
+        }
+        std::fprintf(stderr, "[rt] meshledger: frame %llu, %llu entries (indirect %llu, no pass %llu, dropped %llu, direct "
+                             "%llu; %llu did not fit) %s %s\n",
+                     static_cast<unsigned long long>(frame), static_cast<unsigned long long>(count),
+                     static_cast<unsigned long long>(kinds[1]), static_cast<unsigned long long>(kinds[2]),
+                     static_cast<unsigned long long>(kinds[3]), static_cast<unsigned long long>(kinds[4]),
+                     static_cast<unsigned long long>(dropped), ok ? "saved to" : "NOT saved to", path.c_str());
+        std::lock_guard lock(mutex_);
+        last_ = Clock::now();
+        state_ = State::idle;
+    }
+
+    std::mutex mutex_;
+    VkBuffer buffer_ = VK_NULL_HANDLE;
+    VkDeviceSize region_ = 0, slots_ = 0;
+    std::uint8_t* mapped_ = nullptr;
+    std::function<std::string(std::uint32_t)> describe_;
+    State state_ = State::idle;
+    Clock::time_point started_, last_;
+    std::uint64_t frame_ = 0, count_ = 0, dropped_ = 0;
 };
 
 }  // namespace leonida::mesh_probe

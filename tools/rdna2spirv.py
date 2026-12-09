@@ -148,6 +148,48 @@ ADDRESS_GUARD = False
 # --address-guard (diagnostics): the module's id, FNV-1a of its file stem, which a refused access stores in the header
 # (+28) next to its offset, so the runtime's refusal line names the module. Set by _translate for each file.
 GUARD_MODULE_ID = 0
+# Which translator wrote a module, recorded as `translator` in its index.json meta: the revision of these source files
+# and, for a command-line run, every option that was not at its default and can change the code. A pack assembled
+# from several translations (tools/rx580/set_pack_modules.py) keeps one record per module, and the runtime counts them.
+TRANSLATOR_SOURCES = ("rdna2spirv.py", "shader_ir.py", "cfg_structure.py", "lane_masks.py", "shader_meta.py",
+                      "wave64_emulate_opt.py", "wave64_halves.py", "spirv_loop_guard.py", "fssm_header.py",
+                      "fssm_unpack.py", "rdna2_decode.py", "spirv_asm.py", "spirv_opt.py", "spirv_stubs.py")
+TRANSLATOR_OPTIONS = None   # main() sets it; an in-process caller sets the globals itself and records no options
+_TRANSLATOR_REVISION = None
+# main()'s arguments that name inputs, outputs or how the work is run, not what code comes out
+NOT_CODE_OPTIONS = ("src", "out", "limit", "shard", "no_asm", "assembler", "no_validate", "merge", "fssm_dir")
+
+
+def translator_revision():
+    """12 hex digits over TRANSLATOR_SOURCES (line endings normalised, so a CRLF checkout gives the same)."""
+    global _TRANSLATOR_REVISION
+    if _TRANSLATOR_REVISION is None:
+        h = hashlib.sha256()
+        here = Path(__file__).resolve().parent
+        for name in TRANSLATOR_SOURCES:
+            source = here / name
+            if source.is_file():
+                h.update(name.encode() + b"\0" + source.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+        _TRANSLATOR_REVISION = h.hexdigest()[:12]
+    return _TRANSLATOR_REVISION
+
+
+def translator_options(args, parser):
+    """The command line's code-changing options that differ from their defaults, as sorted "--name[=value]"."""
+    out = []
+    for name, value in sorted(vars(args).items()):
+        if name in NOT_CODE_OPTIONS or value == parser.get_default(name):
+            continue
+        flag = "--" + name.replace("_", "-")
+        out.append(flag if value is True else f"{flag}={value}")
+    return out
+
+
+def translator_record():
+    record = {"revision": translator_revision()}
+    if TRANSLATOR_OPTIONS is not None:
+        record["options"] = list(TRANSLATOR_OPTIONS)
+    return record
 
 
 def fnv1a32(text):
@@ -20566,7 +20608,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
          # lists VERTEX or GEOMETRY. The runtime decides per device (runtime/src/subgroup_size.h) from `wave64`,
          # `subgroup_size` and `wave64_exchange`. This field stays true for VS/PS/GS wave64 (consumers rely on it):
          # it says the shader has no cross-half exchange, so it is per-subgroup, not that it must run 2x32.
-         "wave64_emulated": bool(g.wave64 and (g.stage in ("vs", "ps", "gs") or g.emulate))}
+         "wave64_emulated": bool(g.wave64 and (g.stage in ("vs", "ps", "gs") or g.emulate)),
+         "translator": translator_record()}
     if g.descriptor_hash != "fnv1a":
         m["descriptor_hash"] = g.descriptor_hash
     if g.descriptor_table != "plain":
@@ -21109,6 +21152,8 @@ def main():
         ancestor = parent
     if ancestor and not os.path.isdir(ancestor):
         ap.error(f"cannot create {a.out}: {ancestor} is a file, not a folder")
+    global TRANSLATOR_OPTIONS
+    TRANSLATOR_OPTIONS = translator_options(a, ap)
     MAX_SHARED_BYTES = a.max_shared_memory
     DESCRIPTOR_HASH = a.descriptor_hash
     DESCRIPTOR_TABLE = a.descriptor_table
@@ -21256,6 +21301,8 @@ def main():
             try:
                 fssm_sidecar = os.path.join(a.fssm_dir, name + ".fssm") if a.fssm_dir else None
                 meta[name] = shader_meta(translate.last_gen, asm, src_path=p, fssm_path=fssm_sidecar)
+                # What the module's file holds now, so the runtime can tell when it later holds something else.
+                meta[name]["spv_sha256"] = hashlib.sha256(Path(sv).read_bytes()).hexdigest()
             except Exception as e:  # noqa: BLE001 - metadata must never cost a translation
                 meta[name] = {"error": f"{type(e).__name__}: {e}"}
         else:

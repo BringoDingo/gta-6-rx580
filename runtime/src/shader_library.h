@@ -9,6 +9,7 @@
 // it carries its own inflate (RFC 1950/1951), SHA-256 (FIPS 180-4) and a minimal JSON reader.
 
 #include "descriptor_table.h"
+#include "shader_contract.h"
 #include "spirv_words.h"
 
 #include <algorithm>
@@ -25,6 +26,9 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -900,12 +904,20 @@ struct ShaderEntry {
     std::uint32_t mesh_slot_bytes = 0;
     std::uint32_t mesh_tail_output_dword = 0;
     std::uint32_t mesh_vertex_stride = 0, mesh_primitive_offset = 0;  // LOCAL DIAGNOSTIC (mesh_probe.h)
+    // The translation contract index.json declares (shader_contract.h). `contract_error` is set when it names a hash
+    // or layout this runtime does not know: such a module is not served. ShaderLibrary::spirv() checks the rest
+    // against the module's code.
+    DescriptorHashKind descriptor_hash = DescriptorHashKind::fnv1a;
+    DescriptorTableLayout descriptor_table = DescriptorTableLayout::plain;
+    std::string contract_error;
+    std::string spv_sha256;   // of the module's file as the translator wrote it; empty when it was not recorded
 };
 
 // Which descriptor-table hash finalizer the loaded modules probe with (descriptor_table.h). Each module's index.json
 // meta may carry `"descriptor_hash": "fnv1a_fmix32"`; an absent key means the old bare `"fnv1a"`. The runtime has one
-// table for all shaders, so it counts the kinds over every loaded module (the root index and each sub-index) and picks
-// the majority; a mixed library still works, because the minority's lookups simply miss to index 0.
+// table for all shaders, so it counts the kinds over every loaded module (the root index and each sub-index). The
+// majority is the table's first hash; a mixed library gets the other served too (DescriptorTable::also_serve), since a
+// module whose keys sit only under the other hash would silently read fallbacks.
 struct DescriptorHashCensus {
     std::size_t fnv1a = 0;
     std::size_t fnv1a_fmix32 = 0;
@@ -917,17 +929,8 @@ inline DescriptorHashKind majority_descriptor_hash_kind(const DescriptorHashCens
     return census.fnv1a_fmix32 > census.fnv1a ? DescriptorHashKind::fnv1a_fmix32 : DescriptorHashKind::fnv1a;
 }
 
-// Which descriptor-table entry layout the loaded modules read (descriptor_table.h, tools/rdna2spirv.py
-// --descriptor-table). A module whose meta carries `"descriptor_table": "tagged"` also reads the kind word next to
-// each index and uses it to tell which array an index belongs to; an absent key is the old plain layout, which reads
-// only the index. The runtime fills the kind word for a tagged table and leaves it alone for a plain one, so a
-// library translated before the marker (or with --descriptor-table plain) behaves exactly as it did.
-enum class DescriptorTableLayout : std::uint8_t { plain = 0, tagged = 1 };
-
-inline constexpr const char* descriptor_table_layout_name(DescriptorTableLayout layout) {
-    return layout == DescriptorTableLayout::tagged ? "tagged" : "plain";
-}
-
+// How many modules read each entry layout (DescriptorTableLayout, shader_contract.h): a module whose meta carries
+// `"descriptor_table": "tagged"` reads the kind word; an absent key is the old plain layout.
 struct DescriptorTableCensus {
     std::size_t plain = 0;
     std::size_t tagged = 0;
@@ -1053,8 +1056,7 @@ public:
         fspx_gfx_count_ = 0;
         bvh_count_ = 0;
         exe_count_ = 0;
-        descriptor_hash_census_ = {};
-        descriptor_table_census_ = {};
+        reset_contract();
         for (const char* folder : {"fspx", "fspx_gfx"}) {
             try {
                 const auto ignore = [](const std::string&) { return false; };
@@ -1082,6 +1084,28 @@ public:
     const DescriptorTableCensus& descriptor_table_census() const { return descriptor_table_census_; }
     DescriptorTableLayout descriptor_table_layout() const {
         return majority_descriptor_table_layout(descriptor_table_census_);
+    }
+    // What the table the modules will run against serves; spirv() refuses a module it does not. Unset, it is what the
+    // loaded indexes ask for: every hash they declare, tagged when any module is. The device sets it when an override
+    // narrows that, before the first module is read.
+    void set_descriptor_contract(const DescriptorContract& served) { served_ = served; }
+    DescriptorContract descriptor_contract() const {
+        if (served_) return *served_;
+        DescriptorContract served;
+        served.fnv1a = descriptor_hash_census_.fnv1a > 0 || !descriptor_hash_census_.fnv1a_fmix32;
+        served.fnv1a_fmix32 = descriptor_hash_census_.fnv1a_fmix32 > 0;
+        served.layout = descriptor_table_layout();
+        return served;
+    }
+    // Modules by the translator that wrote them, "<revision> <options>" from each meta's `translator`; modules
+    // without one (translated before it was recorded) are not listed.
+    const std::map<std::string, std::size_t>& translator_census() const { return translator_census_; }
+    // Entries whose index.json names a hash or layout this runtime does not know.
+    std::size_t unknown_contracts() const { return unknown_contracts_; }
+    // Modules spirv() has refused since load(), each counted once.
+    std::size_t refused_modules() const {
+        std::lock_guard lock(report_->mutex);
+        return report_->refused.size();
     }
     // Entries loaded from <dir>/fspx/index.json and <dir>/library/index.json. A corpus of RPF containers never
     // reaches these: their programs come from FidelityFX DLLs and the pipeline library, so callers comparing reached
@@ -1185,7 +1209,13 @@ public:
         auto path = dir_;
         path += "/" + entry.name + ".mesh_vs.spv";
         std::ifstream file(path, std::ios::binary | std::ios::ate);
-        return read_spirv_words(file, file.tellg());
+        auto words = read_spirv_words(file, file.tellg());
+        if (!words.empty())
+            if (const std::string why = spirv_damage(words); !why.empty()) {
+                report_refusal(entry.name + ".mesh_vs", "its file is damaged: " + why);
+                words.clear();
+            }
+        return words;
     }
 
     // Every entry of `stage` once, in name order, from every index (an entry reachable both by its FSSM and its FSPX
@@ -1224,14 +1254,74 @@ public:
         return words;
     }
 
-    // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
+    // Why a module's words are not what the translator wrote for `entry`: a broken instruction stream, or bytes that
+    // are not those `spv_sha256` records. "" when neither shows.
+    static std::string damage(const ShaderEntry& entry, const std::vector<std::uint32_t>& words) {
+        std::string why = spirv_damage(words);
+        if (why.empty() && !entry.spv_sha256.empty() &&
+            sha256_hex(std::span(reinterpret_cast<const std::uint8_t*>(words.data()), words.size() * 4)) !=
+                entry.spv_sha256)
+            why = "its bytes differ from the spv_sha256 index.json records";
+        return why;
+    }
+
+    // The module's words, or empty when <dir>/<name>.spv is missing, not SPIR-V, damaged (damage()) or breaks the
+    // descriptor contract (admits(), which says why on stderr).
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
         std::ifstream file(module_path(entry.name + ".spv"), std::ios::binary | std::ios::ate);
         if (!file && !entry.spv_file.empty()) file.open(module_path(entry.spv_file), std::ios::binary | std::ios::ate);
-        return read_spirv_words(file, file.tellg());
+        auto words = read_spirv_words(file, file.tellg());
+        if (!words.empty() && !admits(entry, words)) words.clear();
+        return words;
     }
 
 private:
+    // What spirv() has said about modules since load(), shared by copies of the library.
+    struct ContractReport {
+        std::mutex mutex;
+        std::set<std::string> refused, mismatched;
+    };
+
+    // Whether this device's descriptor table serves `words`, the module of `entry`.
+    bool admits(const ShaderEntry& entry, const std::vector<std::uint32_t>& words) const {
+        ContractVerdict verdict;
+        if (const std::string why = damage(entry, words); !why.empty())
+            verdict.refusal = "its file is damaged: " + why;
+        else if (!entry.contract_error.empty())
+            verdict.refusal = entry.contract_error;
+        else
+            verdict = check_descriptor_contract(entry.descriptor_hash, entry.descriptor_table,
+                                                scan_descriptor_probe(words), descriptor_contract());
+        if (!verdict.refusal.empty()) {
+            report_refusal(entry.name, verdict.refusal);
+            return false;
+        }
+        std::lock_guard lock(report_->mutex);
+        if (!verdict.mismatch.empty() && report_->mismatched.insert(entry.name).second &&
+            report_->mismatched.size() <= most_lines)
+            std::fprintf(stderr, "[rt] shaders: %s: %s (served: the table has what the code needs)%s\n",
+                         entry.name.c_str(), verdict.mismatch.c_str(),
+                         report_->mismatched.size() == most_lines ? " (further ones are not printed)" : "");
+        return true;
+    }
+
+    static constexpr std::size_t most_lines = 50;
+
+    void report_refusal(const std::string& name, const std::string& why) const {
+        std::lock_guard lock(report_->mutex);
+        if (report_->refused.insert(name).second && report_->refused.size() <= most_lines)
+            std::fprintf(stderr, "[rt] shaders: %s refused: %s%s\n", name.c_str(), why.c_str(),
+                         report_->refused.size() == most_lines ? " (further refusals are not printed)" : "");
+    }
+
+    void reset_contract() {
+        descriptor_hash_census_ = {};
+        descriptor_table_census_ = {};
+        translator_census_.clear();
+        unknown_contracts_ = 0;
+        served_.reset();
+        report_ = std::make_shared<ContractReport>();
+    }
     void load_stage_facts(const std::filesystem::path& folder) {
         std::ifstream in(folder / "stage_facts.tsv", std::ios::binary);
         if (!in) return;
@@ -1322,8 +1412,7 @@ private:
             fspx_gfx_count_ = 0;
             bvh_count_ = 0;
             exe_count_ = 0;
-            descriptor_hash_census_ = {};
-            descriptor_table_census_ = {};
+            reset_contract();
         }
         for (const auto& [name, meta] : root.object) {
             const Json* hash = meta.find("fssm_sha256");
@@ -1422,20 +1511,37 @@ private:
                 if (const Json* t = mc->find("pc_tail_address_dwords"); t && t->kind == Json::Kind::array && t->array.size() == 2)
                     e.mesh_tail_output_dword = u32(&t->array[0]);
             }
-            // Which finalizer this module's shader probes the descriptor table with (descriptor_table.h). Absent, or not
-            // a kind this runtime knows, is the old bare FNV-1a.
-            if (const Json* dh = meta.find("descriptor_hash");
-                dh && dh->kind == Json::Kind::string && dh->string == "fnv1a_fmix32")
-                ++descriptor_hash_census_.fnv1a_fmix32;
-            else
-                ++descriptor_hash_census_.fnv1a;
-            // Which entry layout this module reads (descriptor_table.h). Absent, or not a layout this runtime knows,
-            // is the old plain one.
-            if (const Json* dt = meta.find("descriptor_table");
-                dt && dt->kind == Json::Kind::string && dt->string == "tagged")
-                ++descriptor_table_census_.tagged;
-            else
-                ++descriptor_table_census_.plain;
+            // The module's translation contract (shader_contract.h). An absent key is the contract from before it was
+            // recorded: bare FNV-1a, plain table. A value this runtime does not know is not guessed at: the entry
+            // keeps the reason and spirv() refuses it.
+            const auto declared = [&](const char* key, std::string_view old_name, std::string_view new_name) {
+                const Json* v = meta.find(key);
+                if (!v) return false;
+                if (v->kind == Json::Kind::string && (v->string == old_name || v->string == new_name))
+                    return v->string == new_name;
+                e.contract_error = std::string("its index.json names a ") + key + " this runtime does not know" +
+                                   (v->kind == Json::Kind::string ? ": " + v->string : std::string());
+                return false;
+            };
+            if (declared("descriptor_hash", "fnv1a", "fnv1a_fmix32")) e.descriptor_hash = DescriptorHashKind::fnv1a_fmix32;
+            if (declared("descriptor_table", "plain", "tagged")) e.descriptor_table = DescriptorTableLayout::tagged;
+            if (!e.contract_error.empty()) {
+                ++unknown_contracts_;
+            } else {
+                ++(e.descriptor_hash == DescriptorHashKind::fnv1a_fmix32 ? descriptor_hash_census_.fnv1a_fmix32
+                                                                         : descriptor_hash_census_.fnv1a);
+                ++(e.descriptor_table == DescriptorTableLayout::tagged ? descriptor_table_census_.tagged
+                                                                       : descriptor_table_census_.plain);
+            }
+            if (const Json* h = meta.find("spv_sha256"); h && h->kind == Json::Kind::string) e.spv_sha256 = h->string;
+            if (const Json* t = meta.find("translator"); t && t->kind == Json::Kind::object) {
+                std::string who;
+                if (const Json* r = t->find("revision"); r && r->kind == Json::Kind::string) who = r->string;
+                if (const Json* o = t->find("options"); o && o->kind == Json::Kind::array)
+                    for (const Json& item : o->array)
+                        if (item.kind == Json::Kind::string) who += " " + item.string;
+                if (!who.empty()) ++translator_census_[who];
+            }
             if (by_fspx) fspx_entries_[{e.stage, e.fspx_code_sha256}].push_back(e);
             if (by_fssm) entries_[{e.stage, e.fssm_sha256}].push_back(std::move(e));
             if (by_fspx && (prefix == "fspx/" || prefix == "library/")) ++fspx_count_;
@@ -1460,6 +1566,10 @@ private:
     Entries fspx_entries_;
     DescriptorHashCensus descriptor_hash_census_;
     DescriptorTableCensus descriptor_table_census_;
+    std::map<std::string, std::size_t> translator_census_;
+    std::size_t unknown_contracts_ = 0;
+    std::optional<DescriptorContract> served_;
+    std::shared_ptr<ContractReport> report_ = std::make_shared<ContractReport>();
 };
 
 } // namespace leonida

@@ -1,4 +1,5 @@
 """Shared descriptor vectors from plaaasma. Check full 32-bit hashes and probe the emitted lookup."""
+import argparse
 from pathlib import Path
 import sys
 import unittest
@@ -92,6 +93,21 @@ class DescriptorHashTest(unittest.TestCase):
                                                                "exp mrt0 v0, v0, v0, v0 done vm", "s_endpgm"])
                 meta = rd.shader_meta(rd.translate.last_gen, asm)
             self.assertEqual(meta.get("descriptor_hash"), None if mode == "fnv1a" else mode)
+            self.assertRegex(meta["translator"]["revision"], r"^[0-9a-f]{12}$")
+
+    def test_translator_record_lists_only_code_changing_options(self):
+        parser = argparse.ArgumentParser()
+        for flag in ("--out", "--shard", "--descriptor-hash"):
+            parser.add_argument(flag)
+        for flag in ("--no-asm", "--no-unwrap-pc-guards"):
+            parser.add_argument(flag, action="store_true")
+        args = parser.parse_args(["--out", "x", "--shard", "0/2", "--no-asm", "--no-unwrap-pc-guards",
+                                  "--descriptor-hash", "fnv1a_fmix32"])
+        options = rd.translator_options(args, parser)
+        self.assertEqual(options, ["--descriptor-hash=fnv1a_fmix32", "--no-unwrap-pc-guards"])
+        with patch.object(rd, "TRANSLATOR_OPTIONS", options):
+            self.assertEqual(rd.translator_record(),
+                             {"revision": rd.translator_revision(), "options": options})
 
 
 if __name__ == "__main__":

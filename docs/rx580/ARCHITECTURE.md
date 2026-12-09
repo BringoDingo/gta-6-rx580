@@ -45,15 +45,41 @@ shape, and the runtime must agree with them (`runtime/src/shader_library.h`, `de
 | `--descriptor-hash` | `fnv1a` (default), `fnv1a_fmix32` | fmix32 finalizer: table 262k slots instead of 8.4M (320 MiB) on this game |
 | `--descriptor-table` | `tagged` (default), `plain` | tagged also reads a kind word; on the RX 580 it made library compute 3 to 20 times slower |
 
-The runtime picks one hash for the whole run by majority of the loaded modules' `index.json` metadata, and picks the
-tagged layout if *any* module is tagged. `LEONIDA_DESCRIPTOR_TABLE=plain|tagged` and `LEONIDA_DESCRIPTOR_HASH`
-override the vote.
+There is one table per device. The runtime builds it from the loaded modules' `index.json` metadata: the tagged
+layout if *any* module is tagged (a plain module ignores the extra word, so the two mix safely), and the majority's
+hash. When a pack holds modules of **both** hashes, every key is also placed under the other one
+(`DescriptorTable::also_serve`), so each module finds it with its own probe, at two slots a key.
+`LEONIDA_DESCRIPTOR_TABLE=plain|tagged` and `LEONIDA_DESCRIPTOR_HASH` narrow what the table serves.
 
-Consequence: a pack that mixes layouts or hashes runs every module under one choice. Build comparison packs with
-one hash and one layout throughout.
+**Every module is checked against that table as it is read** (`runtime/src/shader_contract.h`). The runtime reads
+the module's own code, follows each read of a table entry back to the hash that chose its slot, and notes whether
+the kind word is read. A module the table cannot serve, or whose metadata names a hash or layout the runtime does
+not know, is refused with a `[rt] shaders: <name> refused: ...` line, instead of running and silently reading
+fallback descriptors. If code and metadata disagree but the table has what the code needs, the module runs and a
+line says so. A read the scan cannot follow is judged by the metadata.
 
-Note that both translator defaults (`fnv1a`, `tagged`) are not the configuration this fork prefers
-(`fnv1a_fmix32` + `plain`, untested together with a known-good translator). Always pass both options explicitly.
+**A damaged file is refused too.** A module whose instruction stream does not hold together (a word count that is
+zero or runs past the file, or a last function that never ends) never reaches the driver; the same goes for a
+mesh-compute module's `.mesh_vs.spv`. The translator also records each module's `spv_sha256` in `index.json`, and a
+file with other bytes is refused. A tool that swaps a module in a pack must update or remove that field. Packs
+translated before it was recorded get the stream check only, which cannot see damage that leaves the stream whole.
+This is not hypothetical: on 2026-12-05 the working pack held four damaged files, each overwritten in part or whole,
+from a 4 KiB boundary on, with the same unrelated bytes.
+
+To check a whole pack offline (no GPU; it reads every module, so it takes a while on a hard drive):
+
+```
+runtime\build\shader_contract_test.exe --pack <pack>
+```
+
+Each module's metadata also records `translator`: a revision of the translator's sources and the options that can
+change the code. The runtime logs the counts at startup, so a pack assembled from several translations shows it.
+Packs translated before this have no record. Not recorded: whether a module has been shown to draw correctly. The
+contract check says the table serves a module, not that its translation is right; the missing world was a
+translation fault (below) that this check would not have caught.
+
+Both translator defaults (`fnv1a`, `tagged`) differ from the configuration this fork prefers
+(`fnv1a_fmix32` + `plain`). Always pass both options explicitly.
 
 ## 3. Shader translation for the RX 580
 
@@ -67,9 +93,11 @@ Translator changes since 2026-11-24 that matter here (from RUN_LOG.md):
 - Float-math changes: NoContraction markers, denormal and f16 constants.
 - A 64-bit range check on swizzled buffer byte offsets in the access-valid mask.
 
-The current translator breaks the 3D world on this game; the translator of commit `559731325` (run with
-`--descriptor-hash fnv1a` and no table option) reproduces the old, partly working pack byte for byte. See
-BASELINES.md.
+The missing 3D world of the newer packs was traced to one translator transformation,
+`cfg_structure.unwrap_known_pc_guards`: translate the pipeline library with `--no-unwrap-pc-guards`. The descriptor
+hash and the table layout were not the cause (the tagged layout was the cause of the slow compute). The translator
+of commit `559731325` (run with `--descriptor-hash fnv1a` and no table option) reproduces the old pack byte for
+byte. See BASELINES.md.
 
 ## 4. Compile time and per-program optimisation
 

@@ -5069,6 +5069,18 @@ struct DeviceState {
     bool ensure_mesh_scratch() {
         std::lock_guard lock(mesh_scratch_mutex);
         if (mesh_scratch_size) return true;
+        if (leonida::mesh_probe::ledger_period() && arena.mapped) {  // LOCAL DIAGNOSTIC (mesh_probe.h ledger)
+            const VkDeviceSize ledger_bytes = VkDeviceSize(16) << 20;
+            VkDeviceSize at = 0;
+            if (arena_allocate(ledger_bytes, 256, at, arena_buffer)) {
+                leonida::mesh_probe::Ledger::get().configure(
+                    arena.buffer, at, ledger_bytes, arena.mapped + at,
+                    [](std::uint32_t row) { return leonida::census::Book::get().describe(row); });
+                std::fprintf(stderr, "[rt] meshledger: %llu MiB at arena offset 0x%llx, every %.0f s\n",
+                             static_cast<unsigned long long>(ledger_bytes >> 20), static_cast<unsigned long long>(at),
+                             leonida::mesh_probe::ledger_period());
+            }
+        }
         char text[16] = {};
         const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_SCRATCH_MB", text, sizeof(text));
         unsigned long long mb = n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 128;
@@ -12318,7 +12330,7 @@ ComputeBuild build_compute_pipeline(DeviceState& device, const leonida::ShaderEn
     std::unique_lock<std::mutex> big_lock(big_compile, std::defer_lock);  // taken below, only for a compile here
     auto words = options.words_override ? *options.words_override : library->spirv(*entry);
     if (words.empty()) {
-        std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
+        std::fprintf(stderr, "[rt] d3d12: %s.spv is missing, not SPIR-V or refused\n", entry->name.c_str());
         return out;
     }
     const std::size_t bytes = words.size() * sizeof(std::uint32_t);
@@ -14623,7 +14635,7 @@ public:
             words[i] = (mesh_compute_ && source.slot == 0) ? library->spirv_mesh_vs(*source.entry)
                                                            : library->spirv(*source.entry);
             if (words[i].empty()) {
-                why = source.entry->name + ".spv is missing or not SPIR-V";
+                why = source.entry->name + ".spv is missing, not SPIR-V or refused";
                 return false;
             }
             if (source.slot == 2 && !rewrite_fragment(words[i], why)) {
@@ -14671,7 +14683,7 @@ public:
         if (!library || !mesh_entry_) return VK_NULL_HANDLE;
         const std::vector<std::uint32_t> words = library->spirv(*mesh_entry_);
         if (words.empty()) {
-            std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", mesh_entry_->name.c_str());
+            std::fprintf(stderr, "[rt] d3d12: %s.spv is missing, not SPIR-V or refused\n", mesh_entry_->name.c_str());
             return VK_NULL_HANDLE;
         }
         VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -16680,10 +16692,11 @@ public:
         features.update_after_bind = true;  // VulkanDeviceInfo::bindless promises it
         features.partially_bound = state_.info.bindless_partially_bound;
         features.null_descriptor = state_.info.null_descriptor;
-        // The descriptor-table hash kind every shader of this device probes with, chosen once here, before the table's
-        // first key: each loaded module's index.json meta may say `descriptor_hash` (descriptor_table.h), and when the
-        // library mixes kinds the majority wins; LEONIDA_DESCRIPTOR_HASH overrides. The module index is read here
-        // rather than at the first pipeline so the choice is fixed before any descriptor can be registered.
+        // The descriptor-table hash, chosen once here, before the table's first key: each loaded module's index.json
+        // meta may say `descriptor_hash` (descriptor_table.h). When the library mixes kinds the majority is the
+        // table's first hash and the other is served too (each key placed under both); LEONIDA_DESCRIPTOR_HASH names
+        // one kind and serves only that. The module index is read here rather than at the first pipeline so the
+        // choice is fixed before any descriptor can be registered, and before any module is checked against it.
         leonida::DescriptorHashCensus hash_modules{};
         leonida::DescriptorHashKind descriptor_hash = leonida::DescriptorHashKind::fnv1a;
         if (const leonida::ShaderLibrary* library = state_.library()) {
@@ -16691,6 +16704,7 @@ public:
             descriptor_hash = library->descriptor_hash_kind();
         }
         leonida::DescriptorHashKind override_kind = descriptor_hash;
+        bool serve_both_hashes = false;
         if (leonida::descriptor_hash_kind_from_env(std::getenv("LEONIDA_DESCRIPTOR_HASH"), &override_kind)) {
             std::fprintf(stderr,
                          "[rt] d3d12: descriptor hash: %s (LEONIDA_DESCRIPTOR_HASH; %zu fnv1a_fmix32 / %zu fnv1a "
@@ -16699,7 +16713,9 @@ public:
                          hash_modules.fnv1a);
             descriptor_hash = override_kind;
         } else if (hash_modules.fnv1a_fmix32 && hash_modules.fnv1a) {
-            std::fprintf(stderr, "[rt] d3d12: descriptor hash: %zu fnv1a_fmix32 / %zu fnv1a modules; using %s\n",
+            serve_both_hashes = true;
+            std::fprintf(stderr, "[rt] d3d12: descriptor hash: %zu fnv1a_fmix32 / %zu fnv1a modules; the table serves "
+                                 "both (%s first, two slots a key)\n",
                          hash_modules.fnv1a_fmix32, hash_modules.fnv1a,
                          leonida::descriptor_hash_kind_name(descriptor_hash));
         } else {
@@ -16724,13 +16740,12 @@ public:
                          leonida::descriptor_table_layout_name(override_table), table_modules.tagged,
                          table_modules.plain);
             descriptor_table = override_table;
-            // Under a plain table a tagged module reads no kind at all, so every image an instruction reads through
-            // another dimension's array takes that array's fallback. That is what the override asks for; say so.
+            // Under a plain table a tagged module reads no kind at all: its image lookups would silently take
+            // fallbacks, so it is refused instead (ShaderLibrary::spirv).
             if (override_table == leonida::DescriptorTableLayout::plain && table_modules.tagged)
                 std::fprintf(stderr,
                              "[rt] d3d12: LEONIDA_DESCRIPTOR_TABLE forces the plain descriptor table while %zu "
-                             "module(s) read the kind word; their image lookups through another dimension's array "
-                             "take the fallback\n",
+                             "module(s) read the kind word; those modules are refused\n",
                              table_modules.tagged);
         } else if (table_modules.tagged && table_modules.plain) {
             std::fprintf(stderr, "[rt] d3d12: descriptor table: %zu tagged / %zu plain modules; using %s\n",
@@ -16741,6 +16756,29 @@ public:
                          leonida::descriptor_table_layout_name(descriptor_table), table_modules.total());
         }
         state_.descriptor_table_tagged = descriptor_table == leonida::DescriptorTableLayout::tagged;
+        const auto other_hash = descriptor_hash == leonida::DescriptorHashKind::fnv1a
+                                    ? leonida::DescriptorHashKind::fnv1a_fmix32
+                                    : leonida::DescriptorHashKind::fnv1a;
+        if (state_.library()) {
+            // What the table below serves; every module is checked against it as it is read.
+            leonida::DescriptorContract served;
+            served.fnv1a = descriptor_hash == leonida::DescriptorHashKind::fnv1a || serve_both_hashes;
+            served.fnv1a_fmix32 = descriptor_hash == leonida::DescriptorHashKind::fnv1a_fmix32 || serve_both_hashes;
+            served.layout = descriptor_table;
+            state_.shader_library.set_descriptor_contract(served);
+            if (state_.shader_library.unknown_contracts())
+                std::fprintf(stderr, "[rt] d3d12: %zu module(s) name a descriptor hash or table this runtime does not "
+                                     "know; they are refused\n", state_.shader_library.unknown_contracts());
+            std::size_t recorded = 0, printed = 0;
+            for (const auto& [who, modules] : state_.shader_library.translator_census()) {
+                recorded += modules;
+                if (printed++ < 8)
+                    std::fprintf(stderr, "[rt] d3d12: translator: %zu module(s) by %s\n", modules, who.c_str());
+            }
+            const std::size_t total = state_.shader_library.size();
+            std::fprintf(stderr, "[rt] d3d12: translator: %zu of %zu module(s) record it%s\n", recorded, total,
+                         state_.shader_library.translator_census().size() > 8 ? " (more than 8 kinds)" : "");
+        }
         const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             state_.info.get_instance_proc(state_.info.instance, "vkGetPhysicalDeviceProperties2"));
         if (get_properties) {
@@ -16799,6 +16837,7 @@ public:
             state_.bindless.reset();
             return false;
         }
+        if (serve_both_hashes) state_.bindless->also_serve_descriptor_hash(other_hash);
         state_.context->set_bindless_release(
             [](void* user, std::uint32_t dim, std::uint32_t idx) {
                 auto* st = static_cast<DeviceState*>(user);

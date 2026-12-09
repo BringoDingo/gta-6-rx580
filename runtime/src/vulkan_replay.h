@@ -1599,6 +1599,7 @@ struct PreparedDraw {
     // The draw is dropped at emit: its pipeline, a vertex buffer or its index buffer could not be resolved (see
     // skip_unresolved in prepare).
     bool skipped = false;
+    std::uint8_t skip_reason = 0xff;  // LOCAL DIAGNOSTIC (mesh_probe.h ledger): indirect_stats::Reason; 0xff unresolved
     // An indirect mesh draw on a device without mesh shaders: the clamp pass (kind 4) writes a dispatch record and a draw
     // record per D3D12 record, and each runs as the mesh compute pass then its vertex draw (the loop in emit_commands).
     bool mesh_indirect = false;
@@ -1611,6 +1612,7 @@ struct PreparedDraw {
     // Back to a new draw's state, keeping the vectors' storage.
     void reset() {
         skipped = false;
+        skip_reason = 0xff;
         dropped_indexed = false;
         bounded_indexed = false;
         mesh_indirect = false;
@@ -2959,6 +2961,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         const auto skip = [&](indirect_stats::Reason reason) {
             indirect_stats::skip(indirect_stats::Event::replay_skip, reason);
             p.skipped = true;
+            p.skip_reason = std::uint8_t(reason);
             return ReplayResult::success;
         };
         // A mesh draw has no topology, first instance or index buffer; its records go through the clamp pass,
@@ -3015,6 +3018,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
     if (arguments && pipeline->nonunit_vertex_divisor) {
         indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::divisor);
         p.skipped = true;
+        p.skip_reason = indirect_stats::divisor;
         return ReplayResult::success;
     }
     if ((pipeline->mesh || pipeline->mesh_compute) != draw.mesh) return ReplayResult::invalid_draw;
@@ -3109,11 +3113,13 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
             if (!p.pipeline && pipeline->async_build && !strict_replay()) {
                 if (arguments) indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::pending_pipeline);
                 p.skipped = true;
+                p.skip_reason = indirect_stats::pending_pipeline;
                 return ReplayResult::success;
             }
             if (!p.pipeline && !pipeline->async_build && indirect_rect_variant) {
                 indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::topology);
                 p.skipped = true;
+                p.skip_reason = indirect_stats::topology;
                 return ReplayResult::success;
             }
             if (!p.pipeline) return unsupported_at(__LINE__);
@@ -3163,6 +3169,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
                           !within(draw.index.va, draw.index.size, UINT64_MAX))) {
             indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::index_view);
             p.skipped = true;
+            p.skip_reason = indirect_stats::index_view;
             return ReplayResult::success;
         }
         if (draw.index.format == 57) p.index_type = VK_INDEX_TYPE_UINT16;
@@ -3191,6 +3198,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
                               p.index_offset % (draw.index.format == 57 ? 2u : 4u))) {
                 indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::index_range);
                 p.skipped = true;
+                p.skip_reason = indirect_stats::index_range;
                 return ReplayResult::success;
             }
         }
@@ -4613,7 +4621,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                         const std::uint64_t width = prepared_draw.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
                         p.indirect_clamp.index_bound = std::uint32_t(
                             std::min<std::uint64_t>(draw.state->index.size / width, UINT32_MAX));
-                        if (!p.indirect_clamp.index_bound) prepared_draw.skipped = true;
+                        if (!p.indirect_clamp.index_bound) prepared_draw.skipped = true, prepared_draw.skip_reason = indirect_stats::index_range;
                     }
                     if (mesh_compute_indirect) {
                         const GraphicsPipeline* mesh_graphics = prepared_draw.graphics;
@@ -4622,7 +4630,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                             ? std::uint32_t(std::min<std::uint64_t>(
                                   mesh_graphics->mesh_scratch_bytes / mesh_graphics->mesh_slot_bytes, 0xffffffffu)) : 0u;
                         if (!p.indirect_clamp.mesh_vertices_per_group || !p.indirect_clamp.mesh_group_cap)
-                            prepared_draw.skipped = true;
+                            prepared_draw.skipped = true, prepared_draw.skip_reason = indirect_stats::mesh;
                     }
                     prepared_draw.indirect_buffer = p.indirect_clamp.buffer;
                     prepared_draw.indirect_offset = p.indirect_clamp.offset;
@@ -4632,10 +4640,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     // Unclamped, nothing keeps the records inside the index view: not drawn.
                     indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::robust_index);
                     prepared_draw.skipped = true;
+                    prepared_draw.skip_reason = indirect_stats::robust_index;
                 } else if (mesh) {
                     // Unclamped, a mesh record's y and z are whatever the title left there: not drawn.
                     indirect_stats::skip(indirect_stats::Event::replay_skip, indirect_stats::mesh);
                     prepared_draw.skipped = true;
+                    prepared_draw.skip_reason = indirect_stats::mesh;
                 } else if (vk.require_indirect_clamp) {
                     return unsupported_at(__LINE__);
                 }
@@ -5884,7 +5894,25 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
         } else if (raster.state) {
             const Draw* draw = raster.state;
             const detail::PreparedDraw& d = prepared.draws[p.draw];
+            // LOCAL DIAGNOSTIC (mesh_probe.h ledger): every draw of a logged frame, whatever became of it.
+            const bool ledgering = mesh_probe::Ledger::get().enabled();
+            const auto ledger_frame = [] { return submit_phases::totals().present_serial.load(std::memory_order_relaxed); };
             if (d.skipped) {  // could not be resolved in prepare: dropped
+                if (ledgering) {
+                    mesh_probe::LedgerEntry e;
+                    e.kind = mesh_probe::ledger_dropped;
+                    e.row = counting ? census_row(census::Type::dropped, draw->pipeline, nullptr) : 0;
+                    e.pipeline = draw->pipeline;
+                    if (raster.arguments) {
+                        e.argument_buffer = raster.arguments->argument_buffer, e.argument_offset = raster.arguments->argument_offset;
+                        e.records = raster.arguments->max_count;
+                    }
+                    e.gx = draw->count, e.gy = draw->instances, e.gz = draw->first;
+                    e.flags = (draw->mesh ? 1u : 0u) | (draw->indexed ? 2u : 0u) | (d.dropped_indexed ? 4u : 0u) |
+                              (std::uint32_t(d.skip_reason) << 8);
+                    for (std::uint32_t w = 0; w < 8; ++w) e.user[w] = draw->user_data[8 + w];
+                    mesh_probe::Ledger::get().note(ledger_frame(), e);
+                }
                 if (counting) {
                     const std::uint32_t lost = census_row(d.dropped_indexed ? census::Type::dropped_indexed
                                                                             : census::Type::dropped,
@@ -5986,6 +6014,30 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 passes = std::min(p.indirect_clamp.records, leonida::mesh_indirect_record_cap());
                 leonida::note_mesh_indirect(p.indirect_clamp.records, passes);
             }
+            // LOCAL DIAGNOSTIC (mesh_probe.h ledger): this mesh draw's outcome, and for an indirect pass the clamped record.
+            const auto ledger_note = [&](std::uint32_t kind, std::uint32_t pass_no, std::uint32_t flags, std::uint32_t gx,
+                                         std::uint32_t gy, std::uint32_t gz, bool gpu) {
+                if (!ledgering || !draw->mesh || !graphics.mesh_compute) return;
+                mesh_probe::LedgerEntry e;
+                e.kind = kind, e.row = row, e.pass = pass_no, e.pipeline = draw->pipeline;
+                if (raster.arguments) {
+                    e.argument_buffer = raster.arguments->argument_buffer, e.argument_offset = raster.arguments->argument_offset;
+                }
+                e.records = mesh_indirect ? p.indirect_clamp.records : 0, e.passes = passes;
+                e.gx = gx, e.gy = gy, e.gz = gz;
+                e.flags = 1u | (draw->indexed ? 2u : 0u) | flags | ((mesh_indirect && p.indirect_clamp.records > passes) ? 8u : 0u);
+                for (std::uint32_t w = 0; w < 8; ++w) e.user[w] = data.s[8 + w];
+                const VkDeviceSize at = mesh_probe::Ledger::get().note(ledger_frame(), e);
+                if (!at || !gpu) return;
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkBufferCopy record{p.indirect_clamp.offset + pass_no * clamped_record, at, 7 * sizeof(std::uint32_t)};
+                vk.copy_buffer(command_buffer, p.indirect_clamp.buffer, mesh_probe::Ledger::get().buffer(), 1, &record);
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+                                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_HOST_BIT);
+            };
             std::uint32_t query = census::Rasters::none;  // LOCAL DIAGNOSTIC: this draw's pipeline statistics
             if constexpr (Checkpoints)
                 if (row && checkpoints->raster && !title_statistics) query = checkpoints->raster->begin(command_buffer, row);
@@ -6035,7 +6087,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             };
             if (mesh_indirect) {
                 const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
-                if (!mesh_pass) break;  // the pass could not be built: every record is dropped
+                if (!mesh_pass) {  // the pass could not be built: every record is dropped
+                    ledger_note(mesh_probe::ledger_indirect_no_pass, pass, 32u, 0, 0, 0, false);
+                    break;
+                }
+                ledger_note(mesh_probe::ledger_indirect_pass, pass, 0, 0, 0, 0, true);
                 probe_before(0xffffffffu);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -6084,6 +6140,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                         t.mesh_groups += groups;
                         t.mesh_groups_cut += std::uint64_t(draw->count) * draw->instances * draw->first - groups;
                     });
+                ledger_note(mesh_probe::ledger_direct, pass,
+                            (groups != std::uint64_t(draw->count) * draw->instances * draw->first ? 16u : 0u) |
+                                (mesh_pass ? 0u : 32u),
+                            draw->count, draw->instances, draw->first, false);
                 if (!mesh_pass || !groups) continue;  // nothing to run, or the pass could not be built: dropped
                 probe_before(std::uint32_t(std::min<std::uint64_t>(groups, 0xfffffffeu)));
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,

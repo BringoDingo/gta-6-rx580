@@ -46,7 +46,9 @@ Watch for confounds that are easy to miss:
 
 - **Cold pipeline cache**: a new pack's first run compiles every pipeline; compare against a run with the same cache
   state, or say that you didn't.
-- **Mixed layouts**: one tagged module switches the whole run to the tagged layout (ARCHITECTURE.md, section 2).
+- **Mixed layouts**: one tagged module switches the whole run to the tagged layout, and a pack with both hashes
+  gets a table with two slots a key (ARCHITECTURE.md, section 2). Check the startup `descriptor` and `translator`
+  lines, and look for `[rt] shaders: ... refused` in the log.
 - **Disk activity**: deleting a hard-linked 16 GB pack tree takes 10+ minutes on a hard drive and slows a concurrent
   run. Delete between runs.
 - **CPU load**: do not run translation or oracle jobs during a game run; they disturb load timing and can trip the

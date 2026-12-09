@@ -22,6 +22,8 @@ inline constexpr std::uint32_t kDescriptorProbes = 8;
 // An entry's last dword is 0 while the slot is empty. This bit marks it occupied, and the low bits (kKindMask) say
 // what the index is good for: one bit per array the image is bound in, sampled and storage.
 inline constexpr std::uint32_t kSlotOccupiedMarker = 0x80000000u;
+// This slot is a key's copy under the table's second hash (DescriptorTable::also_serve). No shader reads this bit.
+inline constexpr std::uint32_t kSlotSecondHashMarker = 0x40000000u;
 inline constexpr std::uint32_t kKindMask = 0x1FFFu;   // bits 0..6 sampled, 8..12 storage
 
 // What an index is bound in, for the library whose modules read it (`descriptor_table` tagged in their index.json
@@ -43,8 +45,9 @@ using DescriptorKey = std::array<std::uint32_t, 8>;
 // Which hash the table, and every module it serves, probe with. Both run the same FNV-1a loop over the key's dwords;
 // fnv1a_fmix32 then finalizes it with MurmurHash3's fmix32, which spreads keys whose low FNV-1a bits cluster (the T#s
 // that differ only in a high nibble of dword 0 all land in one slot today). A translated index.json declares its
-// modules' kind in the per-module meta (`descriptor_hash`); the runtime picks one kind for its table before the first
-// insert and uses it for every insert, lookup, relocation and rehash.
+// modules' kind in the per-module meta (`descriptor_hash`); the runtime picks the table's kind before the first
+// insert. When the library holds modules of both kinds, the table also places every key under the second one
+// (also_serve), so each module finds it with its own probe.
 enum class DescriptorHashKind : std::uint8_t { fnv1a = 0, fnv1a_fmix32 = 1 };
 
 inline constexpr const char* descriptor_hash_kind_name(DescriptorHashKind kind) {
@@ -142,7 +145,23 @@ public:
     // The kind this table places and finds keys with (immutable after construction).
     DescriptorHashKind hash_kind() const { return hash_kind_; }
 
-    // Inserts or updates a key -> (index, kind) mapping. If the key already exists in one of the 8 probe slots,
+    // From here on every key is also placed where a probe with `kind` finds it: a second copy of its entry, kept equal
+    // to the first. For a library that mixes hashes; it costs a second slot per key. Only on an empty table, since the
+    // keys already in it would have no copy. Nothing happens when `kind` is already the table's own.
+    void also_serve(DescriptorHashKind kind) {
+        std::lock_guard lock(mutex_);
+        if (kind == hash_kind_) return;
+        if (occupied_count_) throw std::logic_error("Descriptor table already holds keys");
+        second_kind_ = kind;
+        serves_second_ = true;
+    }
+    bool serves(DescriptorHashKind kind) const {
+        std::lock_guard lock(mutex_);
+        return kind == hash_kind_ || (serves_second_ && kind == second_kind_);
+    }
+
+    // Inserts or updates a key -> (index, kind) mapping (both copies when the table serves two hashes; size() counts
+    // slots). If the key already exists in one of the 8 probe slots,
     // its entry is updated. Try one bounded relocation before growing. Load never exceeds 50%. `kind` is what a
     // shader that reads it (a `descriptor_table` tagged module) uses to tell which array the index is bound in; a
     // sampler's entry has none.
@@ -322,15 +341,15 @@ private:
     // to the first empty slot beyond that window, within its own eight probes.
     // A later hole is farther from every resident, so failure here is final for a single move.
     // `moved_to` receives the hole the resident moved into, so the caller can mark that slot changed too.
-    static int make_probe_slot(std::vector<DescriptorEntry>& entries, std::uint32_t hash, DescriptorHashKind kind,
-                               std::uint32_t* moved_to = nullptr) {
+    int make_probe_slot(std::vector<DescriptorEntry>& entries, std::uint32_t hash,
+                        std::uint32_t* moved_to = nullptr) const {
         const auto mask = static_cast<std::uint32_t>(entries.size() - 1);
         for (auto offset = kDescriptorProbes; offset < 2 * kDescriptorProbes - 1; ++offset) {
             const auto hole = (hash + offset) & mask;
             if (slot_occupied(entries[hole])) continue;
             for (auto k = kDescriptorProbes; k > 0; --k) {
                 const auto slot = (hash + k - 1) & mask;
-                const auto home = hash_descriptor_key(entries[slot].key, kind);
+                const auto home = home_hash(entries[slot]);
                 if (((hole - home) & mask) < kDescriptorProbes) {
                     entries[hole] = entries[slot];
                     if (moved_to) *moved_to = hole;
@@ -342,21 +361,44 @@ private:
         return -1;
     }
 
+    // The hash that placed an occupied slot's key, and the marker its kind word carries for it.
+    std::uint32_t home_hash(const DescriptorEntry& entry) const {
+        return hash_descriptor_key(entry.key, (entry.kind & kSlotSecondHashMarker) ? second_kind_ : hash_kind_);
+    }
+
+    // Whether `entry` is `key`'s copy under the hash `placement` stands for.
+    static bool is_copy(const DescriptorEntry& entry, const std::uint32_t key[8], std::uint32_t placement) {
+        return slot_occupied(entry) && (entry.kind & kSlotSecondHashMarker) == placement &&
+               std::memcmp(entry.key, key, sizeof(entry.key)) == 0;
+    }
+
     InsertResult insert_locked(const std::uint32_t key[8], std::uint32_t index, std::uint32_t kind) {
+        const InsertResult first = place_locked(key, index, kind, 0);
+        if (!serves_second_) return first;
+        const InsertResult second = place_locked(key, index, kind, kSlotSecondHashMarker);
+        // The result that asks the most of the GPU upload: a live entry changed, then one moved, then one added.
+        for (const InsertResult r : {InsertResult::replaced, InsertResult::added_with_relocation, InsertResult::added})
+            if (first == r || second == r) return r;
+        return InsertResult::unchanged;
+    }
+
+    InsertResult place_locked(const std::uint32_t key[8], std::uint32_t index, std::uint32_t kind,
+                              std::uint32_t placement) {
+        const std::uint32_t kind_word = kSlotOccupiedMarker | placement | (kind & kKindMask);
         while (true) {
-            const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
+            const std::uint32_t h = hash_descriptor_key(key, placement ? second_kind_ : hash_kind_);
             int empty_slot = -1;
 
             for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
                 const std::uint32_t slot = (h + k) & mask_;
                 auto& entry = entries_[slot];
                 if (slot_occupied(entry)) {
-                    if (std::memcmp(entry.key, key, sizeof(entry.key)) == 0) {
+                    if (is_copy(entry, key, placement)) {
                         if (entry.index == index && slot_kind(entry) == kind) return InsertResult::unchanged;
                         // A new index or a new kind: either way the slot's copy of the entry must reach the GPU.
                         reserve_marks(1);
                         entry.index = index;
-                        entry.kind = kSlotOccupiedMarker | (kind & kKindMask);
+                        entry.kind = kind_word;
                         mark(slot);
                         return InsertResult::replaced;
                     }
@@ -371,7 +413,7 @@ private:
                 std::uint32_t same_hash = 0;
                 for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
                     const auto& entry = entries_[(h + k) & mask_];
-                    if (hash_descriptor_key(entry.key, hash_kind_) == h) ++same_hash;
+                    if (home_hash(entry) == h) ++same_hash;
                 }
                 if (same_hash == kDescriptorProbes)
                     throw std::length_error("Descriptor hash collision exceeds shader probe limit");
@@ -385,12 +427,12 @@ private:
             const bool relocate = empty_slot < 0;
             reserve_marks(relocate ? 2 : 1);
             std::uint32_t moved_to = 0;
-            if (relocate) empty_slot = make_probe_slot(entries_, h, hash_kind_, &moved_to);
+            if (relocate) empty_slot = make_probe_slot(entries_, h, &moved_to);
             if (empty_slot >= 0) {
                 auto& entry = entries_[empty_slot];
                 std::memcpy(entry.key, key, sizeof(entry.key));
                 entry.index = index;
-                entry.kind = kSlotOccupiedMarker | (kind & kKindMask);
+                entry.kind = kind_word;
                 ++occupied_count_;
                 if (relocate) mark(moved_to);
                 mark(std::uint32_t(empty_slot));
@@ -402,26 +444,24 @@ private:
     }
 
     bool erase_locked(const std::uint32_t key[8]) {
-        const std::uint32_t h = hash_descriptor_key(key, hash_kind_);
-        std::uint32_t found_slot = 0;
-        bool found = false;
+        bool erased = erase_copy_locked(key, 0);
+        if (serves_second_) erased |= erase_copy_locked(key, kSlotSecondHashMarker);
+        return erased;
+    }
+
+    bool erase_copy_locked(const std::uint32_t key[8], std::uint32_t placement) {
+        const std::uint32_t h = hash_descriptor_key(key, placement ? second_kind_ : hash_kind_);
         for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
             const std::uint32_t slot = (h + k) & mask_;
-            const auto& entry = entries_[slot];
-            if (slot_occupied(entry) && std::memcmp(entry.key, key, sizeof(entry.key)) == 0) {
-                found_slot = slot;
-                found = true;
-                break;
-            }
+            if (!is_copy(entries_[slot], key, placement)) continue;
+            reserve_marks(1);
+            // No backward shift: see erase().
+            entries_[slot] = DescriptorEntry{};
+            --occupied_count_;
+            mark(slot);
+            return true;
         }
-        if (!found) return false;
-
-        reserve_marks(1);
-        // No backward shift: see erase().
-        entries_[found_slot] = DescriptorEntry{};
-        --occupied_count_;
-        mark(found_slot);
-        return true;
+        return false;
     }
 
     void grow_locked() {
@@ -434,7 +474,7 @@ private:
 
             for (const auto& old : entries_) {
                 if (!slot_occupied(old)) continue;
-                const std::uint32_t h = hash_descriptor_key(old.key, hash_kind_);
+                const std::uint32_t h = home_hash(old);
                 int slot = -1;
                 for (std::uint32_t k = 0; k < kDescriptorProbes; ++k) {
                     const std::uint32_t s = (h + k) & new_mask;
@@ -443,7 +483,7 @@ private:
                         break;
                     }
                 }
-                if (slot < 0) slot = make_probe_slot(new_entries, h, hash_kind_);
+                if (slot < 0) slot = make_probe_slot(new_entries, h);
                 if (slot < 0) {
                     rehash_ok = false;
                     break;
@@ -466,6 +506,8 @@ private:
     static constexpr std::uint32_t max_capacity = std::uint32_t{1} << 31;
     mutable std::mutex mutex_;
     const DescriptorHashKind hash_kind_;
+    DescriptorHashKind second_kind_ = DescriptorHashKind::fnv1a;
+    bool serves_second_ = false;
     std::uint32_t mask_ = 15;
     std::vector<DescriptorEntry> entries_;
     std::size_t occupied_count_ = 0;

@@ -665,6 +665,10 @@ public:
         return kind;
     }
 
+    // For a library that mixes descriptor hashes: the table also places every key for the second one
+    // (DescriptorTable::also_serve). Before the first insert_key().
+    void also_serve_descriptor_hash(DescriptorHashKind kind) { table_.also_serve(kind); }
+
     // T# and S# keys to the indices above: the table of binding 2 (descriptor_table.h). `kind` is what the index is
     // bound in, for the modules that read it (descriptor_table.h's kind bits); a sampler's entry has none. Changes
     // reach the shaders at flush().
