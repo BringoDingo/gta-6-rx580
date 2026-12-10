@@ -6,7 +6,15 @@ stand and what to do next at that date. For the current state read [STATUS.txt](
 
 | File | Date | From |
 | --- | --- | --- |
-| [HANDOFF_2026-12-03.md](HANDOFF_2026-12-03.md) | 2026-12-03, night | RX 580 lead |
+| [HANDOFF_full_2026-12-02.md](HANDOFF_full_2026-12-02.md) | 2026-12-02, late evening | lead, full history to 12-02 |
+| [HANDOFF_full_2026-12-03.md](HANDOFF_full_2026-12-03.md) | 2026-12-03, afternoon | lead |
+| [HANDOFF_2026-12-03.md](HANDOFF_2026-12-03.md) | 2026-12-03, night | lead |
+| [HANDOFF_team-lead_2026-12-05.md](HANDOFF_team-lead_2026-12-05.md) | 2026-12-05 | lead, for the team lead |
+| [HANDOFF_team-lead_2026-12-07.md](HANDOFF_team-lead_2026-12-07.md) | 2026-12-07 | team lead, for the next one |
+
+The files from 12-02, 12-03 afternoon, 12-05 and 12-07 are public versions of private handoffs, written on 2026-12-09:
+local paths, per-executable addresses, launch scripts, names and details of the test PC were taken out. Their later
+notes in parentheses say what became of a lead.
 
 ## Adding one
 
