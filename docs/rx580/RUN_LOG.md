@@ -499,7 +499,50 @@ loads and stores down, which is why unaligned views need the shifted page stores
   count does not explain the levels. Bindless table 2,560 MiB from about 1,260 s; free RAM about 100 MB at the lowest.
   Watchtower whole in the frames looked at.
 
+## 2026-12-05 to 12-09: pack D against pack E, and the watchtower (bis60 to bis72)
+
+Backfilled on 2026-12-09 from the session reports, not from the run folders. Figures are as reported; where a run is
+missing below, its notes were not available when this was written. Fill those in from the local notes.
+
+Pack E is the `fnv1a_fmix32` build with pack D's other options (BASELINES.md). All runs 30 minutes on the standard
+settings (STATUS.txt) unless said.
+
+| Run | Pack | 3D start | Outcome | Watchtower |
+|---|---|---|---|---|
+| bis60 | D | 583 s | full run, no faults | whole |
+| bis61 | E | 673 s | full run; slow (85 to 97 submissions per 10 s against 115 to 131) | broken (roof floats, no shaft) |
+| bis62 | E | about 472 s | frame rate fell under 1 a second, then a crash in the game's own code; not attributed | - |
+| bis63 | E | 492 s | full run (1803 s), no faults, no hardware or display error | broken |
+| bis64 | E | - | full run; 22,108 geometry cap refusals | whole |
+
+Frames a second after the 3D start, bis60 (D) / bis61 (E) / bis63 (E): 300 to 600 s 0.61 / 0.46 / 0.64; 600 to 900 s
+0.64 / 0.50 / 0.72; 900 to 1200 s 0.71 / not reached / 0.71. GPU busy 59 to 69% (bis60), 61 to 68% (bis63). Game CPU
+19 to 21%. Black captures 0.4% (bis60), 10.5% (bis61), 7.4% (bis63), not yet binned by phase. bis63 also showed one,
+then two flat light rectangles over the foreground figure's back. Lowest free RAM on pack E: 4.8 GB.
+
+Reading: pack E matches pack D on speed; bis61 looks like a slow run on the machine side. Pack E is the baseline from
+here, counted as matching D on speed but not yet proven stable (bis62).
+
+Watchtower, comparing the end-of-run geometry counters of whole runs (bis57, 59, 60, 64) against broken ones (bis58,
+61, 63): bind failures and allocation failures zero in every run; pages with a slot and views made in the same range
+in both groups; cap refusals zero except in bis64, which was whole. So the parts are not lost to allocation, binding or
+the cap.
+
+- bis65, bis66: gave a lead on the tower's draws that did not reproduce in bis67 and bis68.
+- bis67 (whole) and bis68 (broken): `LEONIDA_MESH_LEDGER` with the geometry census. bis67 is also the frame-rate
+  reference for bis73 (0.49 frames a second). Their last saved frames were different frames (9298 against 5893), so
+  the comparison of all pipelines did not single out the tower's draws. `TransformD_8f670aab~15` appeared only in
+  bis68 (55 of its 79 draws had zero groups); this lead and an OctaSLOD lead were later withdrawn after whole-against-
+  whole runs gave the noise level.
+- Finding across these runs: in each run the tower is whole or broken from when the yard first appears and does not
+  change afterwards, and the window frame lines go missing in the same runs. This points at the first load and copy of
+  those models, not at the draws of later frames.
+- bis69 to bis72: notes not available here.
+
 ## 2026-12-09: kept V# answers (bis73) and the title's read-only pages kept (bis74)
+
+- Build: these runs were made after the lost-write fix (`877ef146c`) was committed; whether the executable
+  included it is not recorded. Record the build commit with each run from here on.
 
 - `LEONIDA_HEAP_ANSWERS_KEEP=1` (new, off by default) keeps the console heap's V# answers across submissions, dropped
   by the same slot changes as the slot records (`src/console_heap_answer_cache.h`). Test `console_heap_answer_cache`

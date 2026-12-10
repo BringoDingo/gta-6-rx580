@@ -1,35 +1,50 @@
-GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-05
+GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-09
 =================================================================================
 
-CONFIRMED
+WHERE IT STANDS
 - The game boots, loads, plays the intro, reaches the take-control prompt and draws the opening yard scene: walls,
-  buildings, people, watchtower (best runs: bis48, bis52, bis57).
-- Needed for that: LEONIDA_TITLE_WINDOWS_MB=512, LEONIDA_GEOMETRY_MB=3072, LEONIDA_GEOMETRY_HOST=1,
-  LEONIDA_GEOMETRY_VIEW_MB (256 by default), and a pack translated with --wave32-split-compute (removed the 64-row
-  stripes).
-- Speed in the 3D scenes: about 0.5 to 0.9 fps. GPU and submitting thread are both far over budget.
-- The buffer arena is system memory on this card. Moving the mesh scratch to card memory
-  (LEONIDA_MESH_SCRATCH_LOCAL=1) saved about 35 ms a frame at most.
+  buildings, people, watchtower. Runs of 30 minutes finish without faults on the standard settings below.
+- Speed in the 3D scene: about 0.5 to 0.7 frames a second. Goal: 30.
+- Baseline pack: pack E (BASELINES.md). It matches pack D's frame rate once runs are aligned on the 3D start
+  (bis60, bis63) and keeps the bindless table small. One crash in game code in three runs (bis62), not attributed.
+
+STANDARD SETTINGS
+- LEONIDA_TITLE_WINDOWS_MB=512, LEONIDA_GEOMETRY_MB=3072, LEONIDA_GEOMETRY_HOST=1, LEONIDA_GEOMETRY_VIEW_MB=256,
+  LEONIDA_MESH_SCRATCH_LOCAL=1, the two state addresses measured from your own exe, a pack translated with
+  --wave32-split-compute. boot.ps1 does not set these by itself yet.
+
+OPEN PROBLEMS, in order
+1. Missing model parts. The watchtower's roof and shaft (and window frames, some people) are missing in about half
+   the runs (bis50, 51, 56, 58, 61, 63, 74). In a given run the tower is whole or broken from the moment the yard
+   appears and does not change. Ruled out by bis57 to bis64: buffer allocation, binding, the geometry cap.
+   - The lost write in GeometryViews::refresh is fixed (877ef146c, test 4b). Not yet known whether bis73 and bis74 ran
+     a build with the fix. bis74 still showed the broken tower, but it also had LEONIDA_SHADOW_RO_KEEP on.
+   - Next: confirm the build of each run; a load-time check that logs geometry copies whose source page changed and
+     was never copied again; then probe the tower's draws.
+2. Frame rate. The CPU-side savings of 2026-12-09 (V# answers, read-only pages) cut tens of ms a submission but did not
+   change frames a second (0.49 to 0.55). GPU time is the next thing to measure: the neural upscaler alone is about
+   60 ms a frame, lib_cs_01891 settles at 20, 36, 192 or 325 ms a run for no known reason.
+3. Write-back time rises run on run (6.6, 7.9, 11.4, 15.2 ms a submission, bis67 to bis74). Cause unknown.
+4. Black captures: 0.4% on pack D (bis60) against 7 to 10% on pack E (bis61, bis63). Not yet binned by phase, so not
+   yet known whether pack E causes them.
+5. Light rectangles over the foreground figure (bis61, bis63). Not traced.
+6. 40 of 517 tests fail on this card (list in FINDINGS_2026-12-05.md), not yet looked into.
+
+SWITCHES ADDED, NOT YET ADOPTED (all off by default)
+- LEONIDA_HEAP_ANSWERS_KEEP=1: one run (bis73), clean, no frame rate change. Candidate for the standard settings.
+- LEONIDA_SHADOW_RO_KEEP=1: one run (bis74); keep off until a mode that copies anyway and logs changed kept pages has
+  run.
+- LEONIDA_CLAMP_BATCH=1: card tests only, no game run yet.
+- LEONIDA_ARENA_CACHED=1 (bis58) and LEONIDA_DIFF_SWAP (bis59): no gain; leave off.
 
 NOT YET KNOWN
-- Why parts of detailed models go missing in some runs.
-- Why lib_cs_01891 costs about 36, 190 or 328 ms a run, and whether the cheap case draws correctly.
-- Whether a fnv1a_fmix32 pack like the working one is correct (built, not run). The fnv1a table still grows to
-  2.5 GiB of system memory in some runs.
 - Whether a person can play past the take-control prompt (input in the runs is scripted).
-
-OPEN PROBLEMS
-1. Missing model parts (watchtower roof and shaft in bis50, bis51, bis56; heads in bis54).
-2. A lost write in GeometryViews::refresh (confirmed offline, not fixed).
-3. The cost flip of lib_cs_01891.
-4. Submitting-thread time; GPU time; the neural upscaler alone takes about 60 ms of GPU time a frame.
-5. 40 of 517 tests fail on this card (list in FINDINGS_2026-12-05.md), not yet looked into.
 
 SETUP
 - Game: Xbox Series 1.0.2.1 dump (not included here).
 - Runtime: this repository, runtime/ (Vulkan).
 - PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5, no Resizable BAR), Ryzen 5 3600, 32 GB RAM. Test runs
-  stay under 45 minutes.
-- Docs: FINDINGS_2026-12-05.md (latest write-up), RUN_LOG.md (every run), EXPERIMENTS.md (method), BASELINES.md
-  (known packs), ARCHITECTURE.md, DIFF_EXEC.md. Helper scripts: tools/rx580/. Per-exe addresses are not published;
-  measure them from your own dump.
+  stay under 45 minutes, with the guard running and WHEA checked afterwards.
+- Docs: RUN_LOG.md (every run), FINDINGS_2026-12-05.md (last full write-up), EXPERIMENTS.md (method), BASELINES.md
+  (known packs), ARCHITECTURE.md (what the fork adds and its switches), DIFF_EXEC.md. Helper scripts: tools/rx580/.
+  Per-exe addresses are not published; measure them from your own dump.

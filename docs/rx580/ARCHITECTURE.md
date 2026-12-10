@@ -32,6 +32,10 @@ no `VK_EXT_mesh_shader`, so those draws used to be skipped.
 | `LEONIDA_MESH_INDIRECT` | on | `0` turns indirect mesh-as-compute off |
 | `LEONIDA_MESH_INDIRECT_RECORDS` | 1024 | most records per call |
 
+`LEONIDA_CLAMP_BATCH=1` (off by default, `998fb907a`) clamps runs of up to 512 indirect calls with one dispatch and
+three barriers, instead of a dispatch and three barriers per call (about 3,700 passes a frame in bis67). Byte-identical
+to the one-pass-per-call path in `indirect_clamp_test`; not yet run in the game.
+
 Known gap: about 30k to 100k indirect draws per run are still skipped because robust index binding is not available
 on this driver (STATUS.txt, hurdle 4).
 
@@ -115,7 +119,7 @@ Startup compile is also cut by a per-shader facts sidecar (`tools/stage_facts.py
 
 A new shader pack still needs a cold pipeline compile, which is a confound when comparing packs (EXPERIMENTS.md).
 
-## 5. Memory on an 8 GB GPU and a 16 GB PC
+## 5. Memory on an 8 GB GPU and a 32 GB PC
 
 The Xbox Series X has one memory pool shared by CPU and GPU, and the game assumes it. The RX 580 is a discrete card:
 VRAM at about 256 GB/s, system RAM reachable over PCIe 3.0 at roughly 16 GB/s. The runtime emulates shared memory with
@@ -126,6 +130,19 @@ measured at 3 to 35 ms per submission and is the main CPU cost being tracked.
 | --- | --- |
 | `LEONIDA_TEXTURE_MIP_DROP=<n>` | big sampled-only textures leave out their n largest mips on GPUs under 12 GiB |
 | `LEONIDA_SHADOW_QUERY_CACHE=1` | a write-watched page with no journal change reuses its last `VirtualQuery` (was 9 to 10 ms a submission) |
+| `LEONIDA_TITLE_WINDOWS_MB=<n>` | title memory windows; the yard scene needs 512 (default 64) |
+| `LEONIDA_GEOMETRY_MB=<n>` | budget for geometry copies; 0 (the default) turns them off, the standard settings use 3072 |
+| `LEONIDA_GEOMETRY_HOST=1` | geometry copies in system memory (standard settings) |
+| `LEONIDA_GEOMETRY_VIEW_MB=<n>` | largest single geometry view, 256 by default; larger requests were junk that filled the budget (bis44, bis48) |
+| `LEONIDA_GEOMETRY_SHARE=1` | copies share bytes another copy already holds (bis50; saved about 4%) |
+| `LEONIDA_GEOMETRY_PAGES=2`, `_SHIFT=1`, `_CHECK=1` | paged geometry copies, shifted stores for unaligned views, and a page check (bis51 to bis56); off by default |
+| `LEONIDA_MESH_SCRATCH_LOCAL=1` | mesh-as-compute scratch in card memory, not the system-memory arena (bis57, about 35 ms a frame; standard settings) |
+| `LEONIDA_ARENA_CACHED=1` | arena in host-cached system memory; no gain (bis58), leave off |
+| `LEONIDA_HEAP_ANSWERS_KEEP=1` | keeps console heap V# answers across submissions (`src/console_heap_answer_cache.h`); V# resolve 6.9 to 0.9 ms a submission in bis73 |
+| `LEONIDA_SHADOW_RO_KEEP=1` | pages the title itself keeps read-only are copied once and then passed over until a change is noted; shadow walk 13.6 to 4.9 ms in bis74. Experimental: keep off until a verifying mode has run |
+
+`GeometryViews` (`runtime/shims/d3d12_geometry_views.h`) holds the geometry copies. A write beside a tile that has a
+read in flight is now reported again on the next refresh (`877ef146c`, test 4b in `runtime/test/geometry_views_test.cpp`).
 
 Also: physical-page commits and size-0 frees log only the addresses they change (`1bee5c0f6`, re-queries from 100
 to 230 per submission down to 0), and shadow-walk timers report where the submitting thread's time goes
@@ -156,6 +173,25 @@ input script that presses A on a timer, which matters for run validity (EXPERIME
 and reports differences. Class `DiffExec` in `runtime/shims/d3d12_vulkan_device.cpp`, comparison shader
 `runtime/src/diff_exec.comp`. See DIFF_EXEC.md, including its known limitations, before acting on its output.
 
+## 9. Shader translation contract
+
+Since `eeeb48ed3` the translator writes its revision and options into the pack index, and for each module its
+descriptor hash, table layout and SPIR-V SHA-256 (`runtime/src/shader_contract.h`). The runtime checks every module
+against what it probes, serves both hashes when a pack mixes them, and refuses a damaged or unservable module with
+`shaders: <name> refused: ...` in the log. `shader_contract_test --pack <dir>` checks a whole pack offline; run it
+after building a pack and before a game run.
+
+## 10. Geometry and mesh diagnostics
+
+All off unless set; local diagnostics, not for measured runs.
+
+| Variable | Effect |
+| --- | --- |
+| `LEONIDA_GEOMETRY_CENSUS=1` | counts geometry pages, views, bind and allocation failures, cap refusals |
+| `LEONIDA_MESH_PROBE=<seconds>` | samples mesh-as-compute inputs and outputs (bis40, bis41) |
+| `LEONIDA_MESH_LEDGER=<seconds>` | logs every mesh-as-compute draw and every dropped draw of one frame, with the clamped record the GPU saw; needs the census (bis67, bis68) |
+| `LEONIDA_DIFF_SWAP=<seconds>` | alternates library programs with local variants every n seconds to compare their cost (bis59) |
+
 ## Where the fork's code is
 
 | Area | Files |
@@ -163,7 +199,9 @@ and reports differences. Class `DiffExec` in `runtime/shims/d3d12_vulkan_device.
 | Mesh as compute, indirect | `runtime/src/indirect_clamp.comp`, `runtime/src/vulkan_indirect_clamp.h`, `runtime/src/vulkan_replay.h` |
 | Descriptor hash and layout | `tools/rdna2spirv.py`, `runtime/src/shader_library.h`, `runtime/src/descriptor_table.h` |
 | Pipelines and optimisation | `runtime/shims/d3d12_pipeline_compile.h`, `runtime/shims/d3d12_precompile.h` |
-| Memory, shadow pages | `runtime/shims/d3d12_vulkan_device.cpp`, `runtime/shims/xmem.cpp`, `runtime/src/title_page_watch.h` |
+| Memory, shadow pages | `runtime/shims/d3d12_vulkan_device.cpp`, `runtime/shims/xmem.cpp`, `runtime/src/title_page_watch.h`, `runtime/src/console_heap_answer_cache.h` |
+| Geometry copies | `runtime/shims/d3d12_geometry_views.h` |
+| Shader contract | `runtime/src/shader_contract.h`, `runtime/src/shader_library.h` |
 | Profiling, capture | `runtime/src/gpu_profile.h`, `runtime/src/vulkan_present.h` |
 | Differential execution | `runtime/shims/d3d12_vulkan_device.cpp` (`DiffExec`), `runtime/src/diff_exec.comp` |
 | Run and pack tooling | `tools/rx580/`, `scripts/windows-boot/boot.ps1` |

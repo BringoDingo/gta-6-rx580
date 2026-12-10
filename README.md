@@ -10,10 +10,9 @@ the newest Vulkan extensions.**
 > the place for Leonida; do not report problems from this repository to them.
 
 > [!WARNING]
-> **Our version is not running the game yet.** On the one machine it has been tested on, it boots the game, loads
-> for about 12 minutes, plays the intro and reaches the first "take control" prompt with working menus and HUD. The
-> 3D world is **not** drawn correctly (black, flat grey, or covered in stripes depending on the shader pack), and
-> the frame rate in that phase is 1 to 2 frames a second. There is nothing here to play yet. See
+> **Our version is not playable yet.** On the one machine it has been tested on, it boots the game, loads, plays the
+> intro, reaches the first "take control" prompt and draws the opening 3D scene, but at about half a frame a second,
+> and parts of some models are missing in about half the runs. There is nothing here to play yet. See
 > [Where it stands](#where-it-stands).
 
 > [!NOTE]
@@ -36,8 +35,8 @@ compute and graphics work.
 | Runtime we are talking about | `d3d12/` Direct3D 12 runtime (`leonida.exe`), from VIctory | VIctory forks, Rust continuations, launcher bundles: every one we looked at (2026-11-29) is Direct3D 12 | `runtime/` Vulkan runtime (`gta6rt`), which upstream treats as secondary and has never shown a world frame on |
 | GPUs it needs | SM 6.6 and mesh shaders (RTX 20+, RX 6000+) | the same | Targets cards with **neither**; tested on an RX 580 |
 | Mesh shader draws | run natively | run natively | **run as compute**: indirect mesh draws are expanded by a compute pass that writes each mesh dispatch and its vertex draw |
-| Goal | a steady 30 rendered frames a second at Series X settings | the same | first get a correct world frame on old hardware; speed is secondary |
-| Memory | measured on a 32 GB PC | measured on 32 GB PCs | run on 16 GB of RAM, with a guard script, a bounded capture ring and the largest texture mip left out of big sampled-only textures on GPUs under 12 GiB |
+| Goal | a steady 30 rendered frames a second at Series X settings | the same | a correctly drawn world on old hardware, then 30 frames a second |
+| Memory | measured on a 32 GB PC | measured on 32 GB PCs | run on 32 GB of RAM (16 GB until 2026-12-04), with a guard script, a bounded capture ring and the largest texture mip left out of big sampled-only textures on GPUs under 12 GiB |
 | Status in the README | "playable in the open world" | varies | **not playable**; this README says what is and is not drawn |
 
 What this fork has added on top of upstream's Vulkan runtime (all in the git history, small commits you can read):
@@ -57,18 +56,17 @@ What this fork has added on top of upstream's Vulkan runtime (all in the git his
 
 ## Where it stands
 
-Test machine: Radeon RX 580 8 GB, Ryzen 5 3600, 16 GB RAM, Windows 10, game on a hard drive.
+Test machine: Radeon RX 580 8 GB, Ryzen 5 3600, 32 GB RAM, Windows 10, game on a hard drive.
 
 | | |
 |---|---|
-| What works | the game boots, loads (about 12 minutes), plays the intro and reaches the first "take control" prompt; menus and HUD render; no crashes in the recent 30 to 40 minute runs |
-| What does not | the **3D world is not drawn correctly**: black or flat grey with the current shader pack, covered in 64-row horizontal stripes with the older one |
-| Frame rate | about 1 to 2 frames a second in the world phase (earlier measurements); loading ran at 14 to 50 |
-| Known cause, part 1 | the newest shader pack (translated 2026-11-29) makes library compute passes 3 to 20 times slower because of its tagged descriptor table layout; plain layout fixes the speed |
-| Known cause, part 2 | something in the current translator's output for the non-hot library compute modules stops the world drawing; the older pack draws it. Not yet narrowed to one change |
-| Also open | about 30k to 100k indirect draws per run are still skipped (no robust index binding on this driver) and the stripes in the older pack are not traced to a pass |
+| What works | the game boots, loads, plays the intro, reaches the first "take control" prompt and draws the opening yard scene (walls, buildings, people); menus and HUD render; 30-minute runs usually finish without faults |
+| What does not | parts of some models (the watchtower's roof and shaft, window frames, some people) are missing in about half the runs; input in the runs is scripted, so play past the prompt is untested |
+| Frame rate | about 0.5 to 0.7 frames a second in the 3D scene |
+| Fixed along the way | the missing world (a translator step, `unwrap_known_pc_guards`, now off for the library), the 64-row stripes (`--wave32-split-compute`), slow library compute (plain table layout), the descriptor table growing to 2.5 GiB (`fnv1a_fmix32` hash) |
+| Setup needed | several `LEONIDA_*` settings that the scripts do not yet apply by themselves; see STATUS.txt |
 
-Full status, the bisect results and what would help most are in [`docs/rx580/STATUS.txt`](docs/rx580/STATUS.txt).
+Full status and the open problems are in [`docs/rx580/STATUS.txt`](docs/rx580/STATUS.txt).
 
 ## Trying it
 
@@ -79,7 +77,7 @@ This is a research fork, not a package. If you want to reproduce the runs:
 2. Start it through `scripts/windows-boot/boot.ps1` with your own game folder. A run needs several `LEONIDA_*`
    settings, including the title watchdog kick and two state addresses **measured from your own copy of the
    executable** (upstream deliberately does not publish them). The run log lists every setting we use by name.
-3. Keep a free system drive and a guard running (`tools/rx580/guard.ps1`): a run on a 16 GB machine can exhaust RAM.
+3. Keep a free system drive and a guard running (`tools/rx580/guard.ps1`): a run can still exhaust RAM.
 
 Expect 30 to 45 minutes per test, and no playable result.
 

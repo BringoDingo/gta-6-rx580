@@ -3,7 +3,7 @@
 Reference configurations to compare against. Paths are the test machine's; shader packs are built from the user's
 own copy of the game and are never published. Evidence for each line is in RUN_LOG.md.
 
-Test machine: Radeon RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 16 GB RAM, Windows 10,
+Test machine: Radeon RX 580 8 GB (Polaris: no mesh shaders, no maintenance5), Ryzen 5 3600, 32 GB RAM (16 GB before 2026-12-04), Windows 10,
 game on a hard drive.
 
 ## Shader packs
@@ -13,7 +13,9 @@ game on a hard drive.
 | Old, `spirv_fnv1a` (2026-11-24) | `559731325` | `fnv1a` | none (option did not exist) | drawn, covered by 64-row horizontal stripes | normal | 4.19M |
 | New, `spirv` (2026-11-29) | current | `fnv1a_fmix32` | `tagged` | black or flat grey | 3 to 20 times slower | 211k |
 | Current translator, whole library | current | `fnv1a` | `plain` | not drawn (bis4; cold pipeline cache) | normal | 1.06M |
-| **Default: `spirv_nounwrap_C`** (2026-12-02), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a` | `plain` | drawn, same stripes (bis32; black in bis31 with fewer pipelines cached) | normal | 4.19M or more |
+| `spirv_nounwrap_C` (default 2026-12-02 to 12-03), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a` | `plain` | drawn, same stripes (bis32; black in bis31 with fewer pipelines cached) | normal | 4.19M or more |
+| Pack D, pack C's options plus `--wave32-split-compute` (2026-12-03) | current, `--no-unwrap-pc-guards` on the library | `fnv1a` | `plain` | drawn, **no stripes** (bis48 onward); 0.6 to 0.7 frames a second | normal | - |
+| **Baseline from 2026-12-09: pack E**, pack D's options with `fnv1a_fmix32` | current, `--no-unwrap-pc-guards` on the library | `fnv1a_fmix32` | `plain` | drawn, same speed as D (bis63); more black captures (7 to 10% against 0.4%), not yet explained | normal | - |
 | `spirv_nounwrap_fmix` (pack A), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a_fmix32` | `plain` | black in bis27 and bis28, pipelines not all ready; bis33 (synchronous) drew striped 3D scenes but ended before the prompt: not judged | normal | not comparable |
 
 The default pack path `<work>\shaders\spirv` has been a directory link to `spirv_nounwrap_C` since 2026-12-02; the
@@ -41,21 +43,21 @@ a separate worktree at that commit.
 
 Withdrawn: the "narrowed to 14 modules" result, built on runs that skipped the first 3D scene.
 
-## Wanted configuration (untested)
+## Wanted configuration
 
-`fnv1a_fmix32` hash + `plain` layout with a translator that draws the world: pack A above. It should keep both the
-table-size fix and the compute speed.
+Reached with pack E: `fnv1a_fmix32` hash, `plain` layout, a translator that draws the world.
 
 ## Open defects present in the old pack too
 
 These do not depend on the translator regression and can be worked on with the old pack:
 
-- 64-row horizontal banding over the world, not traced to a pass.
+- 64-row horizontal banding over the world: fixed by `--wave32-split-compute` (pack D onward).
 - About 30k to 100k indirect draws skipped per run (no robust index binding on this driver).
 - Overexposure against the dark reference clip (confirm which pack it was seen with).
 - Whether the world under the stripes is otherwise correct is untested.
 
 ## Performance reference
 
-World phase: about 1 to 2 frames a second (1.6 to 2.0 after the page-commit logging fix, run gpu11). Loading: 14 to
-50 frames a second, about 12 minutes. Not meaningful as a target until the world renders correctly.
+With the world drawn (packs D and E, 2026-12-05 onward): about 0.5 to 0.7 frames a second in the yard scene. The
+earlier 1 to 2 frames a second (run gpu11) was measured while most of the world was not drawn. Loading: 14 to 50
+frames a second, about 8 to 11 minutes to the 3D scene.
