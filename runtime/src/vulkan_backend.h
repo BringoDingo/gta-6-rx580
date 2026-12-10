@@ -1908,6 +1908,7 @@ public:
             const SubmitMutex::SubmitTurn turn(submit_mutex_);  // a queue operation: the compile gate
             bound = vk.vkQueueBindSparse(page_queue_, 1, &info, VK_NULL_HANDLE);
         }
+        if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(page_queue_, true);  // LOCAL DIAGNOSTIC
         const VkResult result = observe_result(bound, "vkQueueBindSparse (geometry pages)");
         if (result != VK_SUCCESS) {
             if (result == VK_ERROR_DEVICE_LOST) {
@@ -2165,8 +2166,18 @@ public:
     // pipeline create is in the driver. Called with the submit lock held; the caller observes the result.
     VkResult queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
         const SubmitMutex::SubmitTurn turn(submit_mutex_);
-        return vk.vkQueueSubmit(queue, count, submits, fence);
+        const VkResult result = vk.vkQueueSubmit(queue, count, submits, fence);
+        // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split sees every other submission into a profiled VkQueue
+        // (present, image uploads) as untimed; VulkanQueue::submit logs its own.
+        if (result == VK_SUCCESS && !profile_own_submit_ && gpu_profile::enabled()) {
+            bool work = false;
+            for (std::uint32_t i = 0; i < count; ++i) work |= submits[i].commandBufferCount > 0;
+            gpu_profile::Profiler::get().foreign(queue, work);
+        }
+        return result;
     }
+    // Set by VulkanQueue::submit around its own queue_submit, under the submit lock that every caller holds.
+    bool profile_own_submit_ = false;
 
     void mark_device_lost(const char* where = "a Vulkan call returned VK_ERROR_DEVICE_LOST") noexcept {
         if (set_device_lost(device_lost_, where)) submit_mutex_.report_creates_on_loss();  // which creates were in it
@@ -3292,6 +3303,8 @@ private:
             const submit_phases::Scope waited(submit_phases::wait_room);
             if (context_.is_device_lost() || !wait_for_room()) return queue_unsupported(__LINE__);
         }
+        // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split counts from here (the submitting thread takes this one up).
+        const std::int64_t profile_taken = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
         if (context_.before_execute_) context_.before_execute_();
         struct AfterExecute {
             VulkanContext& context;
@@ -3749,12 +3762,26 @@ private:
             context_.vk.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &full, 0, nullptr, 0, nullptr);
         }
+        // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE timestamps for this submission (gpu_profile.h). The first is written
+        // here, so the runtime's own work ahead of the lists (bindless upload, zero fills, storage image
+        // initialisation, the prelude pass) is charged to the "start" run instead of looking like idle time.
+        gpu_profile::Pool* profile = nullptr;
+        if (execute_call && kind_ != QueueKind::copy && gpu_profile::enabled()) {
+            auto& profiler = gpu_profile::Profiler::get();
+            profiler.set_functions({context_.device(), context_.vk.vkCreateQueryPool, context_.vk.vkDestroyQueryPool,
+                                    context_.vk.vkCmdResetQueryPool, context_.vk.vkCmdWriteTimestamp,
+                                    context_.vk.vkGetQueryPoolResults, context_.timestamp_period()});
+            profile = profiler.acquire(kind_ == QueueKind::compute ? 1 : 0);
+            if (profile) profiler.begin(profile, command_buffer, profile_taken);
+        }
         if (!tracker_lock.owns_lock()) tracker_lock.lock();
         if (!transfer_only && context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
+            if (profile) gpu_profile::Profiler::get().end(profile, command_buffer);
             const bool ended = context_.observe_result(context_.vk.vkEndCommandBuffer(command_buffer),
                                                       "vkEndCommandBuffer") == VK_SUCCESS;
             resource_lock.unlock();
             pipeline_lock.unlock();
+            submitting_profile_ = profile;
             const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
             if (!submitted) discard();
             if (depth24_guard.active) {
@@ -3863,16 +3890,6 @@ private:
                                      kind_ == QueueKind::compute ? "compute" : "copy";
             diagnostics = fault.begin_submission(execute_call, queue_, queue_kind, lists.size());
         }
-        // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE timestamps for this submission (gpu_profile.h).
-        gpu_profile::Pool* profile = nullptr;
-        if (execute_call && kind_ != QueueKind::copy && gpu_profile::enabled()) {
-            auto& profiler = gpu_profile::Profiler::get();
-            profiler.set_functions({context_.device(), context_.vk.vkCreateQueryPool, context_.vk.vkDestroyQueryPool,
-                                    context_.vk.vkCmdResetQueryPool, context_.vk.vkCmdWriteTimestamp,
-                                    context_.vk.vkGetQueryPoolResults, context_.timestamp_period()});
-            profile = profiler.acquire(kind_ == QueueKind::compute ? 1 : 0);
-            if (profile) profiler.begin(profile, command_buffer);
-        }
         // LOCAL DIAGNOSTIC: LEONIDA_GEOMETRY_CENSUS pipeline statistics for this submission's draws (geometry_census.h).
         // It needs the device's pipelineStatisticsQuery feature, which d3d12_vulkan_device.cpp enables where it is.
         std::unique_ptr<census::RasterBatch> raster;
@@ -3935,6 +3952,7 @@ private:
             waits_.push_back(progress_);
             wait_values_.push_back(submitted_);
         }
+        submitting_profile_ = profile;
         const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0,
                                                execute_call ? &diagnostics : nullptr);
         if (mesh_draws)
@@ -4394,6 +4412,7 @@ private:
                 const SubmitMutex::SubmitTurn turn(context_.submit_mutex());  // a queue operation: the compile gate
                 bound = vk.vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE);
             }
+            if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(queue_, true);  // LOCAL DIAGNOSTIC
             const auto result = context_.observe_result(bound, "vkQueueBindSparse");
             if (result != VK_SUCCESS) {
                 if (result == VK_ERROR_DEVICE_LOST) context_.mark_device_lost();
@@ -4566,6 +4585,7 @@ private:
 
     bool submit(VkCommandBuffer command_buffer, VkSemaphore fence, std::uint64_t value,
                 CheckpointSubmission* diagnostics = nullptr) {
+        gpu_profile::Pool* const profile = std::exchange(submitting_profile_, nullptr);
         if (context_.is_device_lost()) return false;
         const std::uint64_t ticket = submitted_ + 1;
         if (last_sparse_) {
@@ -4655,9 +4675,28 @@ private:
                 }
                 ring_at = ring->begin_submit(record);
             }
+            // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split: whether a value this submission waits for (other
+            // than this queue's own progress) is still unreached as it goes in, and when it went in.
+            const bool profiled_queue = kind_ != QueueKind::copy && gpu_profile::enabled();
+            bool waits_unreached = false;
+            if (profiled_queue && context_.vk.vkGetSemaphoreCounterValue)
+                for (std::size_t i = 0; i < semaphores.size() && !waits_unreached; ++i) {
+                    if (semaphores[i] == progress_) continue;
+                    std::uint64_t reached = 0;
+                    waits_unreached = context_.vk.vkGetSemaphoreCounterValue(context_.device(), semaphores[i],
+                                                                             &reached) == VK_SUCCESS &&
+                                      reached < values[i];
+                }
+            const std::int64_t profile_submit = profiled_queue ? gpu_profile::cpu_now() : 0;
+            context_.profile_own_submit_ = profiled_queue;  // logged below, not as a foreign submission
             res = context_.observe_result(context_.queue_submit(queue_, 1, &submit, context_.gpu_labels_.submit_fence(command_buffer)),
                                           "vkQueueSubmit");
+            context_.profile_own_submit_ = false;
             context_.gpu_labels_.submitted(command_buffer, res == VK_SUCCESS);
+            if (profiled_queue && res == VK_SUCCESS)
+                gpu_profile::Profiler::get().submitted(queue_, kind_ == QueueKind::compute ? 1 : 0, profile,
+                                                       command_buffer != VK_NULL_HANDLE, waits_unreached,
+                                                       profile_submit);
             if (ring) ring->end_submit(ring_at, diagnostic_ms() - submit_start, res);
             if (res == VK_SUCCESS) {
                 pages_seen_ = (std::max)(pages_seen_, pages);
@@ -4704,6 +4743,8 @@ private:
     std::deque<PendingBindings> pending_bindings_;
     std::vector<VkSemaphore> waits_;
     std::vector<std::uint64_t> wait_values_;
+    // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's timestamp pool of the submission the next submit() carries (taken there).
+    gpu_profile::Pool* submitting_profile_ = nullptr;
     // execute's working storage. Per queue like buffers_: one execute at a time on a queue, as acquire() and
     // submit() already assume; other queues prepare concurrently with their own.
     std::vector<PreparedList> prepared_;

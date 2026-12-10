@@ -14022,7 +14022,8 @@ public:
             leonida::fsdraw::note_pipeline(id(), text);
         }
         order_install(graphics_.requested, graphics_.request_context, graphics_.mesh ? 'm' : 'g');
-        if (device_.info.device_checkpoints || leonida::census::enabled()) {  // LOCAL DIAGNOSTIC: names for the census rows
+        // LOCAL DIAGNOSTIC: names for the census rows and the GPU profile's draw rows.
+        if (device_.info.device_checkpoints || leonida::census::enabled() || leonida::gpu_profile::enabled()) {
             leonida::CheckpointShaders shaders{};
             for (std::size_t i = 0; i < std::size(stages); ++i)
                 if (stages[i].entry) shaders[i] = stages[i].entry->name.c_str();
@@ -22752,9 +22753,12 @@ private:
         const auto has = [&](VkTimeDomainKHR domain) {
             return std::find(domains.begin(), domains.end(), domain) != domains.end();
         };
-        if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR))
+        if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR)) {
             state_.clock.calibrated = calibrated;
-        else
+            // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE places GPU timestamps on the CPU's clock for its idle split.
+            if (leonida::gpu_profile::enabled())
+                leonida::gpu_profile::Profiler::get().set_calibration(info.device, calibrated);
+        } else
             log_once("calibrated timestamps lack the DEVICE or QueryPerformanceCounter domain; domains:", int(count));
     }
 

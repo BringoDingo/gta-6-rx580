@@ -234,8 +234,10 @@ struct CheckpointRecorder {
             if (kind == CheckpointKind::draw || kind == CheckpointKind::dispatch) {
                 const auto names = pipeline_names.find(id);
                 if (names != pipeline_names.end()) {
+                    // A graphics pipeline's names are vertex (or mesh), geometry, pixel: a draw is named by its first
+                    // and pixel shaders, the stages that do its work; a compute pipeline has only the first.
                     label.a = names->second[0];
-                    label.b = names->second[1];
+                    label.b = kind == CheckpointKind::draw && names->second[2] ? names->second[2] : names->second[1];
                 }
                 label.pipeline = id;
                 if (kind == CheckpointKind::draw) last_draw = label;

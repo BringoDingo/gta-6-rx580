@@ -10,22 +10,124 @@
 // The replay calls in through CheckpointRecorder (vulkan_device_fault.h), which exists only with device-fault
 // diagnostics, so LEONIDA_GPU_PROFILE turns those on (d3d12_vulkan_device.cpp). A pool is read back without waiting
 // when a later submission looks for a free one; a pool whose results are not yet in stays in flight.
+//
+// The first timestamp is written right after vkBeginCommandBuffer, so the run labelled "start" is the runtime's own
+// work ahead of the title's commands: the bindless table upload, buffer zero fills, storage image initialisation and
+// the prelude pass. A draw is named by its vertex (or mesh) and pixel shaders.
+//
+// Idle time (the "gpu profile idle" line): every vkQueueSubmit on a direct or compute queue is logged with the CPU
+// time the submitting thread began on it and submitted it, whether a semaphore it waits for had not yet reached its
+// value then, and, once its timestamps are in, when the GPU began and ended it on the CPU's clock (calibrated
+// timestamps, VK_EXT/KHR_calibrated_timestamps). Each gap between two timed submissions is then charged to a cause
+// (split_gap). Without calibrated timestamps the line says n/a.
 #include <vulkan/vulkan.h>
-#include "memory_figures.h"  // the card memory in use against the budget, with each report
+#include "memory_figures.h"  // the card memory in use against the budget, with each report; <windows.h> on Win32
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
 
 namespace leonida::gpu_profile {
+
+// The CPU clock of the idle split: QueryPerformanceCounter ticks on Windows, steady_clock nanoseconds (CLOCK_MONOTONIC)
+// elsewhere, each the time domain calibrated timestamps are read in.
+inline std::int64_t cpu_now() {
+#ifdef _WIN32
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#endif
+}
+inline double cpu_ticks_per_ms() {
+#ifdef _WIN32
+    static const double ticks = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return double(f.QuadPart) / 1000.0;
+    }();
+    return ticks;
+#else
+    return 1e6;
+#endif
+}
+inline VkTimeDomainKHR cpu_time_domain() {
+#ifdef _WIN32
+    return VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+    return VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#endif
+}
+
+// One submission on a queue, as the idle split sees it, in cpu_now ticks. start and end are the GPU's first and last
+// timestamps on that clock, set once a timed submission's results are in (harvested).
+struct Submit {
+    std::int64_t taken = 0;      // the submitting thread began on it (0: not one it prepared, such as a signal-only one)
+    std::int64_t submitted = 0;  // vkQueueSubmit
+    std::int64_t start = 0, end = 0;
+    bool timed = false;      // carries this profile's timestamps
+    bool work = false;       // carries a command buffer
+    bool waits = false;      // waits for a semaphore value that had not been reached at vkQueueSubmit
+    bool harvested = false;  // a timed submission whose timestamps are in (or were lost: then timed is cleared)
+};
+
+// Where one queue's time between timed submissions went, in cpu_now ticks.
+struct IdleSplit {
+    double before_taken = 0;  // the GPU had finished; the submitting thread had not begun on the next submission
+    double preparing = 0;     // the submitting thread was preparing, recording and submitting it
+    double semaphore = 0;     // submitted in time, but it (or a submission before it) waited for a semaphore value
+    double untimed = 0;       // an untimed submission with a command buffer ran in the gap: work, not idle
+    double other = 0;         // submitted in time with nothing to wait for (the driver, the queue's own barriers)
+    std::uint64_t gaps = 0, long_gaps = 0;  // long: over 1 ms
+    double longest = 0;
+    double total() const { return before_taken + preparing + semaphore + untimed + other; }
+};
+
+// Charges the gap from `previous_end` (the end of the last timed submission) to `next.start` to its causes. `between`
+// holds the untimed submissions made after that one and before `next`. A gap with untimed work in it is charged whole
+// to `untimed`, as how much of it was work is not known. Otherwise, in order of time: until the submitting thread took
+// `next` up (before_taken), until it was submitted (preparing), and the rest to semaphore if `next` or one of `between`
+// waited for a value not yet reached at its submission, else to other.
+inline void split_gap(std::int64_t previous_end, std::span<const Submit> between, const Submit& next, double long_ticks,
+                      IdleSplit& out) {
+    const std::int64_t gap = next.start - previous_end;
+    if (gap <= 0) return;
+    ++out.gaps;
+    if (double(gap) > long_ticks) ++out.long_gaps;
+    out.longest = (std::max)(out.longest, double(gap));
+    bool untimed = false, waits = next.waits;
+    for (const Submit& s : between) {
+        untimed |= s.work;
+        waits |= s.waits;
+    }
+    if (untimed) {
+        out.untimed += double(gap);
+        return;
+    }
+    std::int64_t at = previous_end;
+    const auto charge = [&](std::int64_t until, double& to) {
+        until = (std::min)(until, next.start);
+        if (until > at) {
+            to += double(until - at);
+            at = until;
+        }
+    };
+    if (next.taken) charge(next.taken, out.before_taken);
+    charge(next.submitted, out.preparing);
+    if (next.start > at) (waits ? out.semaphore : out.other) += double(next.start - at);
+}
 
 inline double period_seconds() {
     static const double seconds = [] {
@@ -82,6 +184,9 @@ struct Pool {
     std::uint32_t used = 0;
     std::vector<Label> labels;           // labels[i]: the run that starts at timestamp i
     std::vector<std::uint32_t> commands;  // commands[i]: replayed commands charged to run i
+    std::int64_t taken = 0;              // cpu_now when the submitting thread began on this submission
+    VkQueue vk_queue = VK_NULL_HANDLE;   // where it was submitted, and
+    std::uint64_t log = ~0ull;           // its entry in that VkQueue's submission log
 };
 
 class Profiler {
@@ -97,6 +202,50 @@ public:
     void set_functions(const Functions& f) {
         std::lock_guard lock(mutex_);
         if (!fn_.usable()) fn_ = f;
+    }
+
+    // vkGetCalibratedTimestampsKHR (or the EXT alias) of the device whose queues are profiled; null leaves the idle
+    // split unavailable.
+    void set_calibration(VkDevice device, PFN_vkGetCalibratedTimestampsKHR calibrated) {
+        std::lock_guard lock(mutex_);
+        if (!calibrated_) {
+            calibrated_device_ = device;
+            calibrated_ = calibrated;
+        }
+    }
+
+    // A direct (kind 0) or compute (kind 1) queue's submission went into `vk_queue` at `at` (cpu_now). `pool` is its
+    // timestamp pool, null when it has none. The log is kept per VkQueue, as D3D12 queues may share one and a VkQueue
+    // runs its submissions in order.
+    void submitted(VkQueue vk_queue, int kind, Pool* pool, bool work, bool waits, std::int64_t at) {
+        if (!enabled() || !vk_queue) return;
+        std::lock_guard lock(mutex_);
+        QueueLog& q = log_for_locked(vk_queue, true);
+        q.kinds |= kind ? 2u : 1u;
+        Submit s;
+        s.submitted = at;
+        s.work = work;
+        s.waits = waits;
+        if (pool && pool->in_flight) {
+            s.timed = true;
+            s.taken = pool->taken;
+            pool->vk_queue = vk_queue;
+            pool->log = q.first + q.entries.size();
+        }
+        append_locked(q, s);
+    }
+
+    // Any other submission into a VkQueue that a profiled queue uses (present, an image upload, a sparse bind): no
+    // timestamps, so the gap it falls in is charged to untimed work when it carries any.
+    void foreign(VkQueue vk_queue, bool work) {
+        if (!enabled() || !vk_queue) return;
+        std::lock_guard lock(mutex_);
+        QueueLog* q = &log_for_locked(vk_queue, false);
+        if (!q->handle) return;  // not a queue the profile times
+        Submit s;
+        s.submitted = cpu_now();
+        s.work = work;
+        append_locked(*q, s);
     }
 
     // A pool for a new submission, or null (profiling off, functions missing, every pool still in flight).
@@ -126,10 +275,14 @@ public:
         found->used = 0;
         found->labels.clear();
         found->commands.clear();
+        found->taken = 0;
+        found->log = ~0ull;
         return found;
     }
 
-    void begin(Pool* p, VkCommandBuffer cb) {
+    // `taken`: cpu_now when the submitting thread began on this submission.
+    void begin(Pool* p, VkCommandBuffer cb, std::int64_t taken = 0) {
+        p->taken = taken;
         fn_.reset(cb, p->pool, 0, capacity);
         stamp(p, cb, {Kind::start});
     }
@@ -183,6 +336,10 @@ private:
                                            data.data(), 2 * sizeof(std::uint64_t),
                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
             if (r != VK_SUCCESS && r != VK_NOT_READY) {
+                if (Submit* s = entry_locked(p)) {  // its times are lost: the gap around it is untimed
+                    s->timed = false;
+                    s->harvested = true;
+                }
                 p.in_flight = false;
                 continue;
             }
@@ -190,6 +347,15 @@ private:
             const std::uint64_t first = data[0] & mask, last = data[2 * (p.used - 1)] & mask;
             busy_ns_[p.queue] += double((last - first) & mask) * fn_.period_ns;
             ++submissions_[p.queue];
+            if (Submit* s = entry_locked(p)) {
+                if (data[1] && (calibration_ || calibrate_locked())) {
+                    s->start = to_cpu_locked(first);
+                    s->end = to_cpu_locked(last);
+                } else {
+                    s->timed = false;  // no clock to place it on
+                }
+                s->harvested = true;
+            }
             for (std::uint32_t i = 0; i + 1 < p.used; ++i) {
                 if (!data[2 * i + 1] || !data[2 * (i + 1) + 1]) continue;
                 const std::uint64_t t0 = data[2 * i] & mask, t1 = data[2 * (i + 1)] & mask;
@@ -202,6 +368,85 @@ private:
             }
             p.in_flight = false;
         }
+    }
+
+    // The idle split's state for one VkQueue: the submissions not yet charged, in submission order, numbered from first.
+    struct QueueLog {
+        VkQueue handle = VK_NULL_HANDLE;
+        unsigned kinds = 0;  // 1: a direct queue submits here, 2: a compute queue
+        std::deque<Submit> entries;
+        std::uint64_t first = 0;
+        std::vector<Submit> between;  // untimed submissions since the last timed one
+        std::int64_t last_end = 0;    // the last timed submission's end (0: none yet)
+        double busy = 0;              // timed submissions' first to last timestamp, as charged since the last report
+        IdleSplit idle;
+    };
+
+    // The log of `vk_queue`; with `add`, made if new; otherwise an empty one (null handle) when there is none.
+    QueueLog& log_for_locked(VkQueue vk_queue, bool add) {
+        for (QueueLog& q : logs_)
+            if (q.handle == vk_queue) return q;
+        if (!add) return none_;
+        logs_.emplace_back().handle = vk_queue;
+        return logs_.back();
+    }
+    void append_locked(QueueLog& q, const Submit& s) {
+        q.entries.push_back(s);
+        // A timed entry whose results never come in would hold the log: past this many, it is dropped as untimed.
+        while (q.entries.size() > 65536) {
+            Submit& front = q.entries.front();
+            if (front.timed && !front.harvested) front.timed = false;
+            drain_front_locked(q);
+        }
+    }
+    Submit* entry_locked(const Pool& p) {
+        if (!p.vk_queue) return nullptr;
+        QueueLog& q = log_for_locked(p.vk_queue, false);
+        if (!q.handle || p.log < q.first || p.log - q.first >= q.entries.size()) return nullptr;
+        return &q.entries[std::size_t(p.log - q.first)];
+    }
+
+    // One (GPU, CPU) pair from calibrated timestamps; false without the function or when the call fails.
+    bool calibrate_locked() {
+        if (!calibrated_) return false;
+        VkCalibratedTimestampInfoKHR domains[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR},
+                                                {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
+        domains[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+        domains[1].timeDomain = cpu_time_domain();
+        std::uint64_t stamps[2]{}, deviation = 0;
+        if (calibrated_(calibrated_device_, 2, domains, stamps, &deviation) != VK_SUCCESS) return false;
+        calibration_gpu_ = stamps[0];
+        calibration_cpu_ = std::int64_t(stamps[1]);
+        calibration_ = true;
+        return true;
+    }
+    std::int64_t to_cpu_locked(std::uint64_t gpu) const {
+        const double ms = double(std::int64_t(gpu - calibration_gpu_)) * fn_.period_ns / 1e6;
+        return calibration_cpu_ + std::int64_t(ms * cpu_ticks_per_ms());
+    }
+
+    // Charges the front entry of `q` (taken out) to the queue's idle split.
+    void drain_front_locked(QueueLog& q) {
+        const Submit s = q.entries.front();
+        q.entries.pop_front();
+        ++q.first;
+        if (!s.timed) {
+            if (q.between.size() < 4096) q.between.push_back(s);
+            else {
+                q.between.back().work |= s.work;
+                q.between.back().waits |= s.waits;
+            }
+            return;
+        }
+        if (q.last_end) split_gap(q.last_end, q.between, s, cpu_ticks_per_ms(), q.idle);
+        if (s.end > s.start) q.busy += double(s.end - s.start);
+        q.last_end = (std::max)(q.last_end, s.end);
+        q.between.clear();
+    }
+    // Charges every entry up to the first timed one whose results are not in yet.
+    void drain_locked(QueueLog& q) {
+        while (!q.entries.empty() && !(q.entries.front().timed && !q.entries.front().harvested))
+            drain_front_locked(q);
     }
 
     void report_locked(double wall) {
@@ -233,6 +478,30 @@ private:
                          memory_figures::gb(vram.shared_usage));
         else
             std::fprintf(stderr, "[rt] gpu profile memory: n/a (no VK_EXT_memory_budget)\n");
+        // Idle time between timed submissions, by cause (split_gap), for what has been charged so far. Refreshing the
+        // calibration here keeps drift between the two clocks small.
+        if (calibrated_) {
+            const double per_ms = cpu_ticks_per_ms();
+            for (std::size_t n = 0; n < logs_.size(); ++n) {
+                QueueLog& q = logs_[n];
+                drain_locked(q);
+                const IdleSplit& i = q.idle;
+                const char* kinds = q.kinds == 3 ? "direct+compute" : q.kinds == 2 ? "compute" : "direct";
+                std::fprintf(stderr,
+                             "[rt] gpu profile idle: VkQueue %zu (%s) busy %.1f ms, %.1f ms between timed "
+                             "submissions: before the submitting thread took the next %.1f, preparing it %.1f, "
+                             "waiting on a semaphore %.1f, untimed submissions %.1f, other %.1f; %llu gaps, %llu over "
+                             "1 ms, longest %.2f ms\n",
+                             n, kinds, q.busy / per_ms, i.total() / per_ms, i.before_taken / per_ms,
+                             i.preparing / per_ms, i.semaphore / per_ms, i.untimed / per_ms, i.other / per_ms,
+                             (unsigned long long)i.gaps, (unsigned long long)i.long_gaps, i.longest / per_ms);
+                q.idle = {};
+                q.busy = 0;
+            }
+            calibrate_locked();
+        } else {
+            std::fprintf(stderr, "[rt] gpu profile idle: n/a (no calibrated timestamps)\n");
+        }
         for (int q = 0; q < 2; ++q)
             for (const auto& [kind, t] : by_kind[q])
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",
@@ -262,6 +531,13 @@ private:
     std::uint64_t submissions_[2]{};
     std::uint64_t dropped_ = 0;
     std::chrono::steady_clock::time_point last_report_{};
+    std::deque<QueueLog> logs_;  // a deque: references stay valid as logs are added
+    QueueLog none_;              // what log_for_locked answers for a VkQueue without a log
+    VkDevice calibrated_device_ = VK_NULL_HANDLE;
+    PFN_vkGetCalibratedTimestampsKHR calibrated_ = nullptr;
+    bool calibration_ = false;
+    std::uint64_t calibration_gpu_ = 0;
+    std::int64_t calibration_cpu_ = 0;
 };
 
 }  // namespace leonida::gpu_profile
