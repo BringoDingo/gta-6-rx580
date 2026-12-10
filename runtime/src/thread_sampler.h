@@ -21,9 +21,44 @@
 #include <string>
 #include <vector>
 
+#include "fence_mirror_registry.h"
 #include "submit_phases.h"
 
 namespace leonida::thread_sampler {
+
+// LEONIDA_SAMPLE_WATCH=<rva lo>-<rva hi>,<address register>,<target register> (title RVAs in hex, registers by name:
+// rax ... r15): a wait loop of the title's, given from a run's own disassembly. A sample whose instruction is in the
+// range reads the 64-bit value at the address register and compares it, as a wrapped signed difference, with the target
+// register. Every report: how many such samples were at a fence slot 12 mirror (src/fence_mirror_registry.h), and of
+// those, how many found the real fence short of the target (the loop waits for the GPU) and how many found it there
+// already while the mirror still showed less (the loop waits for our mirror).
+struct Watch {
+    std::uint64_t lo = 0, hi = 0;  // title RVAs
+    int address_reg = -1, target_reg = -1;
+};
+
+inline int register_index(const char* name) {
+    static constexpr const char* names[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+    for (int i = 0; i < 16; ++i)
+        if (!_stricmp(name, names[i])) return i;
+    return -1;
+}
+
+inline std::uint64_t register_value(const CONTEXT& c, int index) {
+    const DWORD64 values[] = {c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi,
+                              c.R8,  c.R9,  c.R10, c.R11, c.R12, c.R13, c.R14, c.R15};
+    return index >= 0 && index < 16 ? values[index] : 0;
+}
+
+struct WatchCounts {
+    std::uint64_t samples = 0, not_mirror = 0, unreadable = 0;
+    std::uint64_t mirror_there = 0;   // the mirror already showed the target (the loop was about to leave)
+    std::uint64_t gpu_short = 0;      // the real fence had not reached the target: waiting for the GPU
+    std::uint64_t mirror_short = 0;   // the real fence had, the mirror had not: waiting for our mirror
+    std::uint64_t gpu_gap_sum = 0, mirror_gap_sum = 0;  // target - real, real - mirror (fence steps)
+    std::map<std::uint64_t, std::uint64_t> addresses;   // watched address -> samples
+};
 
 constexpr int kFrames = 8;
 using Chain = std::array<std::uint64_t, kFrames>;  // function starts (or addresses), innermost first
@@ -47,7 +82,40 @@ struct Sampler {
     // LEONIDA_SAMPLE_FIND=<rva>[,<rva>...] (title function starts): which threads have the function on their stack
     // (48 frames deep), how often, and their most frequent chain under it, every report.
     std::vector<std::uint64_t> find;
+    Watch watch;
 };
+
+// One sample of a thread inside the watched loop (LEONIDA_SAMPLE_WATCH).
+inline void count_watch(const Sampler& s, const CONTEXT& context, WatchCounts& w) {
+    const auto title = reinterpret_cast<std::uint64_t>(s.title);
+    if (context.Rip < title + s.watch.lo || context.Rip >= title + s.watch.hi) return;
+    ++w.samples;
+    const std::uint64_t address = register_value(context, s.watch.address_reg);
+    const std::uint64_t target = register_value(context, s.watch.target_reg);
+    ++w.addresses[address];
+    std::uint64_t real = 0;
+    int index = -1;
+    if (!fence_mirrors::real_value(address, real, index)) {
+        ++w.not_mirror;
+        return;
+    }
+    std::uint64_t mirror = 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &mirror, 8, &got) || got != 8) {
+        ++w.unreadable;
+        return;
+    }
+    const auto reached = [&](std::uint64_t v) { return static_cast<std::int64_t>(v - target) >= 0; };
+    if (reached(mirror)) {
+        ++w.mirror_there;
+    } else if (!reached(real)) {
+        ++w.gpu_short;
+        w.gpu_gap_sum += target - real;
+    } else {
+        ++w.mirror_short;
+        w.mirror_gap_sum += real - mirror;
+    }
+}
 
 // Per title thread (one with a title frame in its chain): how many samples were inside our runtime, and through which
 // entry (the runtime frame the title called) and which runtime function was innermost.
@@ -155,6 +223,10 @@ inline DWORD WINAPI run(LPVOID parameter) {
     using DetailChain = std::array<std::uint64_t, kDetailFrames>;
     std::map<std::pair<DWORD, DetailChain>, std::uint64_t> detail_chains;
     std::map<std::pair<std::uint64_t, DWORD>, std::map<DetailChain, std::uint64_t>> found;  // (rva, thread) -> chains
+    // Exact instruction addresses of samples taken while the thread used CPU: a thread that spins (polls a value in a
+    // loop) puts nearly all its samples on a few addresses; one that works spreads them over many.
+    std::map<DWORD, std::map<std::uint64_t, std::uint64_t>> rips;
+    WatchCounts watched;
     std::uint64_t total = 0;
     ULONGLONG listed = 0, reported = GetTickCount64();
     const auto cpu_of = [](HANDLE h) {
@@ -203,6 +275,8 @@ inline DWORD WINAPI run(LPVOID parameter) {
                     ResumeThread(t.handle);
                 }
                 if (got) {
+                    if (moved) ++rips[it->first][context.Rip];
+                    if (s.watch.hi) count_watch(s, context, watched);
                     Chain chain{};
                     if (std::find(s.detail.begin(), s.detail.end(), it->first) != s.detail.end()) {
                         DetailChain deep{};
@@ -293,7 +367,62 @@ inline DWORD WINAPI run(LPVOID parameter) {
                     print(entry, it->second.samples, id == apart.front() && submit_phases::totals().thread.load() == id
                                                          ? "submit"
                                                          : "busy  ");
+            // Where its CPU samples land, instruction by instruction: how many distinct addresses, how much the top
+            // 1 and top 8 take, and the top 8.
+            const auto r = rips.find(id);
+            if (r == rips.end() || r->second.empty()) continue;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> by_count;
+            std::uint64_t all = 0;
+            for (const auto& [rip, n] : r->second) {
+                by_count.emplace_back(n, rip);
+                all += n;
+            }
+            std::sort(by_count.rbegin(), by_count.rend());
+            std::uint64_t top8 = 0;
+            std::string text;
+            for (std::size_t i = 0; i < by_count.size() && i < 8; ++i) {
+                top8 += by_count[i].first;
+                char n[24];
+                std::snprintf(n, sizeof(n), " %.1f%%", 100.0 * double(by_count[i].first) / double(all));
+                text += (i ? ", " : "") + name_of(s, by_count[i].second) + n;
+            }
+            std::fprintf(stderr, "[rt] sampler: rips thread %lu: %llu CPU samples at %zu addresses; top 1 %.1f%%, top 8 "
+                                 "%.1f%%: %s\n",
+                         id, static_cast<unsigned long long>(all), by_count.size(),
+                         100.0 * double(by_count[0].first) / double(all), 100.0 * double(top8) / double(all), text.c_str());
         }
+        rips.clear();
+        if (s.watch.hi && watched.samples) {
+            const WatchCounts& w = watched;
+            const std::uint64_t at_mirror = w.mirror_there + w.gpu_short + w.mirror_short;
+            const auto pct = [&](std::uint64_t n) { return at_mirror ? 100.0 * double(n) / double(at_mirror) : 0.0; };
+            std::string where;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> by_count;
+            for (const auto& [a, n] : w.addresses) by_count.emplace_back(n, a);
+            std::sort(by_count.rbegin(), by_count.rend());
+            for (std::size_t i = 0; i < by_count.size() && i < 4; ++i) {
+                std::uint64_t real = 0;
+                int index = -1;
+                const bool mirror = fence_mirrors::real_value(by_count[i].second, real, index);
+                char text[64];
+                if (mirror)
+                    std::snprintf(text, sizeof(text), "%smirror %d %llu", i ? ", " : "", index,
+                                  static_cast<unsigned long long>(by_count[i].first));
+                else
+                    std::snprintf(text, sizeof(text), "%sother %llu", i ? ", " : "",
+                                  static_cast<unsigned long long>(by_count[i].first));
+                where += text;
+            }
+            std::fprintf(stderr, "[rt] sampler: watch: %llu samples in the loop, %llu at a fence mirror (%llu elsewhere, "
+                                 "%llu unreadable); of those: GPU short of the target %.1f%% (avg %.1f steps), GPU there "
+                                 "but mirror behind %.1f%% (avg %.1f steps), mirror there %.1f%%; by address: %s\n",
+                         static_cast<unsigned long long>(w.samples), static_cast<unsigned long long>(at_mirror),
+                         static_cast<unsigned long long>(w.not_mirror), static_cast<unsigned long long>(w.unreadable),
+                         pct(w.gpu_short), w.gpu_short ? double(w.gpu_gap_sum) / double(w.gpu_short) : 0.0,
+                         pct(w.mirror_short), w.mirror_short ? double(w.mirror_gap_sum) / double(w.mirror_short) : 0.0,
+                         pct(w.mirror_there), where.c_str());
+        }
+        watched = WatchCounts{};
         for (const DWORD id : s.detail) {
             std::vector<std::pair<std::uint64_t, const DetailChain*>> mine;
             std::uint64_t all = 0;
@@ -425,6 +554,19 @@ inline void start(std::uint8_t* title, std::uint64_t title_size) {
             if (rva) s.find.push_back(rva);
             at = *end == ',' ? end + 1 : end;
         }
+    char watch[96] = {};
+    if (const DWORD n = GetEnvironmentVariableA("LEONIDA_SAMPLE_WATCH", watch, sizeof(watch)); n && n < sizeof(watch)) {
+        char* end = nullptr;
+        const std::uint64_t lo = std::strtoull(watch, &end, 16);
+        const std::uint64_t hi = *end == '-' ? std::strtoull(end + 1, &end, 16) : 0;
+        char address_reg[8] = {}, target_reg[8] = {};
+        if (hi > lo && *end == ',' && sscanf_s(end + 1, "%7[^,],%7s", address_reg, unsigned(sizeof(address_reg)), target_reg,
+                                     unsigned(sizeof(target_reg))) == 2) {
+            s.watch = {lo, hi, register_index(address_reg), register_index(target_reg)};
+            if (s.watch.address_reg < 0 || s.watch.target_reg < 0) s.watch = {};
+        }
+        std::fprintf(stderr, "[rt] sampler: watch %s\n", s.watch.hi ? "on" : "not understood (rva-rva,reg,reg)");
+    }
     char shims[4] = {};
     s.shims = GetEnvironmentVariableA("LEONIDA_SAMPLE_SHIMS", shims, sizeof(shims)) == 1 && shims[0] == '1';
     if (const auto self = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr))) {

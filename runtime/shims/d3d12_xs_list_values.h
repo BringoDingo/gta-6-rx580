@@ -170,6 +170,8 @@ struct Counters {
     std::atomic<std::uint64_t> gates_short{0}, demotions{0}, late_met{0}, bundle_ops{0};
     // The releaser's gate signals and the time they took (the held work they ran), the pump's longest pass.
     std::atomic<std::uint64_t> releases{0}, release_us{0}, release_us_max{0}, pass_us_max{0}, release_stalls{0};
+    // From a gate's start (its queue's later work held from then) to the end of its Signal, summed and longest.
+    std::atomic<std::uint64_t> gate_hold_us{0}, gate_hold_us_max{0};
     // Queue slot 31 (CopyPageMappingsBatchX): applied at the call, deferred behind held work, deferred ones that
     // failed, and the longest the call waited for the queue's earlier work.
     std::atomic<std::uint64_t> remaps_now{0}, remaps_deferred{0}, remaps_failed{0}, remap_wait_us_max{0};
@@ -525,6 +527,7 @@ private:
         std::shared_ptr<QueueValues> queue;
         std::uint64_t value;
         std::function<void()> action;
+        Clock::time_point since{};  // the gate's `since`: from then the queue's later work was held for it
     };
     struct Streak {
         std::uint64_t address;
@@ -671,6 +674,13 @@ private:
         bump(c.releases);
         bump(c.release_us, us);
         raise_to(c.release_us_max, us);
+        // From the gate's start to the end of its Signal: how long the queue's later work was kept from the GPU.
+        if (release.since != Clock::time_point{}) {
+            const auto held = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - release.since).count());
+            bump(c.gate_hold_us, held);
+            raise_to(c.gate_hold_us_max, held);
+        }
     }
 
     Streak* find_streak(std::uint64_t address) {
@@ -833,7 +843,7 @@ private:
                 if (open) note_outcome(gate, met || force, now);
             }
             if (open) {
-                opening.push_back({std::move(gate.queue), gate.value, std::move(gate.action)});
+                opening.push_back({std::move(gate.queue), gate.value, std::move(gate.action), gate.since});
                 opened[idx] = true;
             } else {
                 blocked.push_back(queue);
@@ -899,7 +909,8 @@ private:
                      "[rt] d3d12_xs: list values so far: %llu writes recorded, %llu landed, %llu failed; %llu waits "
                      "recorded, %llu met at submission, %llu relayed; %llu gates held, %llu met, %llu timed out "
                      "(%llu short, %llu demotions, %llu met late); %llu cuts (%llu deferred to a query's end, %llu "
-                     "failed), %llu on bundles; releaser %llu signals, %.1f ms, longest %.2f ms, %llu stalls; longest pump pass "
+                     "failed), %llu on bundles; releaser %llu signals, %.1f ms, longest %.2f ms, %llu stalls; gates "
+                     "held work back %.1f ms in all, longest %.2f ms; longest pump pass "
                      "%.2f ms; %llu page remaps at the call (longest wait %.2f ms), %llu deferred (%llu failed); "
                      "timestamps %llu from the GPU, %llu from the CPU clock\n",
                      get(c.writes_recorded), get(c.writes_landed), get(c.writes_failed), get(c.waits_recorded),
@@ -907,6 +918,7 @@ private:
                      get(c.gates_timed_out), get(c.gates_short), get(c.demotions), get(c.late_met), get(c.cuts),
                      get(c.cuts_deferred), get(c.cut_failures), get(c.bundle_ops), get(c.releases),
                      get(c.release_us) / 1000.0, get(c.release_us_max) / 1000.0, get(c.release_stalls),
+                     get(c.gate_hold_us) / 1000.0, get(c.gate_hold_us_max) / 1000.0,
                      get(c.pass_us_max) / 1000.0,
                      get(c.remaps_now), get(c.remap_wait_us_max) / 1000.0, get(c.remaps_deferred),
                      get(c.remaps_failed), get(c.stamps_gpu), get(c.stamps_cpu));

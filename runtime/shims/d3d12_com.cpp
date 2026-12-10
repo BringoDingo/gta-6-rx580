@@ -13,6 +13,7 @@
 #include "../src/title_page_watch.h"  // title_gpu_views::to_host_view
 #include "../src/fsdraw_probe.h"  // LOCAL DIAGNOSTIC
 #include "../src/local_diagnostics.h"
+#include "../src/submit_phases.h"  // blocking fence waits on the phase line
 
 #include <algorithm>
 #include <array>
@@ -2425,7 +2426,12 @@ public:
             if (event) SetEvent(event);
             return S_OK;
         }
-        if (!event) return fence_.wait(value, UINT64_MAX) ? S_OK : E_FAIL;
+        if (!event) {
+            const std::int64_t start = leonida::submit_phases::now_ns();
+            const bool reached = fence_.wait(value, UINT64_MAX);
+            leonida::submit_phases::add_fence_wait(std::uint64_t(leonida::submit_phases::now_ns() - start));
+            return reached ? S_OK : E_FAIL;
+        }
         context_.enqueue_fence_wait(fence_.semaphore(), value, event);
         return S_OK;
     }

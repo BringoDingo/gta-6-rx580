@@ -4810,6 +4810,7 @@ int check_list_values_more() {
     // submission returns at once with the gate held (with a 5 s timeout), a submission behind it on the same queue
     // returns at once too, and the CPU job's write (on another thread, 100 ms later) opens the gate.
     const std::uint64_t met_before = xs::list_value_stats().gates_met;
+    const std::uint64_t held_before = xs::list_value_stats().gate_hold_us;
     started = Clock::now();
     EXPECT(hold(25));
     const HANDLE job = CreateThread(nullptr, 0, &label_job, &g_cells2[25], 0, nullptr);
@@ -4818,6 +4819,9 @@ int check_list_values_more() {
     EXPECT(!xs::list_values_idle(40) && xs::list_value_stats().gates_met == met_before);
     EXPECT(xs::list_values_idle(3000) && xs::list_value_stats().gates_met == met_before + 1 &&
            ms_since(started) >= 90);
+    // The gate held its queue's later work about as long as the job took to write (100 ms), and no longer than the wait.
+    const std::uint64_t held_us = xs::list_value_stats().gate_hold_us - held_before;
+    EXPECT(held_us >= 80'000 && held_us <= std::uint64_t(ms_since(started)) * 1000 + 1000);
     WaitForSingleObject(job, INFINITE);
     CloseHandle(job);
 

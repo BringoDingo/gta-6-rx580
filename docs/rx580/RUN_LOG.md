@@ -604,3 +604,84 @@ the cap.
   replay 13.3 ms (bis73 12.2, 20.9, 13.2).
 - Last frame: the prison-window view with the watchtower broken (cabin floating, no shaft), as in bis75. The
   wrong-texture block on the character's back is there as before.
+
+## 2026-12-09: speed baseline without diagnostics (bis77)
+
+- bis77: pack E, build `8b1ad79fe`, every diagnostic off (no GPU profile, memory probe, state peek, device-fault
+  report, pipeline order log, census or ledger) and the speed switches on: `LEONIDA_MESH_SCRATCH_LOCAL=1`,
+  `LEONIDA_CLAMP_BATCH=1`, `LEONIDA_REFRESH_PER_FRAME=1`, geometry pages level 2 and sharing. Frames saved every 15th
+  only. `LEONIDA_HEAP_ANSWERS_KEEP=1` was left out by mistake. Full 1800 s, no faults, no hardware error, no display
+  reset. Lowest free RAM 3.8 GB, lowest free C: 24.5 GB.
+- Frame rate 0.60 frames a second at 900 to 1800 s (bis63 0.70, bis64 0.55, bis73 0.49, bis75 0.65, bis76 0.52 by
+  the same measure).
+- The submitting thread's work fell by more than half. Per frame (27 submissions): shadows 35 ms against 340 to 575
+  in bis63 to bis76, geometry 35 against 195 to 253, replay 118 against 160 to 377; heaps unchanged at 448. The thread
+  was busy 38% of the wall time against 73 to 77%.
+- So the frame rate is no longer set by that thread. With no GPU profile in this run the GPU's share is not measured;
+  earlier profiles put it at 1.2 to 1.4 s a frame, which fits a frame of about 1.7 s. Nor is it known which level
+  `lib_cs_01891` ran at. The likely limit is now the GPU, not proven.
+- Last frame: the prison-window view, watchtower broken (cabin floating, no shaft), the flat block on the character's
+  back. No other difference from bis75 and bis76 seen in it.
+
+## 2026-12-09: is it the GPU, or do the CPU and GPU take turns? (bis78)
+
+- New, always on and cheap: a second phase line, `[rt] submit threads`, with each submitting thread's share of the wall
+  time in the submit phases against the CPU it used in all (`GetThreadTimes`), and the time CPU threads spent blocked
+  on the GPU (the presenter's frame-slot wait, blocking `SetEventOnCompletion`). The list-values line adds how long
+  gates held their queue's later work back (from a gate's start to the end of its signal). Test:
+  `xs_proxy_mock_test` checks the hold time of a 100 ms gate.
+- bis78: bis77's settings plus `LEONIDA_HEAP_ANSWERS_KEEP=1` and the GPU profile, with each thread's CPU and the
+  process's GPU engine use read from outside (Windows counters). Full 1800 s, no faults, no hardware error, no display
+  reset. Lowest free RAM 3.6 GB, lowest free C: 24.5 GB.
+- 900 to 1800 s: 0.65 frames a second (1,545 ms a frame). GPU busy: direct queue 82% by the profile (1,272 ms a
+  frame), 3D engine 84% by Windows' counter; the two agree. CPU threads blocked on the GPU: none to speak of (present
+  and fence waits under 1%). The thread that submits was in the phases 34% of the time and used 29% of a CPU.
+- So the GPU is the main limit, with about 16% idle (some 250 ms a frame). Taking turns does not describe it: no CPU
+  thread waits for the GPU through those paths, and the submitting thread is mostly idle.
+- One title thread used 93 to 97% of a CPU from about 480 s (the world loading) to the end and submits nothing after
+  the first seconds. CPU time alone cannot say whether it works or spins on a value the GPU writes. If it works, it is
+  a second limit close behind the GPU (about 1.47 s a frame of CPU).
+- List-value gates: 9 a frame. Summed over queues they held work back for 5.2 times the wall time (several queues at
+  once, longest hold 15 s); how much of that left the GPU idle is not measured.
+- GPU time per frame, top programs: `lib_cs_01891` 320 ms (its slow level), `01912` 66, `01871` 59, `01315` 24,
+  `01914` 17; upscaler passes about 10 ms each. By kind: dispatch 54%, draw 24%, mesh-as-compute 14%.
+- Last frame: watchtower broken, as in bis75 to bis77.
+- Remap deferrals against the tower, 25 runs (bis48 to bis77): broken towers in bis56, 58, 75 and 76 had no deferred
+  slot-31 remap from 120 s before the yard view first shows to 60 s after; bis67 and bis71 (whole) had 9 and 10. No
+  sign that a deferral at load time breaks the tower.
+
+## 2026-12-10: the busy title thread waits; dropping lib_cs_01891 (bis79)
+
+- New in the sampler (`LEONIDA_SAMPLE_MS`): for the busiest threads, the exact instruction addresses their CPU samples
+  land on (`[rt] sampler: rips`). A thread that waits by polling puts nearly all of them on a few addresses.
+- bis79: bis78's settings plus the sampler (20 ms, `LEONIDA_SAMPLE_SHIMS=1`) and `lib_cs_01891` added to the compute
+  skip list, as a gain test (its output is missing, so the picture does not count). Full 1800 s, no faults, no hardware
+  error, no display reset. Lowest free RAM 4.3 GB, lowest free C: 24.4 GB.
+- 900 to 1800 s: 0.91 frames a second (1,095 ms a frame) against bis78's 0.65 (1,545 ms). GPU direct queue busy 74%
+  by the profile (814 ms a frame, from 1,272), 78% by Windows' counter. The frame got 450 ms shorter, more than
+  01891's own 320 ms: `01912` (66 to 35 ms) and `01871` (59 to 8 ms) got cheaper too, perhaps because they read what
+  01891 writes. So 450 ms is an upper bound on what a faster 01891 can give.
+- The title thread at 94% CPU waits. 98% of its CPU samples fall on 14 addresses in one title function, a loop that
+  arms the CPU's monitor on a 64-bit counter (`monitorx`), sleeps in `mwaitx` until the counter changes or a short timer
+  ends, compares it with a target and yields if it is short; 67% sit on the instruction after `mwaitx`. Time asleep in
+  `mwaitx` counts as CPU time. 1% of its samples are inside our runtime. It also cannot be a 1.47 s a frame limit: the
+  frame took 1,095 ms while it kept its 94%. Whether the counter is one the GPU writes (a fence value) is likely but
+  not yet shown.
+- A runtime thread at 45%: the asynchronous texture refresh, hashing texture bytes (real work, off the submit path).
+- Last frame: watchtower whole (bis75 to bis78 broken). One run; the tower has varied between runs before.
+
+## 2026-12-10: what the title's wait loop waits for (bis80)
+
+- The title's call before its loop is fence slot 12 (`src/fence_mirror_registry.h` now lists the addresses slot 12
+  hands out). New in the sampler: `LEONIDA_SAMPLE_WATCH=<rva>-<rva>,<address register>,<target register>`. For
+  samples inside a given title loop, it compares the value it watches with its target, and, when the address is a
+  fence mirror, the real fence's completed value too. Each report adds a `[rt] sampler: watch:` line. The range and
+  the registers come from a run's own disassembly; they are given at run time and are not in the repository.
+- bis80: bis78's settings (01891 not skipped) with the sampler watching the loop, plus `LEONIDA_MIRROR_LAG=1`. 900 s,
+  no faults, no hardware error, no display reset. Lowest free RAM 4.1 GB, lowest free C: 24.6 GB.
+- Every sample inside the loop (6,683, from about 480 s on) watched the same fence mirror. In every one, the real
+  fence had not reached the target either: 5.5 fence values short on average. Not once was the GPU there with the
+  mirror trailing. The mirror shows a value 19 us on average after the runtime's fence dispatcher sees it (6,227
+  updates, longest 24 ms, 3 over 1 ms).
+- So the title thread waits for the GPU, not for our copy of the fence. Its CPU time is no separate limit; making the
+  GPU work shorter is what shortens its wait.

@@ -44,6 +44,7 @@
 #include "d3d12_xs_pso_stream.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 #include "../src/title_page_watch.h"  // leonida::kernel_writes for slot 14
+#include "../src/fence_mirror_registry.h"  // fence slot 12's mirrors, for the sampler
 
 #ifdef LEONIDA_VULKAN_DEVICE
 // PresentX wiring: the queue's console slots land on the Xbox presentation core, which needs the Vulkan layer's
@@ -1579,6 +1580,9 @@ FenceMirror* fence_mirror(ChildProxy* self) {
             m->event = nullptr;
             m->wait = nullptr;
         }
+        leonida::fence_mirrors::add(reinterpret_cast<std::uint64_t>(&m->completed), m, [](void* context) {
+            return static_cast<FenceMirror*>(context)->fence->GetCompletedValue();
+        });
         self->mirror.store(m, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&create_lock);
@@ -1615,6 +1619,7 @@ void destroy_child(ChildProxy* self) {
     IUnknown* real = self->real;
     DeviceProxy* device = self->device;
     FenceMirror* mirror = self->mirror.load(std::memory_order_acquire);
+    if (mirror) leonida::fence_mirrors::remove(reinterpret_cast<std::uint64_t>(&mirror->completed));
     if (mirror && mirror->wait) {
         AcquireSRWLockExclusive(&mirror->lock);
         mirror->stopping = true;
@@ -7150,7 +7155,7 @@ const char* list_tail_slot_name(unsigned slot, unsigned char console_layout) {
     X(writes_recorded) X(writes_landed) X(writes_failed) X(waits_recorded) X(waits_met_at_submit)            \
     X(waits_relayed) X(gates_held) X(gates_met) X(gates_timed_out) X(cuts) X(cuts_deferred) X(cut_failures)  \
     X(gates_short) X(demotions) X(late_met) X(bundle_ops) X(releases) X(release_us) X(release_us_max)        \
-    X(pass_us_max) X(release_stalls) X(remaps_now) X(remaps_deferred) X(remaps_failed) X(remap_wait_us_max)    \
+    X(pass_us_max) X(release_stalls) X(gate_hold_us) X(gate_hold_us_max) X(remaps_now) X(remaps_deferred) X(remaps_failed) X(remap_wait_us_max)    \
     X(stamps_gpu) X(stamps_cpu) X(labels_handed) X(writes_arena) X(writes_title_pages)
 
 ListValueStats list_value_stats() {

@@ -482,6 +482,7 @@ struct ListValueStats {
     std::uint64_t bundle_ops;                         // writes and waits on bundles, not modelled
     std::uint64_t releases, release_us, release_us_max, pass_us_max;  // the releaser's signals, the pump's passes
     std::uint64_t release_stalls;                     // gate Signals still running after a second
+    std::uint64_t gate_hold_us, gate_hold_us_max;     // a gate's start to the end of its Signal: later work held back
     std::uint64_t remaps_now, remaps_deferred, remaps_failed, remap_wait_us_max;  // queue slot 31
     std::uint64_t stamps_gpu, stamps_cpu;  // write64 flags 1/2 landed with the GPU's timestamp, the CPU's clock
     std::uint64_t labels_handed;           // slot 71/72 writes given to LEONIDA_GPU_LABELS (lists not tracked here)

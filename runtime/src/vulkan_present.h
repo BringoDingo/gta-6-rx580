@@ -523,10 +523,11 @@ private:
         if (planes && !prepare_compose()) return VK_ERROR_FORMAT_NOT_SUPPORTED;
         const VkDevice device = context_.device();
         Frame& frame = frames_[frame_index_ % frames_.size()];
-        if (const VkResult waited = context_.observe_result(
-                vkWaitForFences_(device, 1, &frame.done, VK_TRUE, UINT64_MAX), "vkWaitForFences (present)");
-            waited != VK_SUCCESS)
-            return stop(waited);
+        const std::int64_t wait_start = submit_phases::now_ns();
+        const VkResult waited = context_.observe_result(
+            vkWaitForFences_(device, 1, &frame.done, VK_TRUE, UINT64_MAX), "vkWaitForFences (present)");
+        submit_phases::add_present_wait(std::uint64_t(submit_phases::now_ns() - wait_start));
+        if (waited != VK_SUCCESS) return stop(waited);
         // Drain the preceding disk sample before reusing its fence or advancing its metadata.
         if (const VkResult r = finish_pending_capture(); r != VK_SUCCESS) return stop(r);
 

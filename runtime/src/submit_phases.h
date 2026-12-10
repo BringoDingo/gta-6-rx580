@@ -47,6 +47,16 @@ struct Totals {
     std::atomic<unsigned> active[kCount]{};
     std::atomic<std::int64_t> active_since[kCount]{};
     std::atomic<std::uint32_t> thread{0};  // the thread of the last submission (the thread sampler reports it apart)
+    // Per submitting thread (the first kThreads seen): its time in the phases above, so the share of the wall time
+    // can be set against the CPU that thread used in all (GetThreadTimes at each line). A queue submits from the
+    // title's thread and, for work held behind a list-value gate, from the releaser.
+    static constexpr unsigned kThreads = 8;
+    std::atomic<std::uint32_t> thread_id[kThreads]{};
+    std::atomic<std::uint64_t> thread_ns[kThreads]{};
+    // Time CPU threads spent blocked on the GPU: the presenter waiting for a frame slot's last use to finish, and
+    // ID3D12Fence::SetEventOnCompletion with no event (a blocking wait), with the count of each.
+    std::atomic<std::uint64_t> present_wait_ns{0}, present_waits{0};
+    std::atomic<std::uint64_t> fence_wait_ns{0}, fence_waits{0};
 };
 inline Totals& totals() {
     static Totals t;
@@ -80,8 +90,39 @@ inline std::int64_t period_ns() {
     return value;
 }
 
+// The calling thread's slot in Totals::thread_id, taken on first use; -1 once all are taken by other threads.
+inline int thread_slot() {
+#ifdef _WIN32
+    thread_local int slot = [] {
+        Totals& t = totals();
+        const std::uint32_t self = GetCurrentThreadId();
+        for (unsigned i = 0; i < Totals::kThreads; ++i) {
+            std::uint32_t seen = t.thread_id[i].load(std::memory_order_relaxed);
+            if (seen == self) return int(i);
+            if (!seen && (t.thread_id[i].compare_exchange_strong(seen, self, std::memory_order_relaxed) || seen == self))
+                return int(i);
+        }
+        return -1;
+    }();
+    return slot;
+#else
+    return -1;
+#endif
+}
+
+// Time a CPU thread spent blocked on the GPU (see Totals).
+inline void add_present_wait(std::uint64_t ns) {
+    totals().present_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+    totals().present_waits.fetch_add(1, std::memory_order_relaxed);
+}
+inline void add_fence_wait(std::uint64_t ns) {
+    totals().fence_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+    totals().fence_waits.fetch_add(1, std::memory_order_relaxed);
+}
+
 inline void add(Phase p, std::uint64_t ns) {
     Totals& t = totals();
+    if (const int slot = thread_slot(); slot >= 0) t.thread_ns[slot].fetch_add(ns, std::memory_order_relaxed);
     t.ns[p].fetch_add(ns, std::memory_order_relaxed);
     std::uint64_t m = t.max_ns[p].load(std::memory_order_relaxed);
     while (ns > m && !t.max_ns[p].compare_exchange_weak(m, ns, std::memory_order_relaxed)) {
@@ -171,6 +212,46 @@ inline void submitted() {
                  double(frames) / seconds, name(0), ms[0],
                  max_ms[0], name(1), ms[1], max_ms[1], name(2), ms[2], max_ms[2], name(3), ms[3], max_ms[3], name(4),
                  ms[4], max_ms[4], name(5), ms[5], max_ms[5], name(6), ms[6], max_ms[6], 100.0 * all * 1e-3 / seconds);
+    // A second line: each submitting thread's share of the wall time in the phases and the CPU it used in all over the
+    // same period, and the time threads spent blocked on the GPU. Only this thread prints, so the CPU readings kept
+    // here need no lock.
+    char text[512];
+    int used = std::snprintf(text, sizeof text, "[rt] submit threads t=%.0fs:", process_age());
+#ifdef _WIN32
+    static std::uint64_t last_cpu[Totals::kThreads]{};
+    for (unsigned i = 0; i < Totals::kThreads && used > 0 && used < int(sizeof text); ++i) {
+        const std::uint32_t id = t.thread_id[i].load(std::memory_order_relaxed);
+        if (!id) break;
+        const double in_phases = double(t.thread_ns[i].exchange(0, std::memory_order_relaxed)) * 1e-9 / seconds;
+        double cpu = -1;
+        if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id)) {
+            FILETIME c{}, e{}, k{}, u{};
+            if (GetThreadTimes(h, &c, &e, &k, &u)) {
+                const auto ticks = [](const FILETIME& f) { return (std::uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+                const std::uint64_t now_cpu = ticks(k) + ticks(u);
+                if (last_cpu[i]) cpu = double(now_cpu - last_cpu[i]) * 1e-7 / seconds;
+                last_cpu[i] = now_cpu;
+            }
+            CloseHandle(h);
+        }
+        if (cpu >= 0)
+            used += std::snprintf(text + used, sizeof text - used, " thread %lu %.0f%% in phases, %.0f%% CPU;",
+                                  static_cast<unsigned long>(id), 100 * in_phases, 100 * cpu);
+        else
+            used += std::snprintf(text + used, sizeof text - used, " thread %lu %.0f%% in phases;",
+                                  static_cast<unsigned long>(id), 100 * in_phases);
+    }
+#endif
+    const double present_ms = double(t.present_wait_ns.exchange(0, std::memory_order_relaxed)) * 1e-6;
+    const std::uint64_t present_n = t.present_waits.exchange(0, std::memory_order_relaxed);
+    const double fence_ms = double(t.fence_wait_ns.exchange(0, std::memory_order_relaxed)) * 1e-6;
+    const std::uint64_t fence_n = t.fence_waits.exchange(0, std::memory_order_relaxed);
+    if (used > 0 && used < int(sizeof text))
+        std::snprintf(text + used, sizeof text - used,
+                      " blocked on the GPU: present %.0f ms in %llu waits (%.0f%%), fences %.0f ms in %llu waits (%.0f%%)",
+                      present_ms, static_cast<unsigned long long>(present_n), present_ms * 0.1 / seconds, fence_ms,
+                      static_cast<unsigned long long>(fence_n), fence_ms * 0.1 / seconds);
+    std::fprintf(stderr, "%s\n", text);
 }
 
 }  // namespace leonida::submit_phases
