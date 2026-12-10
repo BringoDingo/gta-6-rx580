@@ -720,3 +720,38 @@ the cap.
   900 to 1800 s: 0.64 frames a second, 01891 at 318 ms a frame from its first run (719 s): the costly level.
 - So keeping GPU-written textures on the card does not make 01891 cheap; the memory explanation is unlikely. The two
   further runs were not made: they could not change that. Last frame: watchtower whole.
+
+## 2026-12-10: 01871 and 01912 share 01891's cost level (no run; GPU profiles of bis48 to bis82)
+
+- Did `01871` and `01912` get cheaper in bis79 because they read what `01891` writes? Across the 30 profiled runs
+  from bis48, t = 1200 to 1800 s, ms a frame:
+
+  | | 01891 | 01871 | 01912 |
+  | --- | --- | --- | --- |
+  | costly runs (bis50, 52 to 54, 58, 61, 64, 65, 68, 69, 73, 76, 78, 81, 82) | 300 to 350 | 56 to 65 | 61 to 74 |
+  | cheap runs (bis51, 57, 59, 60, 63, 67, 72, 75) | 27 to 58 | 0 to 11 | 32 to 36 |
+  | bis79 (01891 dropped) | - | 9 | 35 |
+
+- In bis59, the one run that changed level midway, all three fell in the same 10 s profile blocks (t 1247 to 1267):
+  01891 by about 8 times, 01871 by about 7, 01912 by about 1.9.
+- So the three share one cost level: together about 370 ms a frame between the two levels, not 01891's 290 alone.
+  bis79's 9 and 35 ms are their cheap-level figures. They cannot tell whether bis79 was a cheap run or the two read
+  01891's output: 01871 is a sibling pass of 01891's shape (lights in haze), so a shared input is as likely as a
+  chain. Which it is needs what the three bind, not more timing.
+
+## 2026-12-10: bis83, where the GPU's idle time goes (owner approved)
+
+- `LEONIDA_GPU_PROFILE` now times each submission from `vkBeginCommandBuffer`, names draws by their vertex (or mesh)
+  and pixel shaders, and adds an idle line per `VkQueue`: the gaps between timed submissions, split into the
+  submitting thread being late, preparing the submission, a semaphore wait, untimed work (present, image uploads,
+  sparse binds, copy-queue submissions) and the rest, on the CPU's clock through calibrated timestamps. Unit test
+  `gpu_profile_idle`.
+- Standard settings plus the profile, 1800 s. 0.88 frames a second after 1000 s (median 0.96): a cheap-level run
+  (01891 34 ms a frame, 01912 28, 01871 7.5), so not comparable with bis82's 0.64. First run after a restart, which
+  does not decide the level: bis56, 3.7 h after one, was costly.
+- Per frame after 1000 s: the direct queue and the compute queues share one `VkQueue`, busy 831 ms with 330 ms of
+  gaps, of which 246 ms hold untimed work, 40 the thread preparing, 30 the rest, 8 the thread late and 7 semaphore
+  waits. The other `VkQueue` (compute) is busy 19 ms. The submitting thread is not what keeps the GPU waiting.
+- Named draws: skinned character draws are the top graphics cost, about 114 ms a frame as draws and 38 ms as mesh
+  passes run as compute, about 0.35 ms a draw. Cascade shadows are about 1 % of the frame.
+- Health: lowest free RAM 8.2 GB, no system errors. Last frame: the yard through the window, whole.
