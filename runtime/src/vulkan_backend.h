@@ -1403,6 +1403,10 @@ public:
         replay_.emit_indirect_clamp = [this](VkCommandBuffer command_buffer, const ClampedIndirect& job) {
             indirect_clamp_->emit(command_buffer, job);
         };
+        replay_.emit_indirect_clamp_batch = [this](VkCommandBuffer command_buffer, const ClampedIndirect* const* jobs,
+                                                   std::size_t count, const ClampBatchTable& table) {
+            indirect_clamp_->emit_batch(command_buffer, jobs, count, table);
+        };
     }
     VkDevice device() const { return device_; }
 
@@ -3479,6 +3483,19 @@ private:
                     }
                     return clamp_batch->prepare(arguments, argument_offset, count, count_offset, kind, stride,
                                                 max_count, out);
+                };
+                // LEONIDA_CLAMP_BATCH=1: the table of a run of clamps (replay plan_indirect_clamp_batches), from the
+                // same per-submission scratch as the calls' records.
+                replay.prepare_indirect_clamp_batch = [this, &tracker_lock, &clamp_batch, &clamp_guard](
+                                                          std::uint32_t jobs, ClampBatchTable& out) {
+                    if (!tracker_lock.owns_lock()) tracker_lock.lock();
+                    if (!clamp_batch) clamp_batch = context_.indirect_clamp_->batch();
+                    if (!clamp_guard.active) {
+                        clamp_guard.clamp = context_.indirect_clamp_.get();
+                        context_.indirect_clamp_->collect();
+                        clamp_guard.active = true;
+                    }
+                    return clamp_batch->prepare_table(jobs, out);
                 };
             }
             if (kind_ != QueueKind::copy && context_.counted_dispatch_) {

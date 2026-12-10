@@ -2,10 +2,16 @@
 // async_build) prepares and emits no clamp pass (vulkan_indirect_clamp.h): before, its clamp was prepared and emitted
 // although no dispatch followed, and as the list's first clamp it owned the list's shared work budget, which every
 // later clamp of the list then read. No GPU: pipelines, buffers and the clamp pass are fakes.
+//
+// Also the run planning of LEONIDA_CLAMP_BATCH=1 (plan_indirect_clamp_batches): consecutive indirect draws share one
+// batched clamp, a barrier ends the run, an indirect dispatch ends it after its own clamp, every clamp is recorded
+// exactly once and all of them still share the list's first budget word.
 #include "../src/vulkan_replay.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -33,6 +39,8 @@ struct Counts {
     int dispatches = 0;
     std::vector<VkDeviceAddress> emitted_budgets;  // list_budget of each emitted clamp
     std::vector<VkDeviceAddress> emitted_stats;    // stats of each emitted clamp
+    int tables_prepared = 0;
+    std::vector<std::vector<VkDeviceAddress>> batches;  // the stats of each batched emit's calls, in order
 };
 Counts counts;
 
@@ -90,6 +98,15 @@ const ResourceBinding* resolve(ResourceId id) {
     return id == arguments_id ? &arguments : nullptr;
 }
 
+ExecuteIndirect draw_indirect() {
+    ExecuteIndirect e{};
+    e.kind = IndirectKind::draw;
+    e.stride = 16;
+    e.max_count = 4;
+    e.argument_buffer = arguments_id;
+    return e;
+}
+
 ExecuteIndirect dispatch_with(std::uintptr_t pipeline) {
     ExecuteIndirect e{};
     e.kind = IndirectKind::dispatch;
@@ -124,9 +141,73 @@ void run(const char* what, const std::vector<std::uintptr_t>& order, int want_cl
         check(counts.emitted_budgets[i] == counts.emitted_stats.front() + 16,
               where + "clamp " + std::to_string(i) + " reads a budget word no emitted clamp owns");
 }
+// LEONIDA_CLAMP_BATCH=1: three indirect draws, a UAV barrier, two indirect draws and an indirect dispatch, one more
+// indirect draw. Runs: {0, 1, 2} (the barrier ends it), {4, 5, 6} (the dispatch ends it, its clamp in it), {7} alone.
+void batched_runs() {
+    counts = {};
+    CommandList list;
+    for (int i = 0; i < 3; ++i) list.execute_indirect(draw_indirect());
+    list.uav_barrier(UavBarrier{0});
+    for (int i = 0; i < 2; ++i) list.execute_indirect(draw_indirect());
+    list.execute_indirect(dispatch_with(good));
+    list.execute_indirect(draw_indirect());
+    list.close();
+    ReplayFunctions vk = functions();
+    vk.external_graphics_scope = true;
+    vk.draw_indirect = +[](VkCommandBuffer, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t) {};
+    vk.pipeline_barrier = +[](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                              std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*,
+                              std::uint32_t, const VkImageMemoryBarrier*) {};
+    vk.prepare_indirect_clamp_batch = [](std::uint32_t jobs, ClampBatchTable& out) {
+        ++counts.tables_prepared;
+        out.buffer = handle<VkBuffer>(0x900 + std::uintptr_t(counts.tables_prepared));
+        out.jobs = jobs;
+        return true;
+    };
+    vk.emit_indirect_clamp_batch = [](VkCommandBuffer, const ClampedIndirect* const* jobs, std::size_t n,
+                                      const ClampBatchTable& table) {
+        check(table.jobs == n, "batched runs: the table holds the run's calls");
+        std::vector<VkDeviceAddress> stats;
+        for (std::size_t i = 0; i < n; ++i) {
+            stats.push_back(jobs[i]->stats);
+            counts.emitted_budgets.push_back(jobs[i]->list_budget);
+            counts.emitted_stats.push_back(jobs[i]->stats);
+        }
+        counts.batches.push_back(stats);
+    };
+    PreparedList prepared;
+    const ReplayResult r = prepare(list, resolve, vk, prepared);
+    check(r == ReplayResult::success, "batched runs: prepare succeeds");
+    if (r != ReplayResult::success) return;
+    emit(prepared, handle<VkCommandBuffer>(5), vk);
+    check(counts.clamps_prepared == 7, "batched runs: " + std::to_string(counts.clamps_prepared) + " clamps prepared, want 7");
+    check(counts.tables_prepared == 2, "batched runs: " + std::to_string(counts.tables_prepared) + " tables, want 2");
+    check(counts.clamps_emitted == 1, "batched runs: " + std::to_string(counts.clamps_emitted) + " lone clamps, want 1");
+    check(counts.batches.size() == 2, "batched runs: two batches recorded");
+    if (counts.batches.size() == 2) {
+        // prepare_indirect_clamp numbers the calls 1.. in list order: stats 0x10000 * n.
+        const auto at = [](int n) { return VkDeviceAddress(0x10000) * VkDeviceAddress(n); };
+        check(counts.batches[0] == std::vector<VkDeviceAddress>{at(1), at(2), at(3)}, "batched runs: first run is 0-2");
+        check(counts.batches[1] == std::vector<VkDeviceAddress>{at(4), at(5), at(6)}, "batched runs: second run is 4-6");
+    }
+    check(counts.emitted_stats.size() == 7, "batched runs: every clamp recorded exactly once");
+    std::vector<VkDeviceAddress> sorted = counts.emitted_stats;
+    std::sort(sorted.begin(), sorted.end());
+    check(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "batched runs: no clamp recorded twice");
+    for (std::size_t i = 0; i < counts.emitted_budgets.size(); ++i)
+        check(counts.emitted_budgets[i] == VkDeviceAddress(0x10000) + 16,
+              "batched runs: clamp " + std::to_string(i) + " reads a budget word other than the list's first");
+}
 }  // namespace
 
 int main() {
+    // Before anything reads it (indirect_clamp_batch_enabled reads it once). The cases above set no batch callbacks,
+    // so they still record a pass per call.
+#ifdef _WIN32
+    _putenv_s("LEONIDA_CLAMP_BATCH", "1");
+#else
+    setenv("LEONIDA_CLAMP_BATCH", "1", 1);
+#endif
     // kevincommits' repro: the dropped dispatch alone.
     run("a skipped pipeline", {skipped}, 0, 0);
     run("a pipeline still building (async_build)", {building}, 0, 0);
@@ -136,6 +217,7 @@ int main() {
     run("built, skipped, built", {good, skipped, good}, 2, 2);
     // The control: two built dispatches share the first one's budget.
     run("two built", {good, good}, 2, 2);
+    batched_runs();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -22,6 +22,11 @@
 // A dispatch is bounded by the device's limit, not by Vulkan's guaranteed minimum of 65 535: NVIDIA, for one, allows
 // 2^31 - 1 groups in x, and a fixed 65 535 cut a one-dimensional dispatch of more groups short, so the groups
 // past it never ran and their output stayed stale (blocky patches; idea from codec-d/cool_fox docs/findings.md).
+//
+// Table mode (flags bit 31, LEONIDA_CLAMP_BATCH=1): one dispatch clamps the calls of a whole run of indirect commands.
+// `arguments` then points at a table of Job entries (the push block's own fields, then the first workgroup of each
+// job), `records` is the number of jobs and `first_record` the workgroup this dispatch starts at. Each workgroup finds
+// its job by a binary search over first_group and runs exactly the per-record code a call of its own runs.
 #version 460
 #extension GL_EXT_buffer_reference : require
 layout(local_size_x = 64) in;
@@ -31,6 +36,30 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Cou
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer ArgsOut { uint data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer CountOut { uint data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Stats { uint data[]; };
+
+// One call's parameters: the push block's fields (vulkan_indirect_clamp.h, detail::IndirectClampPush), then, in a
+// table, the first workgroup of the call in the batched dispatch. 96 bytes in std430.
+struct Job {
+    ArgsIn arguments;
+    CountIn count;
+    ArgsOut records_out;
+    CountOut count_out;
+    Stats stats;
+    Stats list_budget;
+    uint kind;
+    uint stride_words;
+    uint records;
+    uint first_record;
+    uint max_records;
+    uint flags;
+    uint max_x;
+    uint max_y;
+    uint max_z;
+    uint reserved;
+    uint first_group;
+    uint pad;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Jobs { Job job[]; };
 
 layout(push_constant) uniform Params {
     ArgsIn arguments;    // the first record of this chunk
@@ -44,7 +73,8 @@ layout(push_constant) uniform Params {
     uint records;        // records in this chunk
     uint first_record;   // the record index this chunk starts at
     uint max_records;    // max_command_count of the ExecuteIndirect call
-    uint flags;          // bit 0: counted; bits 1..16: optional per-dispatch group budget; bit 17: census counters
+    uint flags;          // bit 0: counted; bits 1..16: optional per-dispatch group budget; bit 17: census counters;
+                         // bit 31: table mode (arguments: the Job table, records: jobs, first_record: first workgroup)
     uint max_x;          // the device's maxComputeWorkGroupCount: a dispatch's x, y and z run up to these
     uint max_y;          // (three words, not a uvec3, whose 16-byte alignment would move it past the C++ struct)
     uint max_z;
@@ -63,22 +93,22 @@ const uint budget = 1u << 27u;                // work in the whole command list:
 
 // Charges `cost` units to the batch's budget. Saturating: a record that no longer fits runs empty, so the batch never
 // stops the GPU for longer than the budget allows.
-bool charge(uint cost) {
+bool charge(Stats list_budget, uint cost) {
     if (cost == 0u) return true;
-    uint before = atomicAdd(p.list_budget.data[0], 0u);
+    uint before = atomicAdd(list_budget.data[0], 0u);
     while (before < budget) {
         const uint room = budget - before;
         if (cost > room) return false;
         const uint next = before + cost;
-        const uint previous = atomicCompSwap(p.list_budget.data[0], before, next);
+        const uint previous = atomicCompSwap(list_budget.data[0], before, next);
         if (previous == before) return true;
         before = previous;
     }
     return false;
 }
 
-void main() {
-    const uint local = gl_GlobalInvocationID.x;
+// One record of one call. `p` shadows the push block: the call's own parameters, from the push block or a table.
+void clamp_record(Job p, uint local) {
     if (local >= p.records) return;
     const uint global = p.first_record + local;
     // LOCAL DIAGNOSTIC (geometry_census.h), stats words 16-23: calls read, counted calls whose count is 0, records
@@ -215,7 +245,7 @@ void main() {
         if (census && p.kind >= 3u && words[0] != 0u && words[0] < asked_x) atomicAdd(p.stats.data[22], 1u);
     }
 
-    if (cost != 0u && !charge(cost)) {
+    if (cost != 0u && !charge(p.list_budget, cost)) {
         clamped = 1u;
         atomicAdd(p.stats.data[2], 1u);
         words = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
@@ -226,4 +256,27 @@ void main() {
     }
     if (census) atomicAdd(p.stats.data[21], p.kind <= 1u ? words[0] * words[1] : words[0] * words[1] * words[2]);
     for (uint i = 0u; i < out_words; ++i) p.records_out.data[out_base + i] = words[i];
+}
+
+void main() {
+    if ((p.flags & (1u << 31u)) == 0u) {
+        clamp_record(Job(p.arguments, p.count, p.records_out, p.count_out, p.stats, p.list_budget, p.kind,
+                         p.stride_words, p.records, p.first_record, p.max_records, p.flags, p.max_x, p.max_y, p.max_z,
+                         p.reserved, 0u, 0u),
+                     gl_GlobalInvocationID.x);
+        return;
+    }
+    // Table mode: the last job whose first workgroup is at or before this one (jobs are in first_group order and the
+    // first starts at 0). Uniform per workgroup.
+    Jobs table = Jobs(p.arguments);
+    const uint group = p.first_record + gl_WorkGroupID.x;
+    uint lo = 0u;
+    uint hi = p.records;
+    while (hi - lo > 1u) {
+        const uint mid = (lo + hi) / 2u;
+        if (table.job[mid].first_group <= group) lo = mid;
+        else hi = mid;
+    }
+    Job q = table.job[lo];
+    clamp_record(q, (group - q.first_group) * 64u + gl_LocalInvocationID.x);
 }

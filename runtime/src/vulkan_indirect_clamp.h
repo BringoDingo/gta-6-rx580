@@ -29,6 +29,15 @@
 // buffer per call. The only other state per call is a 16-byte counter slot in one persistent host-visible buffer,
 // read (and logged rate-limited) once the submission that used it has completed. The counters are diagnostics: a call
 // that finds no free slot is still clamped, without its counters.
+//
+// LEONIDA_CLAMP_BATCH=1 (default off) batches the passes of a run of indirect commands: the replay plans, while it
+// prepares a list, runs of clamped commands with nothing between them that may write indirect arguments (draws,
+// markers; vulkan_replay.h, plan_indirect_clamp_batches), and the first command of a run records every clamp of the
+// run at once (emit_batch): the counters filled, one barrier, one dispatch over a table of the calls' parameters, the
+// counters copied, one barrier - instead of a dispatch and three barriers per call. Each record is clamped by the
+// same code with the same parameters, so the records are identical; only the order in which the calls of one run
+// charge the list's work budget is no longer the list's order, which matters only once the budget runs out (and the
+// records of one call already race for it).
 #pragma once
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
@@ -87,6 +96,18 @@ inline std::uint32_t indirect_clamp_dispatch_limit(const VkPhysicalDeviceLimits&
     const std::uint32_t limit = limits.maxComputeWorkGroupCount[axis];
     return limit ? limit : indirect_clamp_max_group_dimension;
 }
+
+// Read once: LEONIDA_CLAMP_BATCH=1 batches the clamp passes of a run of indirect commands (emit_batch). Default off.
+inline bool indirect_clamp_batch_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("LEONIDA_CLAMP_BATCH");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+}
+
+// The most calls one batched clamp dispatch covers: its table (96 bytes a call) fits one vkCmdUpdateBuffer.
+inline constexpr std::uint32_t indirect_clamp_max_batch_jobs = 512;
 
 // The largest scratch allocation accepted for one ExecuteIndirect call.
 inline constexpr std::uint64_t indirect_clamp_max_scratch_bytes = std::uint64_t(64) << 20;
@@ -184,6 +205,15 @@ struct ClampedIndirect {
     std::uint32_t max_records = 0;
 };
 
+// The table of one batched clamp dispatch (emit_batch): device-local scratch for `jobs` entries, claimed while the
+// list is prepared, written by the batch's own vkCmdUpdateBuffer.
+struct ClampBatchTable {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceAddress address = 0;
+    std::uint32_t jobs = 0;
+};
+
 // One device's clamp: the pass's pipeline (made on the first call), the per-submission record pool, and the counter
 // slots. Single-threaded per list, as the replay's preparation is: the caller holds the context's tracker lock for
 // prepare and emit, and the batch destructor only touches the slot bookkeeping under `mutex_`.
@@ -277,6 +307,9 @@ public:
             return true;
         }
 
+        // Scratch for the table of a batched clamp of `jobs` calls (LEONIDA_CLAMP_BATCH=1).
+        bool prepare_table(std::uint32_t jobs, ClampBatchTable& out) { return owner_.prepare_table(jobs, out); }
+
         std::size_t calls() const { return slots_.size(); }
 
     private:
@@ -289,6 +322,27 @@ public:
     // Records one clamp pass: its counters filled, the dispatch, and the counters copied back to their slot. Emitted
     // before the indirect command that reads `job`, and before any rendering scope that command runs in.
     void emit(VkCommandBuffer cb, const ClampedIndirect& job);
+
+    // Records the passes of `count` prepared calls at once (LEONIDA_CLAMP_BATCH=1): each call's counters filled, one
+    // barrier, one dispatch (more only past the device's group limit) over `table`, the counters copied back, one
+    // barrier. Emitted where the first of the calls would emit its own pass; the records it writes are those `emit`
+    // writes for each call. A call the table cannot hold (no table, past its size, a census call, a stride too wide
+    // for 32-bit indexing) sends the whole run back to a pass per call, in order.
+    void emit_batch(VkCommandBuffer cb, const ClampedIndirect* const* jobs, std::size_t count,
+                    const ClampBatchTable& table);
+
+    // What emit and emit_batch recorded since the process started: passes, dispatches and barriers (diagnostics and
+    // the tests' measure of the batching).
+    struct Recorded {
+        std::uint64_t passes = 0;      // calls clamped
+        std::uint64_t batches = 0;     // emit_batch calls with a table
+        std::uint64_t dispatches = 0;  // vkCmdDispatch
+        std::uint64_t barriers = 0;    // vkCmdPipelineBarrier
+    };
+    Recorded recorded() const {
+        std::lock_guard lock(mutex_);
+        return recorded_;
+    }
 
     Counters counters() const {
         std::lock_guard lock(mutex_);
@@ -321,6 +375,11 @@ private:
                  std::uint32_t kind, std::uint32_t stride, std::uint32_t max_count, Slot slot, ClampedIndirect& out);
     void fallback(const char* reason);
     void note_uncounted();
+    bool prepare_table(std::uint32_t jobs, ClampBatchTable& out);
+    // The counter words a call's pass starts from, zeroed (and the list budget, by the call that owns it).
+    void fill_counters(VkCommandBuffer cb, const ClampedIndirect& job);
+    // Copies a call's counters to its host-visible slot; after a compute-to-transfer barrier.
+    static VkBufferCopy counters_copy(const ClampedIndirect& job);
 
     PFN_vkGetDeviceProcAddr get_;
     VkDevice device_;
@@ -338,6 +397,7 @@ private:
     std::uint64_t next_report_frame_ = 0;
     std::chrono::steady_clock::time_point next_mesh_report_{};
     std::chrono::steady_clock::time_point next_dispatch_report_{};
+    Recorded recorded_{};
 };
 
 namespace detail {
@@ -362,6 +422,48 @@ struct IndirectClampPush {
     std::uint32_t reserved;
 };
 static_assert(sizeof(IndirectClampPush) == 88);
+
+// One entry of a batched dispatch's table: the call's push block, then the first workgroup of its records in the
+// dispatch. indirect_clamp.comp's Job, 96 bytes in std430.
+struct IndirectClampJob {
+    IndirectClampPush push;
+    std::uint32_t first_group;
+    std::uint32_t pad;
+};
+static_assert(sizeof(IndirectClampJob) == 96);
+inline constexpr std::uint32_t indirect_clamp_table_mode = 1u << 31u;
+
+// The push block of one chunk of a call's pass, `records` records from record `first`.
+inline IndirectClampPush indirect_clamp_push(const ClampedIndirect& job, std::uint32_t first, std::uint32_t records,
+                                             const VkPhysicalDeviceLimits& limits) {
+    const std::uint32_t tags = job.kind <= indirect_clamp_draw_indexed ? (job.kind == indirect_clamp_draw ? 4u : 5u)
+                               : job.kind == indirect_clamp_mesh_compute ? 7u : 3u;
+    // Use local word offsets within each chunk. Only the count comparison needs the global record index.
+    return {job.arguments + VkDeviceAddress(first) * job.stride_words * 4,
+            job.count,
+            job.records_out + VkDeviceAddress(first) * tags * 4,
+            job.count_out,
+            job.stats,
+            job.list_budget,
+            job.kind,
+            job.stride_words,
+            records,
+            first,
+            job.max_records,
+            (job.kind == indirect_clamp_dispatch ? indirect_group_budget() << 1
+             : job.kind == indirect_clamp_mesh_compute ? std::min<std::uint32_t>(job.mesh_group_cap, 65535u) << 1
+                                                        : 0u) |
+                (job.counted ? 1u : 0u) | (job.census ? 1u << 17u : 0u),
+            indirect_clamp_dispatch_limit(limits, 0),
+            indirect_clamp_dispatch_limit(limits, 1),
+            indirect_clamp_dispatch_limit(limits, 2),
+            job.kind == indirect_clamp_draw_indexed ? job.index_bound : job.mesh_vertices_per_group};
+}
+
+// The most records of one call one push block may cover: 32-bit word indexing at the call's stride.
+inline std::uint32_t indirect_clamp_index_limit(const ClampedIndirect& job) {
+    return (UINT32_MAX - 4u) / std::max<std::uint32_t>(1u, job.stride_words);
+}
 
 inline constexpr VkBufferUsageFlags indirect_clamp_scratch_usage =
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
@@ -683,13 +785,21 @@ inline bool IndirectArgumentClamp::prepare(VkBuffer arguments, VkDeviceSize argu
     return true;
 }
 
-inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirect& job) {
-    const auto barrier = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
-    const auto bind = fn<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
-    const auto push = fn<PFN_vkCmdPushConstants>("vkCmdPushConstants");
-    const auto dispatch = fn<PFN_vkCmdDispatch>("vkCmdDispatch");
+inline bool IndirectArgumentClamp::prepare_table(std::uint32_t jobs, ClampBatchTable& out) {
+    out = {};
+    if (!jobs || jobs > indirect_clamp_max_batch_jobs || !get_(device_, "vkCmdUpdateBuffer") || !make_pipeline())
+        return false;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceAddress address = 0;
+    if (!scratch_.get(VkDeviceSize(jobs) * sizeof(detail::IndirectClampJob), buffer, offset, address)) return false;
+    out = {buffer, offset, address, jobs};
+    return true;
+}
+
+inline void IndirectArgumentClamp::fill_counters(VkCommandBuffer cb, const ClampedIndirect& job) {
     // The counters start at zero: the budget's compare-and-swap and the record counts accumulate into them. A
-    // transfer write, ordered to the compute stage by the barrier below, like the arguments' own writes.
+    // transfer write, ordered to the compute stage by the barrier that follows, like the arguments' own writes.
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset, job.list_budget == job.stats + 16 ? 20 : 16, 0);
     // Words 8-15: the mesh and dispatch counters.
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset + 32, 32, 0);
@@ -700,43 +810,37 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
         for (auto& area : areas_)
             if (area.buffer == job.stats_buffer && job.stats_buffer) area.rows[job.stats_offset / HostArea::slot_bytes] = job.census;
     }
+}
+
+inline VkBufferCopy IndirectArgumentClamp::counters_copy(const ClampedIndirect& job) {
+    return {job.stats_scratch_offset, job.stats_offset,
+            (job.census ? census::clamp_first_word + census::clamp_words : 16u) * sizeof(std::uint32_t)};
+}
+
+inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirect& job) {
+    const auto barrier = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    const auto bind = fn<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+    const auto push = fn<PFN_vkCmdPushConstants>("vkCmdPushConstants");
+    const auto dispatch = fn<PFN_vkCmdDispatch>("vkCmdDispatch");
+    std::uint64_t dispatches = 0, barriers = 0;
+    fill_counters(cb, job);
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;  // every earlier write: the compute that wrote these arguments
     before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, nullptr, 0,
             nullptr);
+    ++barriers;
     bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     const VkDeviceSize dispatch_limit = VkDeviceSize(limits_.maxComputeWorkGroupCount[0]) * 64;
     // Bound per-dispatch indexing to 32 bits, even when the D3D12 stride is very large.
-    const std::uint32_t index_limit = (UINT32_MAX - 4u) / std::max<std::uint32_t>(1u, job.stride_words);
+    const std::uint32_t index_limit = detail::indirect_clamp_index_limit(job);
     const VkDeviceSize chunk_limit = std::max<VkDeviceSize>(1, std::min(dispatch_limit, VkDeviceSize(index_limit)));
-    const std::uint32_t tags = job.kind <= indirect_clamp_draw_indexed ? (job.kind == indirect_clamp_draw ? 4u : 5u)
-                               : job.kind == indirect_clamp_mesh_compute ? 7u : 3u;
     for (VkDeviceSize first = 0; first < job.max_records;) {
         const std::uint32_t records = std::uint32_t(std::min<VkDeviceSize>(chunk_limit, job.max_records - first));
-        // Use local word offsets within each chunk. Only the count comparison needs the global record index.
-        const detail::IndirectClampPush constants{job.arguments + first * job.stride_words * 4,
-                                                  job.count,
-                                                  job.records_out + first * tags * 4,
-                                                  job.count_out,
-                                                  job.stats,
-                                                  job.list_budget,
-                                                  job.kind,
-                                                  job.stride_words,
-                                                  records,
-                                                  std::uint32_t(first),
-                                                  job.max_records,
-                                                  (job.kind == indirect_clamp_dispatch ? indirect_group_budget() << 1
-                                                   : job.kind == indirect_clamp_mesh_compute
-                                                       ? std::min<std::uint32_t>(job.mesh_group_cap, 65535u) << 1 : 0u) |
-                                                      (job.counted ? 1u : 0u) | (job.census ? 1u << 17u : 0u),
-                                                  indirect_clamp_dispatch_limit(limits_, 0),
-                                                  indirect_clamp_dispatch_limit(limits_, 1),
-                                                  indirect_clamp_dispatch_limit(limits_, 2),
-                                                  job.kind == indirect_clamp_draw_indexed ? job.index_bound
-                                                                                          : job.mesh_vertices_per_group};
+        const detail::IndirectClampPush constants = detail::indirect_clamp_push(job, std::uint32_t(first), records, limits_);
         push(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
         dispatch(cb, (records - 1u) / 64u + 1u, 1, 1);
+        ++dispatches;
         first += records;
     }
     if (job.stats_buffer) {  // none for a call clamped without a counter slot
@@ -745,8 +849,8 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
         after_copy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after_copy, 0, nullptr,
                 0, nullptr);
-        VkBufferCopy copy{job.stats_scratch_offset, job.stats_offset,
-                          (job.census ? census::clamp_first_word + census::clamp_words : 16u) * sizeof(std::uint32_t)};
+        ++barriers;
+        const VkBufferCopy copy = counters_copy(job);
         fn<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(cb, job.buffer, job.stats_buffer, 1, &copy);
     }
     // The indirect command reads the records, and nothing else may read them while it does.
@@ -755,5 +859,119 @@ inline void IndirectArgumentClamp::emit(VkCommandBuffer cb, const ClampedIndirec
     done.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done, 0, nullptr, 0,
             nullptr);
+    ++barriers;
+    std::lock_guard lock(mutex_);
+    ++recorded_.passes;
+    recorded_.dispatches += dispatches;
+    recorded_.barriers += barriers;
+}
+
+inline void IndirectArgumentClamp::emit_batch(VkCommandBuffer cb, const ClampedIndirect* const* jobs,
+                                              std::size_t count, const ClampBatchTable& table) {
+    const auto update = fn<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
+    // The calls the table holds, in order, each with the first workgroup of its records; the others run alone.
+    std::vector<detail::IndirectClampJob> entries;
+    std::vector<const ClampedIndirect*> batched, alone;
+    entries.reserve(std::min<std::size_t>(count, table.jobs));
+    batched.reserve(entries.capacity());
+    std::uint64_t groups = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const ClampedIndirect& job = *jobs[i];
+        const std::uint64_t job_groups = (std::uint64_t(job.max_records) + 63) / 64;
+        if (!table.buffer || !update || entries.size() >= table.jobs || job.census || !job.max_records ||
+            job.max_records > detail::indirect_clamp_index_limit(job) || groups + job_groups > UINT32_MAX) {
+            alone.push_back(&job);
+            continue;
+        }
+        detail::IndirectClampJob entry{};
+        entry.push = detail::indirect_clamp_push(job, 0, job.max_records, limits_);
+        entry.first_group = std::uint32_t(groups);
+        entries.push_back(entry);
+        batched.push_back(&job);
+        groups += job_groups;
+    }
+    // A call the table cannot hold (rare: a census call, a huge stride, a run past the table) sends the whole run
+    // back to a pass per call, in the list's order, so the list's first call still zeroes the work budget before any
+    // other charges it. A single call needs no table either.
+    if (!alone.empty() || entries.size() < 2) {
+        for (std::size_t i = 0; i < count; ++i) emit(cb, *jobs[i]);
+        return;
+    }
+    const auto barrier = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    const auto bind = fn<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+    const auto push = fn<PFN_vkCmdPushConstants>("vkCmdPushConstants");
+    const auto dispatch = fn<PFN_vkCmdDispatch>("vkCmdDispatch");
+    std::uint64_t dispatches = 0, barriers = 0;
+    for (const ClampedIndirect* job : batched) fill_counters(cb, *job);
+    // The table, written in place by the command buffer (at most 64 KiB per vkCmdUpdateBuffer).
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(entries.data());
+    const VkDeviceSize table_bytes = VkDeviceSize(entries.size()) * sizeof(detail::IndirectClampJob);
+    for (VkDeviceSize at = 0; at < table_bytes;) {
+        const VkDeviceSize part = std::min<VkDeviceSize>(table_bytes - at, 65536);
+        update(cb, table.buffer, table.offset + at, part, bytes + at);
+        at += part;
+    }
+    // One barrier for the run: every earlier write (the arguments, the fills, the table) before the pass reads them.
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, nullptr, 0,
+            nullptr);
+    ++barriers;
+    bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    const std::uint64_t group_limit = std::max<std::uint32_t>(1u, limits_.maxComputeWorkGroupCount[0]);
+    for (std::uint64_t first = 0; first < groups;) {
+        const std::uint32_t run = std::uint32_t(std::min(group_limit, groups - first));
+        detail::IndirectClampPush constants{};
+        constants.arguments = table.address;
+        constants.records = std::uint32_t(entries.size());
+        constants.first_record = std::uint32_t(first);
+        constants.flags = detail::indirect_clamp_table_mode;
+        push(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+        dispatch(cb, run, 1, 1);
+        ++dispatches;
+        first += run;
+    }
+    // The counters of the calls with a slot, copied back after one barrier; consecutive copies between the same two
+    // buffers share one vkCmdCopyBuffer.
+    std::vector<VkBufferCopy> regions;
+    VkBuffer source = VK_NULL_HANDLE, target = VK_NULL_HANDLE;
+    bool barrier_done = false;
+    const auto flush = [&] {
+        if (!regions.empty())
+            fn<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(cb, source, target, std::uint32_t(regions.size()), regions.data());
+        regions.clear();
+    };
+    for (const ClampedIndirect* job : batched) {
+        if (!job->stats_buffer) continue;
+        if (!barrier_done) {
+            VkMemoryBarrier after_copy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            after_copy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            after_copy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after_copy, 0,
+                    nullptr, 0, nullptr);
+            ++barriers;
+            barrier_done = true;
+        }
+        if (job->buffer != source || job->stats_buffer != target) {
+            flush();
+            source = job->buffer;
+            target = job->stats_buffer;
+        }
+        regions.push_back(counters_copy(*job));
+    }
+    flush();
+    // The indirect commands of the run read the records, and nothing else may read them while they do.
+    VkMemoryBarrier done{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    done.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    done.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &done, 0, nullptr, 0,
+            nullptr);
+    ++barriers;
+    std::lock_guard lock(mutex_);
+    recorded_.passes += batched.size();
+    ++recorded_.batches;
+    recorded_.dispatches += dispatches;
+    recorded_.barriers += barriers;
 }
 }  // namespace leonida

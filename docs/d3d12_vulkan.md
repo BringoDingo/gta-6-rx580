@@ -4815,7 +4815,19 @@ Not implemented yet:
   memory barrier with a transfer access are not allowed inside a dynamic-rendering scope. The records are
   bit-identical to the application's when they are within the limits, the argument and count buffers are left
   untouched, and the scratch comes from a per-submission pool (`vulkan_scratch.h`) that a list with many indirect
-  calls reuses. `LEONIDA_INDIRECT_CLAMP=0` reads the application's buffer again, as before. The pass's counters
+  calls reuses. `LEONIDA_INDIRECT_CLAMP=0` reads the application's buffer again, as before.
+  `LEONIDA_CLAMP_BATCH=1` (default off) batches the passes: while a list is prepared, runs of clamped commands with
+  nothing between them but draws, indirect draws, markers and sample patterns (a barrier, dispatch, copy, clear,
+  query or predicate ends a run; an indirect dispatch ends it after its own clamp) are planned
+  (`plan_indirect_clamp_batches`, `vulkan_replay.h`), and the first command of a run records every clamp of it
+  (`IndirectArgumentClamp::emit_batch`): the counters filled, the calls' parameters written to a table with
+  `vkCmdUpdateBuffer`, one barrier, one dispatch whose workgroups find their call by a binary search over the table
+  (the shader's table mode), the counters copied back, one barrier - instead of a dispatch and three barriers per
+  call (up to 512 calls a batch). The records are clamped by the same code with the same parameters; only the order
+  in which a run's calls charge the list's work budget is no longer the list's, which shows only once the budget
+  runs out. It is off under the geometry census. Covered by `indirect_clamp_test` (200 calls of every kind,
+  byte-identical records, count words and counters; 1 dispatch and 3 barriers instead of 200 and 600) and
+  `replay_dropped_indirect_clamp_test` (the run planning). The pass's counters
   (records checked, records clamped, counts clamped, records past the budget) are copied to one host-visible slot
   per call, read once the submission completes, logged in full at the first use and then rate-limited. Covered by
   `indirect_clamp_test` (every kind and the counted variants,

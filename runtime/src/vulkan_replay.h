@@ -1382,6 +1382,12 @@ struct ReplayFunctions {
     std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t, std::uint32_t,
                        ClampedIndirect&)> prepare_indirect_clamp;
     std::function<void(VkCommandBuffer, const ClampedIndirect&)> emit_indirect_clamp;
+    // LEONIDA_CLAMP_BATCH=1: `prepare_indirect_clamp_batch` claims the table of one batched clamp of that many calls,
+    // `emit_indirect_clamp_batch` records the passes of a run of calls at once (IndirectArgumentClamp::emit_batch).
+    // Unset: every call records its own pass.
+    std::function<bool(std::uint32_t, ClampBatchTable&)> prepare_indirect_clamp_batch;
+    std::function<void(VkCommandBuffer, const ClampedIndirect* const*, std::size_t, const ClampBatchTable&)>
+        emit_indirect_clamp_batch;
     bool external_graphics_scope = false;  // Caller supplies the rendering scope, pipeline and bindings for legacy draws.
     bool require_indirect_clamp = false;  // an enabled device refuses an indirect if scratch preparation fails
     // Optional VK_KHR_acceleration_structure: BuildRaytracingAccelerationStructure.
@@ -1488,6 +1494,11 @@ struct Prepared {
     std::vector<PredicatedCopyDispatch> predicated_copy;
     CountedDispatch counted_dispatch;
     ClampedIndirect indirect_clamp;  // an indirect command's clamped arguments it reads, or null
+    // LEONIDA_CLAMP_BATCH=1 (plan_indirect_clamp_batches): the run whose clamps this command records at once
+    // (PreparedList::clamp_batches), or no_clamp_batch; and whether a command before it already recorded its clamp.
+    static constexpr std::uint32_t no_clamp_batch = UINT32_MAX;
+    std::uint32_t clamp_batch = no_clamp_batch;
+    bool clamp_batched = false;
     ClampedIndirect census_clamp;    // LOCAL DIAGNOSTIC: a dropped draw's lists, read for the census only
     ResourceBinding binding;
     VkImageSubresourceRange range{};  // the barrier range, or the cleared view (cleared aspects only)
@@ -3350,7 +3361,89 @@ public:
     bool wrote_readback = false;
     VkPipelineStageFlags2 readback_src_stages = 0;
     std::vector<detail::PreparedKhrPostbuild> khr_postbuilds;
+    // LEONIDA_CLAMP_BATCH=1: runs of indirect commands whose clamp passes the first of them records at once.
+    struct ClampBatch {
+        ClampBatchTable table;
+        std::vector<std::uint32_t> commands;  // in list order; the first records the batch
+    };
+    std::vector<ClampBatch> clamp_batches;
 };
+
+namespace detail {
+
+// Whether the replay records command `i`'s clamp pass (p.indirect_clamp) when it reaches it: the conditions under
+// which the emit loop calls emit_indirect_clamp for an ExecuteIndirect or a stateful indirect draw.
+inline bool emits_indirect_clamp(const Command& command, const Prepared& p, const PreparedList& out,
+                                 const ReplayFunctions& vk) {
+    if (p.indirect_clamp.buffer == VK_NULL_HANDLE) return false;
+    if (const auto* ind = std::get_if<ExecuteIndirect>(&command))
+        return ind->kind == IndirectKind::dispatch || vk.external_graphics_scope;
+    if (draw_command(command).state) return p.draw < out.draw_count && !out.draws[p.draw].skipped;
+    return false;
+}
+
+// Whether a clamp pass may move from after command `command` to before it: the command writes nothing a later clamp
+// reads. A draw (its shaders write render targets; D3D12 wants a barrier between a UAV write and an indirect read of
+// the same memory, and a barrier ends the run), an indirect draw, a marker or a sample pattern. Anything else -
+// barriers, dispatches, copies, clears, queries, predication, label writes - ends the run.
+inline bool clamp_may_pass(const Command& command) {
+    if (draw_command(command).state) return true;
+    if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) return ind->kind != IndirectKind::dispatch;
+    return std::holds_alternative<DebugMarker>(command) || std::holds_alternative<SamplePositions>(command);
+}
+
+// LEONIDA_CLAMP_BATCH=1: groups the clamp passes of runs of indirect commands, so that the first command of a run
+// records them all with one dispatch and one barrier on each side (IndirectArgumentClamp::emit_batch) instead of a
+// dispatch and three barriers each. A run starts at a command that records a clamp and goes on over the commands a
+// clamp may pass (clamp_may_pass), taking the clamp of every command it reaches that records one, up to
+// indirect_clamp_max_batch_jobs; the command that ends it may still be in it (its clamp runs before it either way).
+// Off with the geometry census, whose clamps take their row when they are recorded. A run whose table cannot be had
+// keeps a pass per call.
+inline void plan_indirect_clamp_batches(std::span<const Command> commands, PreparedList& out,
+                                        const ReplayFunctions& vk) {
+    out.clamp_batches.clear();
+    if (!indirect_clamp_batch_enabled() || census::enabled() || !vk.prepare_indirect_clamp_batch ||
+        !vk.emit_indirect_clamp_batch)
+        return;
+    std::vector<std::uint32_t> run;
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        if (!emits_indirect_clamp(commands[i], out.commands[i], out, vk)) continue;
+        run.assign(1, std::uint32_t(i));
+        std::size_t j = i;
+        while (clamp_may_pass(commands[j]) && j + 1 < commands.size() && run.size() < indirect_clamp_max_batch_jobs) {
+            ++j;
+            if (emits_indirect_clamp(commands[j], out.commands[j], out, vk)) run.push_back(std::uint32_t(j));
+        }
+        i = run.back();
+        if (run.size() < 2) continue;
+        PreparedList::ClampBatch batch;
+        if (!vk.prepare_indirect_clamp_batch(std::uint32_t(run.size()), batch.table)) continue;
+        batch.commands = run;
+        out.commands[run.front()].clamp_batch = std::uint32_t(out.clamp_batches.size());
+        for (std::size_t k = 1; k < run.size(); ++k) out.commands[run[k]].clamp_batched = true;
+        out.clamp_batches.push_back(std::move(batch));
+    }
+}
+
+// Records command `p`'s clamp pass: alone, as the head of its batch (every clamp of the run), or not at all when its
+// batch's head already did.
+inline void emit_command_clamp(const PreparedList& prepared, const Prepared& p, const ClampedIndirect& job,
+                               VkCommandBuffer command_buffer, const ReplayFunctions& vk) {
+    if (p.clamp_batched) return;
+    if (p.clamp_batch == Prepared::no_clamp_batch) {
+        vk.emit_indirect_clamp(command_buffer, job);
+        return;
+    }
+    const PreparedList::ClampBatch& batch = prepared.clamp_batches[p.clamp_batch];
+    std::vector<const ClampedIndirect*> jobs;
+    jobs.reserve(batch.commands.size());
+    jobs.push_back(&job);
+    for (std::size_t k = 1; k < batch.commands.size(); ++k)
+        jobs.push_back(&prepared.commands[batch.commands[k]].indirect_clamp);
+    vk.emit_indirect_clamp_batch(command_buffer, jobs.data(), jobs.size(), batch.table);
+}
+
+}  // namespace detail
 
 // Checks the outcomes of a compiled PipelineCompiles batch against `result` (the first prepare() failure, if any).
 // Every use in `compiles` comes from a command before the one that failed, so a pipeline that cannot be built counts
@@ -3698,6 +3791,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     const auto commands = list.commands();
     out.list = &list;
     out.commands.assign(commands.size(), {});
+    out.clamp_batches.clear();
     out.draw_count = 0;
     out.depth_uav_copies.clear();
     out.queries.clear();
@@ -4672,6 +4766,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         }
     }
     if (ordinary_active || binary_active) return ReplayResult::invalid_query;
+    detail::plan_indirect_clamp_batches(commands, out, vk);
     out.statistics_overlaps = statistics_overlaps;
     if (statistics_overlaps) {
         const auto result = plan_overlapping_statistics_segments(out);
@@ -5682,12 +5777,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             if (clamped) {
                 end_statistics();
-                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
-                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
-                ClampedIndirect job = p.indirect_clamp;
-                job.census = row;
-                vk.emit_indirect_clamp(command_buffer, job);
-                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                if (!p.clamp_batched) {  // LEONIDA_CLAMP_BATCH=1: a batched clamp was recorded by its run's first command
+                    if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                    if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
+                    ClampedIndirect job = p.indirect_clamp;
+                    job.census = row;
+                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk);
+                    if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                }
                 begin_statistics();
             }
             // What the indirect command reads: the clamped scratch, the application's own buffer, or for a counted
@@ -5951,12 +6048,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             // dispatch, so a pipeline-statistics query must not count it, and it runs even under a false predicate.
             if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
                 end_statistics();
-                if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
-                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
-                ClampedIndirect job = p.indirect_clamp;
-                job.census = row;
-                vk.emit_indirect_clamp(command_buffer, job);
-                if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                if (!p.clamp_batched) {  // LEONIDA_CLAMP_BATCH=1: a batched clamp was recorded by its run's first command
+                    if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
+                    if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
+                    ClampedIndirect job = p.indirect_clamp;
+                    job.census = row;
+                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk);
+                    if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
+                }
                 begin_statistics();
             }
             if constexpr (Checkpoints)

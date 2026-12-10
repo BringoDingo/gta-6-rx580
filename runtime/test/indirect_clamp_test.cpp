@@ -11,6 +11,9 @@
 //     indirect dispatch of 70 000 x 1 x 1 groups (and of 65 535 in x or y, the old limit) through the clamped scratch
 //     runs every group exactly once (cs_group_marker.comp marks each one). The idea is from codec-d/cool_fox
 //     docs/findings.md ("blocky patches: indirect dispatches cut at 65,535 groups"); no code of theirs is used.
+//   - LEONIDA_CLAMP_BATCH's emit_batch: a run of a few hundred calls of every kind, clamped once with a pass per call
+//     and once with one batched dispatch, gives byte-identical records, count words and counters, with one dispatch
+//     and three barriers in place of a dispatch and three barriers per call.
 //
 // A record that asks for billions of groups or vertices would run until the host resets the driver, so this test is
 // about the values the pass writes, never about running such a dispatch here: every case ends in a copy of the
@@ -625,6 +628,185 @@ int main() {
             const auto again = book.totals(dispatch);
             CHECK(again.lists == 2 && again.records == 4 && again.work == 16);
         }
+    }
+
+    // 9. LEONIDA_CLAMP_BATCH: a run of calls of every kind (counted or not, in-range and garbage records, 1 to 130
+    //    records, strides wider than the record), sharing the first call's list budget as a command list's do, clamped
+    //    with a pass per call (emit) and with one batched pass (emit_batch). The records, the count words and the
+    //    counters come back byte-identical; the batch records one dispatch and three barriers instead of one dispatch
+    //    and three barriers per call. The work stays under the list budget, where the order of the charges is moot.
+    {
+        constexpr std::uint32_t calls = 200;
+        const VkDeviceSize source_bytes = VkDeviceSize(4) << 20, out_bytes = VkDeviceSize(4) << 20;
+        void* source_map = nullptr;
+        void* out_map = nullptr;
+        const VkBuffer source = device.buffer(source_bytes, usage, &source_map);
+        const VkBuffer out_buffer = device.buffer(out_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out_map);
+        CHECK(source && source_map && out_buffer && out_map);
+        struct Call {
+            std::uint32_t kind, stride, records;
+            VkDeviceSize argument_offset, count_offset;
+            bool counted;
+            std::uint32_t index_bound, mesh_vertices, mesh_cap;
+        };
+        std::vector<Call> plan;
+        std::uint32_t seed = 0x2545F491u;
+        const auto next = [&] {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            return seed;
+        };
+        auto* words = static_cast<std::uint32_t*>(source_map);
+        std::memset(source_map, 0, size_t(source_bytes));
+        VkDeviceSize at = 0;
+        for (std::uint32_t c = 0; c < calls && source_map; ++c) {
+            Call call{};
+            call.kind = c % 5;  // draw, draw indexed, dispatch, mesh, mesh as compute
+            const std::uint32_t source_words = call.kind <= leonida::indirect_clamp_draw_indexed
+                                                   ? leonida::indirect_clamp_record_size(call.kind) / 4 : 3u;
+            call.stride = (source_words + next() % 3) * 4;
+            call.records = 1 + next() % 130;
+            call.counted = (next() & 3) == 0;
+            call.index_bound = call.kind == leonida::indirect_clamp_draw_indexed && (next() & 1) ? 300 : 0;
+            call.mesh_vertices = call.kind == leonida::indirect_clamp_mesh_compute ? 6 : 0;
+            call.mesh_cap = call.kind == leonida::indirect_clamp_mesh_compute ? 40 : 0;
+            call.argument_offset = at;
+            for (std::uint32_t r = 0; r < call.records; ++r) {
+                std::uint32_t* w = words + (at + VkDeviceSize(r) * call.stride) / 4;
+                const std::uint32_t pick = next() % 16;
+                for (std::uint32_t k = 0; k < call.stride / 4; ++k) w[k] = next();  // padding words: noise
+                if (pick == 0) {
+                    for (std::uint32_t k = 0; k < source_words; ++k) w[k] = 0xFFFFFFFFu;  // an unfilled record
+                } else if (call.kind <= leonida::indirect_clamp_draw_indexed) {
+                    w[0] = pick == 1 ? 0x01000000u + next() % 64 : next() % 400;  // vertices (or a garbage count)
+                    w[1] = next() % 6;                                          // instances
+                    w[2] = next() % 500;
+                    w[3] = next() % 64;
+                    if (source_words == 5) w[4] = next() % 64;
+                } else {
+                    // Groups, or garbage that runs empty and free: a mesh x of all ones, a dispatch past 2^20 groups
+                    // on any device's limits.
+                    const bool mesh = call.kind >= leonida::indirect_clamp_mesh;
+                    w[0] = pick == 1 ? (mesh ? 0xFFFFFFFFu : 0xFFFFFFF0u) : next() % 48;
+                    w[1] = pick == 1 && !mesh ? 0xFFFFFFF0u : 1 + next() % 3;
+                    w[2] = 1 + next() % 2;
+                }
+            }
+            at += VkDeviceSize(call.records) * call.stride;
+            if (call.counted) {
+                call.count_offset = at;
+                words[at / 4] = next() % (call.records + 20);  // sometimes past max_command_count
+                at += 4;
+            }
+            at = (at + 15) / 16 * 16;
+            plan.push_back(call);
+        }
+        CHECK(at <= source_bytes);
+
+        // Prepares every call in one batch (as one submission), records them with `batched` or not, and reads back
+        // each call's records and count word, one after the other, and what the calls added to the counters.
+        struct Result {
+            std::vector<std::uint32_t> words;
+            leonida::IndirectArgumentClamp::Counters counters{};
+            leonida::IndirectArgumentClamp::Recorded recorded{};
+        };
+        const auto clamp_all = [&](bool batched, Result& result) {
+            const auto counters_before = clamp.counters();
+            const auto recorded_before = clamp.recorded();
+            std::vector<VkBufferCopy> regions;
+            std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
+            VkDeviceSize out_at = 0;
+            {
+                auto batch = clamp.batch();
+                std::vector<leonida::ClampedIndirect> jobs(plan.size());
+                VkDeviceAddress budget = 0;
+                for (std::size_t c = 0; c < plan.size(); ++c) {
+                    const Call& call = plan[c];
+                    if (!batch->prepare(source, call.argument_offset, call.counted ? source : VK_NULL_HANDLE,
+                                        call.count_offset, call.kind, call.stride, call.records, jobs[c]))
+                        return false;
+                    jobs[c].share_list_budget(budget);
+                    jobs[c].index_bound = call.index_bound;
+                    jobs[c].mesh_vertices_per_group = call.mesh_vertices;
+                    jobs[c].mesh_group_cap = call.mesh_cap;
+                    const VkDeviceSize bytes = VkDeviceSize(call.records) * jobs[c].stride;
+                    copies.push_back({jobs[c].buffer, VkBufferCopy{jobs[c].offset, out_at, bytes}});
+                    out_at += bytes;
+                    if (call.counted) {
+                        copies.push_back({jobs[c].buffer, VkBufferCopy{jobs[c].count_offset, out_at, 4}});
+                        out_at += 4;
+                    }
+                }
+                if (out_at > out_bytes) return false;
+                leonida::ClampBatchTable table{};
+                if (batched && !batch->prepare_table(std::uint32_t(jobs.size()), table)) return false;
+                std::memset(out_map, 0xcd, size_t(out_at));
+                const bool ok = device.run([&](VkCommandBuffer cb) {
+                    if (batched) {
+                        std::vector<const leonida::ClampedIndirect*> list;
+                        for (const auto& job : jobs) list.push_back(&job);
+                        clamp.emit_batch(cb, list.data(), list.size(), table);
+                    } else {
+                        for (const auto& job : jobs) clamp.emit(cb, job);
+                    }
+                    for (const auto& [buffer, copy] : copies)
+                        device.fn<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(cb, buffer, out_buffer, 1, &copy);
+                    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    device.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host,
+                                                                               0, nullptr, 0, nullptr);
+                    return true;
+                });
+                if (!ok) return false;
+                const auto* read = static_cast<const std::uint32_t*>(out_map);
+                result.words.assign(read, read + out_at / 4);
+            }  // the batch is released: its counters are read, as a completed submission's are
+            const auto counters_after = clamp.counters();
+            const auto recorded_after = clamp.recorded();
+            result.counters.records_clamped = counters_after.records_clamped - counters_before.records_clamped;
+            result.counters.counts_clamped = counters_after.counts_clamped - counters_before.counts_clamped;
+            result.counters.over_budget = counters_after.over_budget - counters_before.over_budget;
+            result.counters.zeroed = counters_after.zeroed - counters_before.zeroed;
+            result.counters.mesh_records = counters_after.mesh_records - counters_before.mesh_records;
+            result.counters.dispatch_records = counters_after.dispatch_records - counters_before.dispatch_records;
+            result.counters.dispatch_cut = counters_after.dispatch_cut - counters_before.dispatch_cut;
+            result.recorded.passes = recorded_after.passes - recorded_before.passes;
+            result.recorded.batches = recorded_after.batches - recorded_before.batches;
+            result.recorded.dispatches = recorded_after.dispatches - recorded_before.dispatches;
+            result.recorded.barriers = recorded_after.barriers - recorded_before.barriers;
+            clamp.retire(VK_NULL_HANDLE, 0);
+            clamp.collect();
+            return true;
+        };
+        Result alone{}, together{};
+        CHECK(clamp_all(false, alone));
+        CHECK(clamp_all(true, together));
+        CHECK(!alone.words.empty() && alone.words == together.words);
+        CHECK(alone.counters.records_clamped == together.counters.records_clamped);
+        CHECK(alone.counters.counts_clamped == together.counters.counts_clamped);
+        CHECK(alone.counters.zeroed == together.counters.zeroed);
+        CHECK(alone.counters.mesh_records == together.counters.mesh_records);
+        CHECK(alone.counters.dispatch_records == together.counters.dispatch_records);
+        CHECK(alone.counters.dispatch_cut == together.counters.dispatch_cut);
+        // Under the budget: nothing is emptied for it, so the order of the charges cannot show.
+        CHECK(alone.counters.over_budget == 0 && together.counters.over_budget == 0);
+        // The case means something: records were clamped and counts bounded on both paths.
+        CHECK(alone.counters.records_clamped > 0 && alone.counters.counts_clamped > 0);
+        CHECK(alone.recorded.passes == calls && together.recorded.passes == calls);
+        CHECK(alone.recorded.dispatches == calls && alone.recorded.barriers == 3 * calls);
+        CHECK(together.recorded.batches == 1 && together.recorded.dispatches == 1 && together.recorded.barriers == 3);
+        std::printf("indirect_clamp_test: %u calls (%zu words read back): a pass per call %llu dispatch(es) and %llu "
+                    "barrier(s); batched %llu dispatch(es) and %llu barrier(s), identical output; %llu record(s) "
+                    "clamped, %llu count(s)\n",
+                    calls, alone.words.size(), static_cast<unsigned long long>(alone.recorded.dispatches),
+                    static_cast<unsigned long long>(alone.recorded.barriers),
+                    static_cast<unsigned long long>(together.recorded.dispatches),
+                    static_cast<unsigned long long>(together.recorded.barriers),
+                    static_cast<unsigned long long>(alone.counters.records_clamped),
+                    static_cast<unsigned long long>(alone.counters.counts_clamped));
     }
 
     // Every case above ran under validation when LEONIDA_VK_VALIDATION=1.
