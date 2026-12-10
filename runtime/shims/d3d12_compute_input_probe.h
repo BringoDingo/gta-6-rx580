@@ -28,15 +28,18 @@
 namespace rt::compute_probe {
 
 // Probe lines are built whole and written in one call: other threads log between the pieces of a line otherwise
-// (bis84: about a third of the texture lines were cut by another thread's line). A plain-data thread_local (AGENTS.md:
-// no thread_local with a destructor in gta6rt.exe); a line past the buffer is written in pieces.
+// (bis84: about a third of the texture lines were cut by another thread's line). Only a pointer is thread_local: the
+// exe's TLS must fit the loader's 16 KiB template (bis85's first try, with the buffer itself thread_local, did not
+// start), and AGENTS.md allows no thread_local with a destructor. Each probing thread's buffer is kept for good; a line
+// past it is written in pieces.
 struct LineBuffer {
     char data[16384];
     std::size_t used;
 };
 inline LineBuffer& line_buffer() {
-    thread_local LineBuffer buffer;
-    return buffer;
+    thread_local LineBuffer* buffer = nullptr;
+    if (!buffer) buffer = new LineBuffer{};
+    return *buffer;
 }
 inline void out(const char* format, ...) {
     auto& b = line_buffer();
