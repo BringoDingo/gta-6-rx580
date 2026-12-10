@@ -11,6 +11,7 @@
 // diagnostics, so LEONIDA_GPU_PROFILE turns those on (d3d12_vulkan_device.cpp). A pool is read back without waiting
 // when a later submission looks for a free one; a pool whose results are not yet in stays in flight.
 #include <vulkan/vulkan.h>
+#include "memory_figures.h"  // the card memory in use against the budget, with each report
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -219,6 +220,19 @@ private:
                      wall, busy_ns_[0] / 1e6, (unsigned long long)submissions_[0], 100.0 * busy_ns_[0] / 1e9 / wall,
                      busy_ns_[1] / 1e6, (unsigned long long)submissions_[1], 100.0 * busy_ns_[1] / 1e9 / wall,
                      (unsigned long long)pools_.size(), (unsigned long long)dropped_);
+        // Card memory against the budget the driver gives this process (VK_EXT_memory_budget), read now: over the
+        // budget, the OS moves allocations out of card memory, and work that reads them gets slower.
+        if (const VramBudget vram = memory_figures::latest_vram(); vram.available)
+            std::fprintf(stderr, "[rt] gpu profile memory: card %.2f of %.2f GB budget (%.0f%%, %s by %.2f GB); system "
+                                 "memory the GPU uses %.2f GB\n",
+                         memory_figures::gb(vram.local_usage), memory_figures::gb(vram.local_budget),
+                         vram.local_budget ? 100.0 * double(vram.local_usage) / double(vram.local_budget) : 0.0,
+                         vram.local_usage > vram.local_budget ? "over" : "under",
+                         memory_figures::gb(vram.local_usage > vram.local_budget ? vram.local_usage - vram.local_budget
+                                                                                 : vram.local_budget - vram.local_usage),
+                         memory_figures::gb(vram.shared_usage));
+        else
+            std::fprintf(stderr, "[rt] gpu profile memory: n/a (no VK_EXT_memory_budget)\n");
         for (int q = 0; q < 2; ++q)
             for (const auto& [kind, t] : by_kind[q])
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",
