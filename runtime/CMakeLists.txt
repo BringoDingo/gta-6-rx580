@@ -5194,6 +5194,13 @@ if(TARGET Vulkan::Headers)
       target_compile_options(console_heap_slot_records_test PRIVATE /W4 /permissive- /utf-8)
     endif()
     add_test(NAME console_heap_slot_records COMMAND console_heap_slot_records_test)
+    # Console heap V# answers kept across submissions, dropped by the changes that touch them
+    # (src/console_heap_answer_cache.h, LEONIDA_HEAP_ANSWERS_KEEP).
+    add_executable(console_heap_answer_cache_test test/console_heap_answer_cache_test.cpp)
+    if(WIN32 AND MSVC)
+      target_compile_options(console_heap_answer_cache_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME console_heap_answer_cache COMMAND console_heap_answer_cache_test)
     # A slot-133 shadow keeps a GPU write until the title's bytes under it change (src/shadow_keep.h).
     add_executable(shadow_keep_test test/shadow_keep_test.cpp)
     if(WIN32 AND MSVC)

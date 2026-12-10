@@ -76,6 +76,7 @@
 #include "../src/spirv_f16_halves.h"
 #include "../src/spirv_stores.h"
 #include "../src/title_va_alias.h"
+#include "../src/console_heap_answer_cache.h"
 #include "../src/console_heap_slot_records.h"
 #include "../src/title_window_plan.h"
 #include "../src/vulkan_present.h"
@@ -5116,6 +5117,22 @@ struct DeviceState {
                          if (!geometry.cap() || !geometry.lookup(arena.address + va, host, reach, nullptr, nullptr, &room))
                              return nullptr;
                          return reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(host));
+                     },
+                     // The mesh passes' descriptor tables lie in a console descriptor heap's GPU copy (shader VAs past
+                     // the arena). As gpu_words_now (d3d12_compute_input_probe.h): try the lock, since a lost device
+                     // may hold it.
+                     [this](std::uint64_t va, std::uint64_t bytes, std::vector<std::uint8_t>& out) {
+                         if (va < arena.size) return false;
+                         std::unique_lock lock(console_heap_mutex, std::try_to_lock);
+                         if (!lock.owns_lock()) return false;
+                         for (const auto& heap : console_heaps) {
+                             const std::uint64_t delta = va - heap->shader_va;
+                             if (heap->copy && delta <= heap->bytes && bytes <= heap->bytes - delta) {
+                                 out.assign(heap->copy + delta, heap->copy + delta + bytes);
+                                 return true;
+                             }
+                         }
+                         return false;
                      }});
                 std::fprintf(stderr, "[rt] meshprobe: %llu MiB at arena offset 0x%llx, every %.0f s\n",
                              static_cast<unsigned long long>(probe_bytes >> 20), static_cast<unsigned long long>(at),
@@ -5483,6 +5500,10 @@ struct DeviceState {
         std::size_t retry_at = 0;  // where retry_console_slots goes on
         // fix_vsharp's answers during one pass over the heap's slots (fix_heap_vsharp), cleared after it.
         std::unordered_map<VsharpWords, VsharpAnswer, VsharpWordsHash> answers;
+        // LEONIDA_HEAP_ANSWERS_KEEP=1: instead, the answers kept across submissions and dropped by the slot changes
+        // that touch them (src/console_heap_answer_cache.h). Made at the first refresh of a resource heap.
+        std::unique_ptr<leonida::ConsoleHeapAnswerCache<VsharpWords, VsharpAnswer, VsharpWordsHash>> kept;
+        std::uint64_t kept_hits = 0, kept_misses = 0, kept_dropped = 0, kept_resets = 0;  // at the last log line
         bool answering = false;
         // fix_console_slots' budget, for the current refresh, and the slots it nulled since the last log line
         std::chrono::steady_clock::time_point fix_start{};
@@ -5581,9 +5602,37 @@ struct DeviceState {
     // fix_vsharp, asked once for each distinct V# in a pass over a heap's slots (heap.answering). The title writes the
     // same words into thousands of slots, many of them data that reads as a V# into title memory with no copy, and
     // each such answer costs VirtualQuery calls: under Wine a third of the submitting thread's time in the world.
+    // LEONIDA_HEAP_ANSWERS_KEEP=1 (off by default): fix_heap_vsharp keeps its answers across submissions
+    // (ConsoleHeap::kept) instead of clearing them after every pass.
+    static bool heap_answers_keep() {
+        static const bool on = [] {
+            char text[8] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_HEAP_ANSWERS_KEEP", text, sizeof(text));
+            return n == 1 && text[0] == '1';
+        }();
+        return on;
+    }
+
     VsharpResult fix_heap_vsharp(ConsoleHeap& heap, std::uint32_t* w, VsharpPath path, VsharpRecord* record) {
         if (!heap.answering || (w[3] >> 30) || !w[2]) return fix_vsharp(w, path, record);
         const VsharpWords key{w[0] | std::uint64_t(w[1]) << 32, w[2] | std::uint64_t(w[3]) << 32};
+        if (heap.kept) {
+            if (const VsharpAnswer* kept = heap.kept->find(key)) {
+                std::memcpy(w, kept->words, sizeof(kept->words));
+                *record = kept->record;
+                ++heap.reused;
+                return kept->result;
+            }
+            VsharpResult result;
+            {
+                const walk_prof::Scope timed(walk_prof::vsharp);
+                result = fix_vsharp(w, path, record);
+            }
+            // Kept with the record a slot holding these words gets, so the same changes drop it (fix_console_slot).
+            heap.kept->keep(key, VsharpAnswer{{w[0], w[1], w[2]}, result, *record}, record->state, record->base,
+                            record->span, record->target);
+            return result;
+        }
         if (const auto it = heap.answers.find(key); it != heap.answers.end()) {
             std::memcpy(w, it->second.words, sizeof(it->second.words));
             *record = it->second.record;
@@ -5834,6 +5883,12 @@ struct DeviceState {
         heap.fix_count = 0;
         heap.answering = true;
         const walk_prof::Scope fix_timed(walk_prof::heap_fix);
+        // Kept answers the changes since the last submission touch go before the pass looks anything up; the pass
+        // sees the address space after those changes, as apply_slot_changes below assumes.
+        if (heap.resource_heap && heap_answers_keep()) {
+            if (!heap.kept) heap.kept = std::make_unique<std::remove_reference_t<decltype(*heap.kept)>>();
+            else if (changes) heap.kept->drop(changes->data(), changes->size());
+        }
         {
             const walk_prof::Scope loop_timed(walk_prof::slots_loop);
             heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) { fix_console_slots(heap, offset, bytes); });
@@ -5939,6 +5994,23 @@ struct DeviceState {
                              static_cast<unsigned long long>(heap->console_va), double(heap->record_changes) / count,
                              double(heap->record_looked) / count, double(heap->record_refixed) / count,
                              heap->record_ms / count, heap->records.recorded());
+                if (heap->kept) {
+                    const auto& kept = *heap->kept;
+                    const std::uint64_t hits = kept.hits() - heap->kept_hits, misses = kept.misses() - heap->kept_misses;
+                    std::fprintf(stderr,
+                                 "[rt] d3d12: console descriptor heap 0x%llx kept V# answers (LEONIDA_HEAP_ANSWERS_KEEP) "
+                                 "per submission: %.1f hits, %.1f resolved (%.1f%% hits), %.1f dropped by changes; %zu "
+                                 "kept of %zu, %llu times started again\n",
+                                 static_cast<unsigned long long>(heap->console_va), double(hits) / count,
+                                 double(misses) / count,
+                                 hits + misses ? 100.0 * double(hits) / double(hits + misses) : 0.0,
+                                 double(kept.dropped() - heap->kept_dropped) / count, kept.size(), kept.capacity(),
+                                 static_cast<unsigned long long>(kept.resets()));
+                    heap->kept_hits = kept.hits();
+                    heap->kept_misses = kept.misses();
+                    heap->kept_dropped = kept.dropped();
+                    heap->kept_resets = kept.resets();
+                }
                 for (auto& n : heap->changed) n = 0;
                 heap->vsharp_halves = heap->vsharp_repeats = 0;
                 heap->record_changes = heap->record_looked = heap->record_refixed = 0;
