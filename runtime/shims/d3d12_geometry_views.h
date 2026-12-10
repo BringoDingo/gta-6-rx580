@@ -200,6 +200,21 @@ class GeometryViews {
     bool retry_{};
 
 public:
+    // LEONIDA_GEOMETRY_STALE_CHECK for this instance alone (tests): every `seconds` (0: off), `tiles` a check.
+    void set_stale_check(double seconds, std::size_t tiles) {
+        std::lock_guard lock(mutex_);
+        stale_seconds_ = seconds;
+        stale_budget_ = tiles;
+    }
+    // What the stale checks found, summed: tiles that changed unseen, those copied again since, tiles whose copies
+    // differed from title memory when it was readable again, and checks made.
+    struct StaleCounts {
+        std::uint64_t checks, stale, caught_up, recommit_differ;
+    };
+    StaleCounts stale_counts() const {
+        std::lock_guard lock(mutex_);
+        return {stale_checks_, stale_open_, stale_caught_, stale_recommit_differ_};
+    }
     // What the checks of LEONIDA_GEOMETRY_PAGES_CHECK found, summed.
     struct PageCheck {
         std::uint64_t checks, parts, gpu_parts, gpu_bytes, unseen_parts, unseen_bytes, main_parts, main_differ;
@@ -359,6 +374,9 @@ private:
         }();
         return value;
     }
+    // This instance's setting: stale_setting() unless a test sets its own (set_stale_check).
+    double stale_seconds_ = stale_setting().seconds;
+    std::size_t stale_budget_ = stale_setting().tiles;
     double stale_clock() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - stale_start_).count();
     }
@@ -374,7 +392,7 @@ private:
     }
     // A written tile was copied again by refresh (the switch on): a stale record of it is closed.
     void stale_copied(Address va, std::uint64_t version) {
-        if (stale_setting().seconds <= 0) return;
+        if (stale_seconds_ <= 0) return;
         auto& st = stale_[va];
         const double t = stale_clock();
         if (st.open) {
@@ -393,10 +411,9 @@ private:
     }
     template<class Copy>
     void check_stale(Copy& copy) {  // mutex_ held
-        const auto& setting = stale_setting();
-        if (setting.seconds <= 0) return;
+        if (stale_seconds_ <= 0) return;
         const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - stale_checked_).count() < setting.seconds) return;
+        if (std::chrono::duration<double>(now - stale_checked_).count() < stale_seconds_) return;
         stale_checked_ = now;
         ++stale_checks_;
         const double t = stale_clock();
@@ -404,7 +421,7 @@ private:
         std::size_t looked = 0, hashed = 0, unreadable = 0, found = 0, pages = 0;
         std::size_t not_committed = 0, interrupted = 0, written_during = 0, recommitted = 0, recommit_differ = 0;
         auto it = tiles_.lower_bound(stale_cursor_);
-        for (std::size_t n = 0; n < setting.tiles && n < tiles_.size(); ++n) {
+        for (std::size_t n = 0; n < stale_budget_ && n < tiles_.size(); ++n) {
             if (it == tiles_.end()) it = tiles_.begin();
             const Address va = it->first;
             const Tile& tile = it->second;

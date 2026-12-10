@@ -33,6 +33,10 @@
 //      shifted page stores at 4-byte aligned addresses, through writes, retirement and across page ends.
 //  22. with LEONIDA_GEOMETRY_PAGES_CHECK on, a write into a shifted slot and title memory changed without the write
 //      watch seeing it are counted, and told apart.
+//  23. the stale check (LEONIDA_GEOMETRY_STALE_CHECK, set on one instance): nothing changed reports nothing; title
+//      memory changed without the watch seeing it is reported stale while the copy keeps the old bytes, and caught up
+//      once a seen write copies the tile again; a tile unreadable for a while that is readable again with other bytes
+//      has its copy reported different, and one readable again unchanged does not.
 #include <windows.h>
 
 #include <algorithm>
@@ -193,6 +197,24 @@ rt::d3d12::GeometryCopy copy(std::uint8_t* to, const std::uint8_t* from, std::si
     g_copies.push_back(size);
     std::memcpy(to, from, size);
     return rt::d3d12::GeometryCopy::copied;
+}
+
+// For the stale check: copies like copy() without counting, and reports [g_unreadable_from, g_unreadable_to) unreadable,
+// as the device's copy does for title memory that is not committed.
+std::uintptr_t g_unreadable_from = 0, g_unreadable_to = 0;
+rt::d3d12::GeometryCopy copy_stale(std::uint8_t* to, const std::uint8_t* from, std::size_t size) {
+    const auto a = reinterpret_cast<std::uintptr_t>(from);
+    if (a < g_unreadable_to && a + size > g_unreadable_from) return rt::d3d12::GeometryCopy::unreadable;
+    std::memcpy(to, from, size);
+    return rt::d3d12::GeometryCopy::copied;
+}
+
+// The title changes a byte the watch is not told about (its page is opened and closed again around the write).
+void unseen_write(std::uint8_t* at, std::uint8_t value) {
+    DWORD old = 0, ignored = 0;
+    VirtualProtect(at, 1, PAGE_READWRITE, &old);
+    *at = value;
+    VirtualProtect(at, 1, old, &ignored);
 }
 
 // The title writes into a watched tile: reopened (as the write-fault handler does), then written.
@@ -1216,6 +1238,56 @@ int main() {
             v.release(dev);
         }
         VirtualFree(page, 0, MEM_RELEASE);
+    }
+
+    // 23. The stale check.
+    {
+        auto* mem = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kTile, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!mem) return 1;
+        for (std::size_t i = 0; i < 4 * kTile; ++i) mem[i] = std::uint8_t(i * 13 + 1);
+        const auto at = reinterpret_cast<std::uintptr_t>(mem);
+        FakeDevice dev;
+        const auto owner = std::make_unique<rt::d3d12::GeometryViews>();
+        auto& v = *owner;
+        v.set_stale_check(1e-9, 1000);  // every refresh, every tile
+        const std::uint64_t va = v.resolve(dev, at, 2 * kTile, copy_stale);
+        std::uint64_t host = 0, bytes = 0;
+        check(va && v.lookup(dev.arena.address + va, host, bytes), "stale check: a two-tile view is copied");
+        const auto* held = reinterpret_cast<const std::uint8_t*>(host);
+        v.refresh(copy_stale);  // first look: each tile hashed
+        v.refresh(copy_stale);
+        check(v.stale_counts().checks >= 2 && v.stale_counts().stale == 0, "stale check: nothing changed, nothing stale");
+        const std::uint8_t before = mem[100];
+        unseen_write(mem + 100, std::uint8_t(before ^ 0x5a));
+        v.refresh(copy_stale);
+        check(v.stale_counts().stale == 1 && held[100] == before,
+              "stale check: title memory changed unseen is reported stale; the copy keeps the old byte");
+        v.refresh(copy_stale);
+        check(v.stale_counts().stale == 1, "stale check: a stale tile is reported once");
+        title_write(at + 200, 0x11);
+        v.refresh(copy_stale);
+        check(v.stale_counts().caught_up == 1 && held[100] == mem[100] && held[200] == 0x11,
+              "stale check: a seen write copies the tile again and closes the report");
+        // Tile 1 unreadable for a while, then readable with other bytes: its copy differs from title memory.
+        g_unreadable_from = at + kTile;
+        g_unreadable_to = at + 2 * kTile;
+        v.refresh(copy_stale);
+        unseen_write(mem + kTile + 50, std::uint8_t(mem[kTile + 50] ^ 0x77));
+        g_unreadable_from = g_unreadable_to = 0;
+        v.refresh(copy_stale);
+        check(v.stale_counts().recommit_differ == 1, "stale check: a tile readable again with other bytes is reported");
+        // The control: unreadable, then readable again unchanged.
+        title_write(at + kTile + 60, 0x22);  // a seen write: tile 1's copy is brought up to date
+        v.refresh(copy_stale);
+        v.refresh(copy_stale);
+        g_unreadable_from = at + kTile;
+        g_unreadable_to = at + 2 * kTile;
+        v.refresh(copy_stale);
+        g_unreadable_from = g_unreadable_to = 0;
+        v.refresh(copy_stale);
+        check(v.stale_counts().recommit_differ == 1, "stale check: a tile readable again unchanged is not reported");
+        v.release(dev);
+        VirtualFree(mem, 0, MEM_RELEASE);
     }
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
