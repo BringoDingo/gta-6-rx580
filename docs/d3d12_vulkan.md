@@ -4825,9 +4825,11 @@ Not implemented yet:
   (the shader's table mode), the counters copied back, one barrier - instead of a dispatch and three barriers per
   call (up to 512 calls a batch). The records are clamped by the same code with the same parameters; only the order
   in which a run's calls charge the list's work budget is no longer the list's, which shows only once the budget
-  runs out. It is off under the geometry census. Covered by `indirect_clamp_test` (200 calls of every kind,
-  byte-identical records, count words and counters; 1 dispatch and 3 barriers instead of 200 and 600) and
-  `replay_dropped_indirect_clamp_test` (the run planning). The pass's counters
+  runs out. Under the geometry census the batch counts every call's census counters, and each later command of a
+  run hands over its census row when the replay reaches it (`set_census_row`), since rows are only known then.
+  Covered by `indirect_clamp_test` (200 calls of every kind, byte-identical records, count words and counters; 1
+  dispatch and 3 barriers instead of 200 and 600; the same calls with census rows given late match a pass per call
+  row by row) and `replay_dropped_indirect_clamp_test` (the run planning). The pass's counters
   (records checked, records clamped, counts clamped, records past the budget) are copied to one host-visible slot
   per call, read once the submission completes, logged in full at the first use and then rate-limited. Covered by
   `indirect_clamp_test` (every kind and the counted variants,
