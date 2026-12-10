@@ -775,3 +775,28 @@ the cap.
   for over 10 s (232 of them in one group at about 530 s). About half the tiles looked at each time could not be read
   from title memory, so the check covers the other half. Tower whole in the last frame: a broken-tower run is needed
   to tell what the check shows there.
+
+## 2026-12-10: bis85, the whole light table and the cost within one view (step 2a)
+
+- Build: commit 028437726 on top of 1c22b633f, MSVC 14.44.35207, gta6rt.exe SHA-256 009BA9DD... A first try with
+  1c22b633f did not start: the probe's 16 KiB line buffer was thread_local and took the exe's TLS to 26902 bytes, over
+  the loader's 16384-byte home template. 028437726 keeps only a pointer in TLS (7238 bytes). The incremental link kept
+  the large TLS section after the fix; the exe had to be relinked from scratch.
+- Settings as bis84, except: 01891's slots are not probed (only its light table is read, from title memory and
+  through the GPU's view page by page), probe lines are written whole, the stale check logs unreadable ranges and
+  retry tiles with their views, and frames are captured every 8 presented frames.
+- Ran its full 1803 s, no faults, tower whole. 0.88, 0.79 and 0.90 frames a second in the three stretches below.
+- Light table: all 384 records were read in every sample, and the GPU's view matched title memory (no page missing).
+  The game fills at most 29 records, from the start of the table; the rest are zero. From about 480 s to the end, every
+  sample held 29 lights, 8 with a texture. bis84's 104 records were the bytes left in the table's first 64 KiB page,
+  not a short copy. The table is not short, and the game does not use 384 lights.
+- 01891's cost is not set by the light count: with 29 lights throughout and the camera on one unchanged view (the yard
+  through the window), it ran 36 ms a run until 1193 s, about 62 to 1316, about 93 to 1601, about 55 to 1673 and 36 to
+  the end. Frames from the cheap and costly stretches look the same, haze included.
+- Other programs in the costly stretch against the cheap ones: 01891 x2.6, 01315 and 01312 x2.1, 01912 x1.6, 01871
+  x1.5, upscaler x1.2, 01914 and the skinned draws about x1.0. Not a clock drop, which would slow them alike. Card
+  memory placement did not change at the switches.
+- Stale geometry check: 509 checks, no tile changed unseen, and no tile readable again held a copy that differed.
+  Every unreadable tile was title memory no longer committed (none interrupted or written while read). 15 tiles, all
+  in small paged views, waited over 10 s for a copy after a seen write, scattered from 52 to 607 s; no group like
+  bis84's at 530 s.
