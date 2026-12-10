@@ -14,6 +14,7 @@ runtime contract ([`docs/design.md`](../design.md)).
 | [BASELINES.md](BASELINES.md) | Known shader packs and configurations, and what each one does | you need a reference to compare against |
 | [DIFF_EXEC.md](DIFF_EXEC.md) | The differential-execution diagnostic and its known limits | you use `LEONIDA_DIFF_PACK` |
 | [REVIEW_2026-12-01.txt](REVIEW_2026-12-01.txt) | An engineering review of the project and a prioritised plan | you are deciding what to work on next |
+| [handoffs/](handoffs/README.md) | Handoff notes from one lead or session to the next, and the rules for adding one | you take over the work, or hand it on |
 
 Helper scripts are in [`tools/rx580/`](../../tools/rx580/README.md).
 
