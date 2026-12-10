@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <shared_mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -275,19 +276,39 @@ private:
     // some later write is seen. Logged once per tile: "[rt] geometry stale:", with the copies over it, when it was
     // last copied (-1: before the check knew), and the window the unseen write fell in; "[rt] geometry stale caught
     // up:" when a later write is seen and refresh copies it again. A paged tile's page is also compared with title
-    // memory directly. Tiles left for retry over 10 s (a write seen but not yet copied) are logged once as well.
+    // memory directly. Tiles left for retry over 10 s (a write seen but not yet copied) are logged once with their views,
+    // and again when they leave retry. A tile title memory cannot be read (decommitted, or no access) is counted by why;
+    // when it can be read again its copies are compared with what the title then holds, since a recommit the watch
+    // does not see would leave them stale.
     struct StaleTile {
         std::uint64_t version{}, hash{};
         double since{-1}, copied{-1};  // since: when this hash was first taken at this version
         bool open{};                   // reported stale and not copied again yet
         double retry_since{-1};
         bool retry_logged{};
+        double unreadable_since{-1};  // could not be read from title memory since then (decommitted, or no access)
     };
+    // The views over a tile, as " 0x<source>+0x<size>[(paged)]", at most `most` of them (mutex_ held).
+    std::string stale_views(const Tile& tile, std::size_t most) const {
+        std::string out;
+        char item[64];
+        std::size_t listed = 0;
+        for (const auto id : tile.views) {
+            if (id >= views_.size() || !views_[id].alive) continue;
+            if (++listed > most) break;
+            const View& v = views_[id];
+            std::snprintf(item, sizeof(item), " 0x%llx+0x%zx%s", static_cast<unsigned long long>(v.source), v.size,
+                          v.paged ? "(paged)" : "");
+            out += item;
+        }
+        return out;
+    }
     std::unordered_map<Address, StaleTile> stale_;
     std::vector<std::uint8_t> stale_scratch_;
     std::chrono::steady_clock::time_point stale_checked_{}, stale_start_{std::chrono::steady_clock::now()};
     Address stale_cursor_{};
-    std::uint64_t stale_checks_{}, stale_tiles_{}, stale_open_{}, stale_caught_{}, stale_pages_differ_{};
+    std::uint64_t stale_checks_{}, stale_tiles_{}, stale_open_{}, stale_caught_{}, stale_pages_differ_{},
+        stale_recommit_differ_{};
     std::size_t stale_lines_{};
     struct StaleSetting {
         double seconds = 0;  // 0: off
@@ -327,7 +348,7 @@ private:
         if (st.open) {
             st.open = false;
             ++stale_caught_;
-            if (stale_lines_ < 400) {
+            if (stale_lines_ < 600) {
                 ++stale_lines_;
                 std::fprintf(stderr, "[rt] geometry stale caught up: tile 0x%llx copied again at t=%.1f s (stale since "
                              "t<=%.1f)\n", static_cast<unsigned long long>(va), t, st.since);
@@ -349,6 +370,7 @@ private:
         const double t = stale_clock();
         stale_scratch_.resize(tile_size);
         std::size_t looked = 0, hashed = 0, unreadable = 0, found = 0, pages = 0;
+        std::size_t not_committed = 0, interrupted = 0, written_during = 0, recommitted = 0, recommit_differ = 0;
         auto it = tiles_.lower_bound(stale_cursor_);
         for (std::size_t n = 0; n < setting.tiles && n < tiles_.size(); ++n) {
             if (it == tiles_.end()) it = tiles_.begin();
@@ -359,26 +381,68 @@ private:
             auto& st = stale_[va];
             if (tile.retry) {
                 if (st.retry_since < 0) st.retry_since = t;
-                if (t - st.retry_since > 10 && !st.retry_logged && stale_lines_ < 400) {
+                if (t - st.retry_since > 10 && !st.retry_logged && stale_lines_ < 600) {
                     st.retry_logged = true;
                     ++stale_lines_;
                     std::fprintf(stderr, "[rt] geometry stale: tile 0x%llx left for retry since t=%.1f s (a write seen, "
-                                 "not copied yet), %zu views\n", static_cast<unsigned long long>(va), st.retry_since,
-                                 tile.views.size());
+                                 "not copied yet), version %llu, %zu views:%s\n", static_cast<unsigned long long>(va),
+                                 st.retry_since, static_cast<unsigned long long>(tile.version), tile.views.size(),
+                                 stale_views(tile, 8).c_str());
                 }
                 continue;
             }
+            if (st.retry_logged && stale_lines_ < 600) {
+                ++stale_lines_;
+                std::fprintf(stderr, "[rt] geometry stale: tile 0x%llx out of retry at t<=%.1f s, %.1f s after it "
+                             "began\n", static_cast<unsigned long long>(va), t, t - st.retry_since);
+            }
+            st.retry_logged = false;
             st.retry_since = -1;
             if (written_since(tile)) continue;  // a write the watch saw: the next refresh copies it
-            if (copy(stale_scratch_.data(), reinterpret_cast<const std::uint8_t*>(va), tile_size) !=
-                    GeometryCopy::copied ||
-                written_since(tile)) {
+            const auto got = copy(stale_scratch_.data(), reinterpret_cast<const std::uint8_t*>(va), tile_size);
+            if (got != GeometryCopy::copied || written_since(tile)) {
+                if (got == GeometryCopy::unreadable) ++not_committed;
+                else if (got == GeometryCopy::interrupted) ++interrupted;
+                else ++written_during;
                 ++unreadable;
+                if (got == GeometryCopy::unreadable && st.unreadable_since < 0) st.unreadable_since = t;
                 continue;
             }
             ++hashed;
-            const std::uint64_t h = stale_hash(stale_scratch_.data(), tile_size);
             const auto* page = pages_.find(va);
+            if (st.unreadable_since >= 0) {
+                // Readable again (title memory committed anew): its copies hold what was there before unless a
+                // write was seen since. Compare them with what the title holds now.
+                ++recommitted;
+                std::size_t differ = 0, compared = 0;
+                if (page && !page->stale && page->version == tile.version) {
+                    ++compared;
+                    differ += std::memcmp(page->data, stale_scratch_.data(), tile_size) != 0;
+                }
+                for (const auto id : tile.views) {
+                    if (id >= views_.size()) continue;
+                    const View& v = views_[id];
+                    if (!v.alive || v.paged || !v.ready || !v.dst) continue;
+                    const Address from = (std::max)(va, v.source), to = (std::min)(va + tile_size, v.source + v.size);
+                    if (from >= to) continue;
+                    ++compared;
+                    differ += std::memcmp(v.dst + (from - v.source), stale_scratch_.data() + (from - va), to - from) != 0;
+                }
+                if (differ) {
+                    ++recommit_differ;
+                    ++stale_recommit_differ_;
+                    if (stale_lines_ < 600) {
+                        ++stale_lines_;
+                        std::fprintf(stderr, "[rt] geometry stale: tile 0x%llx readable again at t=%.1f s (unreadable "
+                                     "since t=%.1f), %zu of %zu copies differ from title memory, version %llu, views:%s "
+                                     "(%zu)\n", static_cast<unsigned long long>(va), t, st.unreadable_since, differ,
+                                     compared, static_cast<unsigned long long>(tile.version),
+                                     stale_views(tile, 8).c_str(), tile.views.size());
+                    }
+                }
+                st.unreadable_since = -1;
+            }
+            const std::uint64_t h = stale_hash(stale_scratch_.data(), tile_size);
             if (page && !page->stale && page->version == tile.version &&
                 std::memcmp(page->data, stale_scratch_.data(), tile_size)) {
                 ++pages;
@@ -395,7 +459,7 @@ private:
             st.open = true;
             ++found;
             ++stale_open_;
-            if (stale_lines_ >= 400) continue;
+            if (stale_lines_ >= 600) continue;
             ++stale_lines_;
             char text[768];
             int w = std::snprintf(text, sizeof(text), "[rt] geometry stale: tile 0x%llx changed unseen between t=%.1f "
@@ -418,10 +482,14 @@ private:
         }
         stale_cursor_ = it == tiles_.end() ? 0 : it->first;
         stale_tiles_ += hashed;
-        std::fprintf(stderr, "[rt] geometry stale check %llu t=%.0f s: %zu tiles looked at, %zu hashed, %zu unreadable, "
-                     "%zu newly stale, %zu paged pages differ from title memory; so far %llu stale, %llu caught up, "
-                     "%llu page differences; %.1f ms\n", static_cast<unsigned long long>(stale_checks_), t, looked,
-                     hashed, unreadable, found, pages, static_cast<unsigned long long>(stale_open_),
+        std::fprintf(stderr, "[rt] geometry stale check %llu t=%.0f s: %zu tiles looked at, %zu hashed, %zu unreadable "
+                     "(%zu not committed, %zu interrupted, %zu written while read), %zu readable again (%zu with a "
+                     "copy that differs; %llu so far), %zu newly stale, %zu paged pages differ from title memory; so "
+                     "far %llu stale, %llu caught up, %llu page differences; %.1f ms\n",
+                     static_cast<unsigned long long>(stale_checks_), t, looked, hashed, unreadable, not_committed,
+                     interrupted, written_during, recommitted, recommit_differ,
+                     static_cast<unsigned long long>(stale_recommit_differ_), found, pages,
+                     static_cast<unsigned long long>(stale_open_),
                      static_cast<unsigned long long>(stale_caught_),
                      static_cast<unsigned long long>(stale_pages_differ_),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count());
