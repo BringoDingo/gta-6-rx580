@@ -82,11 +82,13 @@ private:
 
 // Live allocations per consumer. Imported memory (host pointers, the title's own pages) is system memory the runtime
 // did not allocate, so it is kept apart, as the probe's total keeps it apart.
+// card: the part of bytes in DEVICE_LOCAL memory (the rest of a consumer's bytes are system memory the GPU reads over
+// the bus).
 struct Tally {
-    std::array<std::uint64_t, kConsumers> bytes{}, count{};
+    std::array<std::uint64_t, kConsumers> bytes{}, count{}, card{};
     std::uint64_t imported_bytes = 0, imported_count = 0;
 
-    void add(Consumer consumer, std::uint64_t size, bool imported) {
+    void add(Consumer consumer, std::uint64_t size, bool imported, bool device_local = false) {
         if (imported) {
             imported_bytes += size;
             ++imported_count;
@@ -95,6 +97,7 @@ struct Tally {
         const std::size_t i = std::size_t(consumer) < kConsumers ? std::size_t(consumer) : 0;
         bytes[i] += size;
         ++count[i];
+        if (device_local) card[i] += size;
     }
     std::uint64_t total() const {
         std::uint64_t sum = 0;
@@ -146,6 +149,17 @@ inline std::string format(const Tally& tally, const DeviceShare& device, std::ui
                   mib(tally.imported_bytes), (unsigned long long)tally.imported_count,
                   mib(device.bindless_table_bytes), mib(module_bytes));
     out += item;
+    // Where each consumer's bytes are: on the card (DEVICE_LOCAL) or in system memory, "other" last as above.
+    std::uint64_t card_total = 0;
+    for (const std::uint64_t b : tally.card) card_total += b;
+    std::snprintf(item, sizeof item, "; on the card %.0f MiB:", mib(card_total));
+    out += item;
+    for (std::size_t i = 1; i <= kConsumers; ++i) {
+        const std::size_t c = i % kConsumers;
+        std::snprintf(item, sizeof item, "%s %s %.0f/%.0f", i == 1 ? "" : ",", consumer_name(Consumer(c)),
+                      mib(tally.card[c]), mib(tally.bytes[c]));
+        out += item;
+    }
     return out;
 }
 

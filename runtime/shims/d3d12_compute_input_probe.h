@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../src/command_list.h"
+#include "compute_probe_specs.h"
 #include "../src/fsdraw_probe.h"
 #include "../src/title_va_alias.h"
 #include "../src/title_page_watch.h"
@@ -41,40 +42,12 @@ inline bool matches(const char* name) {
     return false;
 }
 
-// Each decimal pair selects a table root dword and a 32-byte descriptor index. `@<byte offset>` (decimal, or hex with
-// 0x) after a pair samples the buffer from there instead of from its start.
-struct Slot {
-    unsigned reg{}, slot{};
-    std::uint64_t at{};
-};
-inline const auto& slots() {
-    static const auto list = [] {
-        std::vector<Slot> result;
-        const char* p = std::getenv("LEONIDA_COMPUTE_INPUT_SLOTS");
-        if (!p) return result;
-        const char* end = p + std::strlen(p);
-        while (p != end && result.size() < 256) {
-            unsigned root{}, slot{};
-            auto r = std::from_chars(p, end, root);
-            if (r.ec != std::errc{} || r.ptr == end || *r.ptr != '/') break;
-            auto s = std::from_chars(r.ptr + 1, end, slot);
-            if (s.ec != std::errc{}) break;
-            const char* next = s.ptr;
-            std::uint64_t at{};
-            if (next != end && *next == '@') {
-                ++next;
-                int radix = 10;
-                if (end - next > 2 && next[0] == '0' && (next[1] == 'x' || next[1] == 'X')) next += 2, radix = 16;
-                auto a = std::from_chars(next, end, at, radix);
-                if (a.ec != std::errc{}) break;
-                next = a.ptr;
-            }
-            if (next != end && *next != ',') break;
-            if (root < 32 && slot < (1u << 21)) result.push_back({root, slot, at & ~std::uint64_t(3)});
-            p = next == end ? end : next + 1;
-        }
-        return result;
-    }();
+// LOCAL DIAGNOSTIC: set by the device once Resource is known (probe_texture in d3d12_vulkan_device.cpp): what the
+// texture a T# names is and where its memory is. Null: texture lines carry the registry key only.
+inline std::string (*describe_texture)(void* state, const std::array<std::uint32_t, 8>& words) = nullptr;
+
+inline const std::vector<Slot>& slots() {
+    static const auto list = parse_slots(std::getenv("LEONIDA_COMPUTE_INPUT_SLOTS"));
     return list;
 }
 
@@ -148,40 +121,8 @@ Backing backing(State& state, std::uint64_t base) {
     return {"unknown"};
 }
 
-// LEONIDA_COMPUTE_HEAP_RECORDS=<table>/<slot>:<stride>:<dword>:<heap>[:<first>:<count>][,...]
-// Records of `stride` bytes in the buffer at table root s<table>, descriptor <slot>, whose dword <dword> holds a
-// directly indexed resource-heap index in its low 24 bits; s<heap> holds the heap's 32-bit shader VA. <first> and
-// <count> name the root dwords that hold the dispatch's first record and record count; without them the first
-// records of the buffer are read.
-struct HeapRecordSpec {
-    unsigned table{}, slot{}, stride{}, dword{}, heap{};
-    unsigned first = ~0u, count = ~0u;
-};
-inline const auto& heap_record_specs() {
-    static const auto specs = [] {
-        std::vector<HeapRecordSpec> result;
-        const char* p = std::getenv("LEONIDA_COMPUTE_HEAP_RECORDS");
-        if (!p) return result;
-        const char* end = p + std::strlen(p);
-        while (p != end && result.size() < 8) {
-            unsigned v[7]{};
-            unsigned n = 0;
-            for (; n < 7; ++n) {
-                auto r = std::from_chars(p, end, v[n]);
-                if (r.ec != std::errc{}) break;
-                p = r.ptr;
-                const char want = n == 0 ? '/' : ':';
-                if (p == end || *p == ',' || *p != want) { ++n; break; }
-                ++p;
-            }
-            if ((n == 5 || n == 7) && v[0] < 32 && v[4] < 32 && v[2] >= 4 && v[3] < v[2] / 4 &&
-                (n == 5 || (v[5] < 32 && v[6] < 32)))
-                result.push_back({v[0], v[1], v[2], v[3], v[4], n == 7 ? v[5] : ~0u, n == 7 ? v[6] : ~0u});
-            while (p != end && *p != ',') ++p;
-            if (p != end) ++p;
-        }
-        return result;
-    }();
+inline const std::vector<HeapRecordSpec>& heap_record_specs() {
+    static const auto specs = parse_heap_records(std::getenv("LEONIDA_COMPUTE_HEAP_RECORDS"));
     return specs;
 }
 
@@ -278,10 +219,15 @@ void recheck(State& state) {
 }
 
 template<class State>
-Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
-                const std::array<std::uint32_t, 32>& roots, unsigned reg, unsigned slot,
-                std::array<std::uint32_t, 8>* words = nullptr, std::uint64_t sample_at = 0) {
-    const auto at = std::uint64_t(roots[reg]) + std::uint32_t(slot * 32u);
+Backing classify(State& state, const std::array<std::uint32_t, 8>& gpu, std::uint64_t sample_at);
+
+// The descriptor `bytes` into root `reg`'s table (slot * 32 for a heap slot), printed as one line.
+template<class State>
+Backing descriptor_at(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
+                      const std::array<std::uint32_t, 32>& roots, unsigned reg, std::uint32_t bytes,
+                      std::array<std::uint32_t, 8>* words = nullptr, std::uint64_t sample_at = 0) {
+    const unsigned slot = bytes / 32;
+    const auto at = std::uint64_t(roots[reg]) + bytes;
     std::array<std::uint32_t, 8> raw{}, gpu{};
     const char* origin = "no-heap";
     std::uint64_t index = 0, title_at = 0;
@@ -318,8 +264,12 @@ Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_
     }
     if (!have_gpu) have_gpu = leonida::fsdraw::arena_words(at, gpu.data(), gpu.size());
     if (have_gpu) remember(at, seq, cmd, reg, slot, gpu);
-    const auto prefix = "[rt] compute-input: execute=%llu list=%zu cmd=%zu s%u/%u ";
-    std::fprintf(stderr, prefix, (unsigned long long)seq, list, cmd, reg, slot);
+    if (bytes % 32)
+        std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu s%u/0x%x ", (unsigned long long)seq,
+                     list, cmd, reg, bytes);
+    else
+        std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu s%u/%u ", (unsigned long long)seq,
+                     list, cmd, reg, slot);
     if (!have_gpu) {
         std::fprintf(stderr, "table=0x%llx no GPU-visible bytes\n", (unsigned long long)at);
         return {"missing-table"};
@@ -330,8 +280,23 @@ Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_
         leonida::fsdraw::hex_words(gpu.data(), gpu.size()).c_str());
     if (table && raw != gpu)
         std::fprintf(stderr, "title-words=[%s] ", leonida::fsdraw::hex_words(raw.data(), raw.size()).c_str());
+    return classify(state, gpu, sample_at);
+}
+
+template<class State>
+Backing descriptor(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
+                   const std::array<std::uint32_t, 32>& roots, unsigned reg, unsigned slot,
+                   std::array<std::uint32_t, 8>* words = nullptr, std::uint64_t sample_at = 0) {
+    return descriptor_at(state, seq, list, cmd, roots, reg, std::uint32_t(slot * 32u), words, sample_at);
+}
+
+// The rest of a descriptor line: a T# (with what describe_texture says of it), null, or a V# and its backing.
+template<class State>
+Backing classify(State& state, const std::array<std::uint32_t, 8>& gpu, std::uint64_t sample_at) {
     if (gpu[3] >> 30) {
-        std::fprintf(stderr, "texture key=%s\n", leonida::fsdraw::has_tsharp(gpu.data()) ? "registered" : "absent");
+        std::fprintf(stderr, "texture key=%s", leonida::fsdraw::has_tsharp(gpu.data()) ? "registered" : "absent");
+        if (describe_texture) std::fprintf(stderr, " %s", describe_texture(&state, gpu).c_str());
+        std::fputc('\n', stderr);
         return {"texture"};
     }
     if (!(gpu[0] | gpu[1] | gpu[2] | gpu[3])) { std::fputs("null\n", stderr); return {"null"}; }
@@ -401,12 +366,12 @@ void heap_target(State& state, std::uint64_t base, std::uint64_t span) {
 }
 
 // The heap slots a table of records selects for one dispatch (LEONIDA_COMPUTE_HEAP_RECORDS). Records are read on
-// the CPU from the title's copy when the table has one (the GPU copy can lag it by a submission), at most 64 distinct
+// the CPU from the title's copy when the table has one (the GPU copy can lag it by a submission), at most 128 distinct
 // heap indices per dispatch.
 template<class State>
 void heap_records(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd,
                   const std::array<std::uint32_t, 32>& roots, const HeapRecordSpec& spec) {
-    constexpr std::size_t kMaxIndices = 64, kMaxRecordLines = 16, kMaxRecords = 4096;
+    constexpr std::size_t kMaxIndices = 128, kMaxRecordLines = 16, kMaxRecords = 4096;
     std::fprintf(stderr, "[rt] compute-heap-record: execute=%llu cmd=%zu spec=s%u/%u stride=%u dword=%u heap=s%u "
                  "table follows\n", (unsigned long long)seq, cmd, spec.table, spec.slot, spec.stride, spec.dword,
                  spec.heap);
@@ -565,6 +530,66 @@ void indirect_arguments(State& state, std::uint64_t seq, std::size_t list, std::
                  (unsigned long long)(arena ? at : ind.argument_offset), groups[0], groups[1], groups[2]);
 }
 
+// A slot's pointer hops (Slot::hops), from the words its table entry holds.
+template<class State>
+void follow_hops(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd, const Slot& slot,
+                 std::array<std::uint32_t, 8> words) {
+    for (std::size_t h = 0; h < slot.hops.size(); ++h) {
+        const auto address = std::uint64_t(words[0]) | (std::uint64_t(words[1] & 0xffff) << 32);
+        const bool last = h + 1 == slot.hops.size();
+        const Backing b = backing(state, address);
+        std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu s%u/0x%x hop %zu: 0x%llx+0x%x storage=%s ",
+                     (unsigned long long)seq, list, cmd, slot.reg, slot.bytes, h + 1, (unsigned long long)address,
+                     slot.hops[h], b.kind);
+        std::array<std::uint32_t, 8> next{};
+        if (!read_backing(b, slot.hops[h], next.data(), last ? sizeof(next) : 8)) {
+            std::fputs("not readable\n", stderr);
+            return;
+        }
+        if (!last) {
+            std::fprintf(stderr, "pointer=[%08x %08x]\n", next[0], next[1]);
+            words = next;
+            continue;
+        }
+        std::fprintf(stderr, "words=[%s] ", leonida::fsdraw::hex_words(next.data(), next.size()).c_str());
+        classify(state, next, 0);
+    }
+}
+
+// The slots that apply to a program (LEONIDA_COMPUTE_INPUT_SLOTS), each printed with its hops.
+template<class State>
+void run_slots(State& state, std::uint64_t seq, std::size_t list, std::size_t cmd, std::string_view name,
+               const std::array<std::uint32_t, 32>& roots, Backing* indices = nullptr, Backing* records = nullptr) {
+    for (const auto& slot : slots()) {
+        if (!slot.only.empty() && name.find(slot.only) == std::string_view::npos) continue;
+        std::array<std::uint32_t, 8> words{};
+        const auto b = descriptor_at(state, seq, list, cmd, roots, slot.reg, slot.bytes, &words, slot.at);
+        if (indices && !slot.byte_form && slot.reg == 5 && slot.slot == 0) *indices = b;
+        if (records && !slot.byte_form && slot.reg == 4 && slot.slot == 86) *records = b;
+        if (!slot.hops.empty()) follow_hops(state, seq, list, cmd, slot, words);
+    }
+}
+
+// Which matching commands are probed (Limit, compute_probe_specs.h). Each compute program counts its own dispatches
+// (LEONIDA_COMPUTE_INPUT_LIMIT), so one that runs once a frame keeps its rate beside one that runs many times; draws
+// count together (LEONIDA_COMPUTE_INPUT_DRAW_LIMIT).
+inline bool sampled_dispatch(const char* name) {
+    static const Limit limit = parse_limit(std::getenv("LEONIDA_COMPUTE_INPUT_LIMIT"));
+    static std::mutex mutex;
+    static std::map<std::string, unsigned> counts;
+    unsigned n;
+    {
+        std::lock_guard lock(mutex);
+        n = ++counts[name];
+    }
+    return limit.take(n);
+}
+inline bool sampled_draw() {
+    static const Limit limit = parse_limit(std::getenv("LEONIDA_COMPUTE_INPUT_DRAW_LIMIT"));
+    static std::atomic<unsigned> count{0};
+    return limit.take(++count);
+}
+
 template<class State>
 void inspect(State& state, std::span<const leonida::CommandList* const> lists, std::uint64_t seq, const char* queue) {
     for (std::size_t l = 0; l < lists.size(); ++l) {
@@ -572,17 +597,25 @@ void inspect(State& state, std::span<const leonida::CommandList* const> lists, s
         for (std::size_t i = 0; i < cmds.size(); ++i) {
             const auto* d = std::get_if<leonida::Dispatch>(&cmds[i]);
             const auto* ind = std::get_if<leonida::ExecuteIndirect>(&cmds[i]);
+            // Draws, mesh draws run as compute among them, are matched by "vs+ps" or "ms+ps" (diagnostic_graphics_label).
+            if (const auto draw = leonida::draw_command(cmds[i]); draw.state) {
+                const auto label = state.context->diagnostic_graphics_label(draw.state->pipeline);
+                if (label.empty() || !matches(label.c_str())) continue;
+                if (!sampled_draw()) continue;
+                const auto& g = *draw.state;
+                std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu queue=%s draw=%s pso=%p %s "
+                             "count=%u instances=%u heap-base=0x%llx roots=[%s]\n", (unsigned long long)seq, l, i,
+                             queue, label.c_str(), reinterpret_cast<void*>(g.pipeline),
+                             g.mesh ? "mesh" : draw.arguments ? "indirect" : g.indexed ? "indexed" : "direct", g.count,
+                             g.instances, (unsigned long long)state.arena.address,
+                             leonida::fsdraw::hex_words(g.user_data.data(), g.user_data.size()).c_str());
+                run_slots(state, seq, l, i, label, g.user_data);
+                continue;
+            }
             if (!d && (!ind || ind->kind != leonida::IndirectKind::dispatch)) continue;
             const char* name = state.context->diagnostic_compute_name(d ? d->pipeline : ind->pipeline);
             if (!matches(name)) continue;
-            // LEONIDA_COMPUTE_INPUT_LIMIT=<n>: the first n matching dispatches in full, then one in 1,000 (a culling
-            // program runs several times a submission; 0 or unset: every one, as before).
-            static const unsigned limit = [] {
-                const char* v = std::getenv("LEONIDA_COMPUTE_INPUT_LIMIT");
-                return v ? unsigned(std::strtoul(v, nullptr, 10)) : 0u;
-            }();
-            static std::atomic<unsigned> matched{0};
-            if (const unsigned n = ++matched; limit && n > limit && n % 1000) continue;
+            if (!sampled_dispatch(name)) continue;
             const auto& roots = d ? d->user_data : ind->user_data;
             std::fprintf(stderr, "[rt] compute-input: execute=%llu list=%zu cmd=%zu queue=%s name=%s pso=%p %s groups=%u,%u,%u "
                          "heap-base=0x%llx roots=[%s]\n", (unsigned long long)seq, l, i, queue, name, reinterpret_cast<void*>(d ? d->pipeline : ind->pipeline),
@@ -590,12 +623,10 @@ void inspect(State& state, std::span<const leonida::CommandList* const> lists, s
                          (unsigned long long)state.arena.address, leonida::fsdraw::hex_words(roots.data(), roots.size()).c_str());
             if (ind) indirect_arguments(state, seq, l, i, *ind);
             Backing indices{}, records{};
-            for (const auto& [reg, slot, at] : slots()) {
-                const auto b = descriptor(state, seq, l, i, roots, reg, slot, nullptr, at);
-                if (reg == 5 && slot == 0) indices = b;
-                if (reg == 4 && slot == 86) records = b;
-            }
-            for (const auto& spec : heap_record_specs()) heap_records(state, seq, l, i, roots, spec);
+            run_slots(state, seq, l, i, name, roots, &indices, &records);
+            for (const auto& spec : heap_record_specs())
+                if (spec.only.empty() || std::string_view(name).find(spec.only) != std::string_view::npos)
+                    heap_records(state, seq, l, i, roots, spec);
             if (d && (std::string_view(name).ends_with("lib_cs_01405") || std::string_view(name).ends_with("lib_cs_01410")))
                 culling_records(state, seq, l, i, roots, d->x, indices, records);
         }

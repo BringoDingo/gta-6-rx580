@@ -1,10 +1,11 @@
-GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-09
+GTA VI on the RX 580 through the Leonida Vulkan runtime - status as of 2026-12-10
 =================================================================================
 
 WHERE IT STANDS
 - The game boots, loads, plays the intro, reaches the take-control prompt and draws the opening yard scene: walls,
   buildings, people, watchtower. Runs of 30 minutes finish without faults on the standard settings below.
-- Speed in the 3D scene: about 0.5 to 0.7 frames a second. Goal: 30.
+- Speed in the 3D scene: about 0.6 frames a second when lib_cs_01891 runs costly, about 0.9 when it runs cheap
+  (bis77 to bis83, 1000 to 1800 s). Goal: 30.
 - Baseline pack: pack E (BASELINES.md). It matches pack D's frame rate once runs are aligned on the 3D start
   (bis60, bis63) and keeps the bindless table small. One crash in game code in three runs (bis62), not attributed.
 
@@ -24,24 +25,36 @@ OPEN PROBLEMS, in order
      broken; it read only their outputs. Since 48abe1d85 it also reads their descriptor tables (not yet run).
    - Next: confirm the build of each run; a load-time check that logs geometry copies whose source page changed and
      was never copied again; identify the tower's own draws.
-2. Frame rate. The CPU-side savings of 2026-12-09 (V# answers, read-only pages) cut tens of ms a submission but did not
-   change frames a second (0.49 to 0.55). GPU time is the next thing to measure: the neural upscaler alone is about
-   60 ms a frame, lib_cs_01891 settles at 20, 36, 192 or 325 ms a run for no known reason.
+2. Frame rate. The GPU is the limit: the game's thread waits on the GPU's fences (bis80), and the direct queue is
+   busy about 80 % of the time. Per frame at the costly level (bis82): 01891, 01912 and 01871 about 430 ms, draws about
+   330 (skinned character draws the largest, about 150 with their mesh passes, bis83), mesh passes run as compute
+   about 190, other dispatches about 260 (the upscaler at least 50), idle about 300.
+   - 01891, 01912 and 01871 run costly or cheap together, about 370 ms a frame apart; the level can change mid-run
+     (8 of the switches found in bis38 to bis76). Not card memory: keeping GPU-written textures on the card first
+     (LEONIDA_MEMORY_PRIORITY, bis82) did not help, and 01891's buffer inputs were the same on both sides of bis59's
+     switch. Lead: a switch window almost always holds a texture view made over placed memory (7 of 8, against 19 % of
+     other early windows) and a mip drop (8 of 8, against 42 %). Next: log 01891's texture inputs and outputs.
+   - Idle time (bis83): the direct and compute queues share one VkQueue; of its 330 ms of gaps a frame, 246 hold
+     untimed work (present, uploads, sparse binds or copy-queue work, not yet told apart). The submitting thread
+     accounts for under 50 ms.
+   - Nearly all GPU-read data is in system memory on this card (no Resizable BAR): the arena, title buffer copies,
+     geometry copies and imports. Card memory is about 97 % used (6.8 of 7.1 GB).
 3. Write-back time rises run on run (6.6, 7.9, 11.4, 15.2 ms a submission, bis67 to bis74). Cause unknown.
 4. Black captures: 0.4% on pack D (bis60) against 7 to 10% on pack E (bis61, bis63). Not yet binned by phase, so not
    yet known whether pack E causes them.
 5. Light rectangles over the foreground figure (bis61, bis63). Not traced.
-6. About 40 of 526 tests fail on this card, all from the list in FINDINGS_2026-12-05.md (d3d12_present passes in
-   some runs); not yet looked into. The tests added on 2026-12-09 all pass.
+6. 39 of 527 tests fail on this card (2026-12-10), all from the list in FINDINGS_2026-12-05.md; not yet looked into.
+   The tests added on 2026-12-09 and 2026-12-10 all pass.
 
 SWITCHES ADDED, NOT YET ADOPTED (all off by default)
-- LEONIDA_HEAP_ANSWERS_KEEP=1: three runs (bis73, 75, 76), clean, no frame rate change. Candidate for the standard
-  settings.
+- LEONIDA_HEAP_ANSWERS_KEEP=1 and LEONIDA_CLAMP_BATCH=1: on in every run since bis77, clean. Candidates for the
+  standard settings.
+- LEONIDA_MEMORY_PRIORITY=1 (bis82): GPU-written textures kept on the card first; no gain, leave off.
+- LEONIDA_GPU_PROFILE: GPU time per pipeline and kind, card memory against its budget, and idle time per VkQueue by
+  cause; draws named by their shaders. Diagnostic.
 - LEONIDA_SHADOW_RO_KEEP=1: one run (bis74); keep off until a mode that copies anyway and logs changed kept pages has
   run.
-- LEONIDA_CLAMP_BATCH=1: one effective run (bis76; bis75 had it turned off by the census, fixed in 8b1ad79fe), clean.
-  Clamp passes down 7 to 8 times, about 65 ms of GPU time a frame saved, 0.49 to 0.51 frames a second against bis73
-  at the same lib_cs_01891 level. Candidate for the standard settings; one more run would confirm it.
+- LEONIDA_CLAMP_BATCH=1 (first measured in bis76): clamp passes down 7 to 8 times, about 65 ms of GPU time a frame.
 - LEONIDA_ARENA_CACHED=1 (bis58) and LEONIDA_DIFF_SWAP (bis59): no gain; leave off.
 
 NOT YET KNOWN

@@ -9629,6 +9629,8 @@ public:
     }
     // Map and the destructor notify the registry for a slot-133 placement.
     void mark_title_texture() { title_texture_ = true; }
+    bool title_texture() const { return title_texture_; }  // LOCAL DIAGNOSTIC readers (compute probe)
+    bool title_linear() const { return title_linear_; }
     void note_shader_view() const { shader_views_.fetch_add(1, std::memory_order_relaxed); }
     std::uint32_t shader_views() const { return shader_views_.load(std::memory_order_relaxed); }
     // The element a CPU copy moves (a 4x4 block for block-compressed formats), as WriteToSubresource takes it.
@@ -14022,8 +14024,9 @@ public:
             leonida::fsdraw::note_pipeline(id(), text);
         }
         order_install(graphics_.requested, graphics_.request_context, graphics_.mesh ? 'm' : 'g');
-        // LOCAL DIAGNOSTIC: names for the census rows and the GPU profile's draw rows.
-        if (device_.info.device_checkpoints || leonida::census::enabled() || leonida::gpu_profile::enabled()) {
+        // LOCAL DIAGNOSTIC: names for the census rows, the GPU profile's draw rows and the input probe's draws.
+        if (device_.info.device_checkpoints || leonida::census::enabled() || leonida::gpu_profile::enabled() ||
+            rt::compute_probe::enabled()) {
             leonida::CheckpointShaders shaders{};
             for (std::size_t i = 0; i < std::size(stages); ++i)
                 if (stages[i].entry) shaders[i] = stages[i].entry->name.c_str();
@@ -15812,6 +15815,59 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
     return TitleImage::bound;
 }
 
+// LOCAL DIAGNOSTIC (compute probe, LEONIDA_COMPUTE_INPUTS): what a T# a probed program reads names. Its shape as the
+// words say it (type, extent, the view's mips of the resource's, GFX10 format, SW_MODE = dword 3 bits 20..24, the
+// tiling the title's memory has, unverified), whether its address is title memory, whether the layer has an entry for
+// these exact words, and the texture behind the address: its D3D12 shape, the top mips the Vulkan image leaves out,
+// whether its memory is on the card (DEVICE_LOCAL) or system memory, sparse, whether the title keeps it in its own
+// memory (a slot-133 texture the layer uploads from there) and whether that memory is linear. A Vulkan image is
+// always optimal tiling here: "linear" only ever describes the title's copy.
+std::string probe_texture(void* opaque, const std::array<std::uint32_t, 8>& w) {
+    auto& device = *static_cast<DeviceState*>(opaque);
+    namespace g = leonida::gfx10;
+    g::Image image{};
+    char text[640];
+    if (!g::decode(w, image)) return "undecodable";
+    std::uint64_t lo = 0, hi = 0;
+    const bool title = leonida::title_va_aliases().title_memory(image.address, lo, hi);
+    int n = std::snprintf(text, sizeof text, "T#: type=%u %ux%ux%u layers=%u+%u mips=%u+%u/%u format=%u sw=%u "
+                          "address=0x%llx title-memory=%s", unsigned(image.type), image.width, image.height,
+                          image.depth, image.first_layer, image.layer_count, image.first_mip, image.mip_count,
+                          image.resource_mips, image.format, (w[3] >> 20) & 0x1fu,
+                          (unsigned long long)image.address, title ? "yes" : "no");
+    std::unique_lock lock(device.descriptor_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return std::string(text, std::size_t(n)) + " texture=(descriptors locked)";
+    const bool entry = device.image_entries.count(w) != 0;
+    auto found = device.images_by_address.find(image.address);
+    if (found == device.images_by_address.end())
+        if (const std::uint64_t other = leonida::title_gpu_views::other_view(image.address))
+            found = device.images_by_address.find(other);
+    const Resource* owner = found == device.images_by_address.end() ? nullptr
+                                                                      : static_cast<const Resource*>(found->second);
+    if (!owner) {
+        const auto matches = [&](const Resource& r) { return TitleGpuPlacements<Resource>::matches(image, r.desc()); };
+        owner = device.gpu_placements.find(image.address, leonida::title_gpu_views::other_view(image.address),
+                                           matches);
+    }
+    std::string out(text, std::size_t(n));
+    if (!owner) return out + (entry ? " entry=yes texture=none" : " entry=no texture=none");
+    const auto& d = owner->desc();
+    const auto flags = owner->memory_flags();
+    n = std::snprintf(text, sizeof text, " entry=%s texture=%llux%ux%u mips=%u dxgi=%d image-drops=%u memory=%s "
+                      "backing=%llu KiB sparse=%s title-kept=%s title-linear=%s uav=%s rt=%s", entry ? "yes" : "no",
+                      (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, int(d.Format),
+                      owner->mip_drop(),
+                      owner->unbound_attachment() ? "unbound"
+                      : (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "card"
+                      : flags ? "system" : "none",
+                      (unsigned long long)(owner->image_backing_bytes() >> 10), owner->sparse_image() ? "yes" : "no",
+                      owner->title_texture() ? "yes" : "no", owner->title_linear() ? "yes" : "no",
+                      (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? "yes" : "no",
+                      (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                          ? "yes" : "no");
+    return out + std::string(text, std::size_t(n));
+}
+
 bool image_descriptor(const Resource& resource, const TextureView& asked, bool storage, leonida::gfx10::Image& out,
                       VkFormat& view_format, DeviceState::VolumeSlices& slices) {
     TextureView view = asked;
@@ -16451,6 +16507,7 @@ public:
         }
         leonida::mem_probe::install(state_.context->vk);  // LOCAL DIAGNOSTIC: before anything allocates
         if (info.device_fault_diagnostics && rt::compute_probe::enabled()) {
+            rt::compute_probe::describe_texture = probe_texture;
             state_.context->set_input_probe([this](auto lists, auto sequence, auto queue) {
                 rt::compute_probe::inspect(state_, lists, sequence, queue);
             });

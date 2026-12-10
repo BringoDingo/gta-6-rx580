@@ -26,7 +26,7 @@ int tally() {
     t.add(mb::Consumer::geometry, 4 * kMiB, false);
     t.add(mb::Consumer::geometry, 4 * kMiB, false);
     t.add(mb::Consumer::sampled, 3 * kMiB, false);
-    t.add(mb::Consumer::render_target, 8 * kMiB, false);
+    t.add(mb::Consumer::render_target, 8 * kMiB, false, true);
     t.add(mb::Consumer::other, 1 * kMiB, false);
     t.add(mb::Consumer::count, 2 * kMiB, false);  // out of range: other
     t.add(mb::Consumer::windows, 6 * kMiB, true);  // imported: not allocated by us
@@ -37,6 +37,8 @@ int tally() {
     EXPECT(t.count[std::size_t(mb::Consumer::other)] == 2);
     EXPECT(t.bytes[std::size_t(mb::Consumer::windows)] == 0);
     EXPECT(t.imported_bytes == 6 * kMiB && t.imported_count == 1);
+    EXPECT(t.card[std::size_t(mb::Consumer::render_target)] == 8 * kMiB);
+    EXPECT(t.card[std::size_t(mb::Consumer::geometry)] == 0);
     std::uint64_t sum = 0;
     for (std::size_t i = 0; i < mb::kConsumers; ++i) sum += t.bytes[i];
     EXPECT(sum == t.total());
@@ -78,7 +80,7 @@ int text() {
     mb::Tally t;
     t.add(mb::Consumer::arena, 4095 * kMiB, false);
     t.add(mb::Consumer::geometry, 3867 * kMiB, false);
-    t.add(mb::Consumer::render_target, 1180 * kMiB, false);
+    t.add(mb::Consumer::render_target, 1180 * kMiB, false, true);
     t.add(mb::Consumer::other, 819 * kMiB, false);
     t.add(mb::Consumer::other, 206 * kMiB, true);
     mb::DeviceShare share;
@@ -99,6 +101,8 @@ int text() {
     EXPECT(contains(line, "imported 206 MiB (1)"));
     EXPECT(contains(line, "bindless tables 2 MiB"));
     EXPECT(contains(line, "shader modules 12 MiB SPIR-V"));
+    EXPECT(contains(line, "; on the card 1180 MiB: arena 0/4095, geometry copies 0/3867,"));
+    EXPECT(contains(line, ", render targets and depth 1180/1180, other 0/819"));
     // Without an arena the bracket is left out.
     const std::string bare = mb::format(t, mb::DeviceShare{}, 0);
     EXPECT(!contains(bare, "reserved"));

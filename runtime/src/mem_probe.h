@@ -547,7 +547,9 @@ inline void sample(const DeviceFacts& facts) {
                 type_bytes[i] += a.bytes;
             }
             if (a.mapped && !a.imported) vk_mapped.push_back({a.mapped, a.mapped + a.mapped_bytes});
-            tally.add(a.consumer, a.bytes, a.imported);
+            tally.add(a.consumer, a.bytes, a.imported,
+                      i < facts.memory.memoryTypeCount &&
+                          (facts.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
         }
         modules = s.modules.size();
         module_bytes = s.module_bytes;

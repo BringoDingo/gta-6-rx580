@@ -1987,6 +1987,17 @@ public:
         const auto it = device_fault_->pipeline_names.find(id);
         return it == device_fault_->pipeline_names.end() ? nullptr : it->second[0];
     }
+    // A graphics pipeline's shaders by name, "vs+ps" or "ms+ps" ("" if it has none registered): what the input probe
+    // matches a draw by. Diagnostic: the names are registered only when a diagnostic asks for them.
+    std::string diagnostic_graphics_label(std::uintptr_t id) {
+        std::shared_lock lock(pipeline_mutex_);
+        if (!device_fault_) return {};
+        const auto it = device_fault_->pipeline_names.find(id);
+        if (it == device_fault_->pipeline_names.end()) return {};
+        std::string label = it->second[0] ? it->second[0] : "?";
+        if (it->second[2]) label += std::string("+") + it->second[2];
+        return label;
+    }
     void set_before_execute(std::function<void()> before) { before_execute_ = std::move(before); }
     // Called at the end of every ExecuteCommandLists replay that called before_execute_, however it returns: by then
     // the submissions it made are recorded, so submitted_retire_ticket() covers them.

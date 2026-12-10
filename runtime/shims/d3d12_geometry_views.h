@@ -8,6 +8,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -264,6 +266,165 @@ private:
             add(" of %u", over);
         }
         std::fprintf(stderr, "%s\n", text);
+    }
+    // LOCAL DIAGNOSTIC (LEONIDA_GEOMETRY_STALE_CHECK=<seconds>[,<tiles>], default tiles 2048): stale copies. Every
+    // <seconds>, at the start of a refresh, the next <tiles> watched tiles (a cursor walks them all in turn) are read
+    // from title memory and hashed while the watch calls them unwritten since their last copy. A refresh copies a
+    // tile only when the watch reports a write (update()), so a tile whose bytes change while its write version stays
+    // the same was written unseen, and every copy over it (its page, the views of their own) keeps the old bytes until
+    // some later write is seen. Logged once per tile: "[rt] geometry stale:", with the copies over it, when it was
+    // last copied (-1: before the check knew), and the window the unseen write fell in; "[rt] geometry stale caught
+    // up:" when a later write is seen and refresh copies it again. A paged tile's page is also compared with title
+    // memory directly. Tiles left for retry over 10 s (a write seen but not yet copied) are logged once as well.
+    struct StaleTile {
+        std::uint64_t version{}, hash{};
+        double since{-1}, copied{-1};  // since: when this hash was first taken at this version
+        bool open{};                   // reported stale and not copied again yet
+        double retry_since{-1};
+        bool retry_logged{};
+    };
+    std::unordered_map<Address, StaleTile> stale_;
+    std::vector<std::uint8_t> stale_scratch_;
+    std::chrono::steady_clock::time_point stale_checked_{}, stale_start_{std::chrono::steady_clock::now()};
+    Address stale_cursor_{};
+    std::uint64_t stale_checks_{}, stale_tiles_{}, stale_open_{}, stale_caught_{}, stale_pages_differ_{};
+    std::size_t stale_lines_{};
+    struct StaleSetting {
+        double seconds = 0;  // 0: off
+        std::size_t tiles = 2048;
+    };
+    static const StaleSetting& stale_setting() {
+        static const StaleSetting value = [] {
+            StaleSetting out;
+            const char* v = std::getenv("LEONIDA_GEOMETRY_STALE_CHECK");
+            if (!v || !*v) return out;
+            char* end = nullptr;
+            out.seconds = std::strtod(v, &end);
+            if (end && *end == ',') out.tiles = std::max<std::size_t>(1, std::strtoull(end + 1, nullptr, 10));
+            if (!(out.seconds > 0)) out.seconds = 0;
+            return out;
+        }();
+        return value;
+    }
+    double stale_clock() const {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - stale_start_).count();
+    }
+    static std::uint64_t stale_hash(const std::uint8_t* data, std::size_t size) {
+        std::uint64_t h = 0x9e3779b97f4a7c15ull;
+        for (std::size_t i = 0; i + 8 <= size; i += 8) {
+            std::uint64_t w;
+            std::memcpy(&w, data + i, 8);
+            h = (h ^ w) * 0xff51afd7ed558ccdull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+    // A written tile was copied again by refresh (the switch on): a stale record of it is closed.
+    void stale_copied(Address va, std::uint64_t version) {
+        if (stale_setting().seconds <= 0) return;
+        auto& st = stale_[va];
+        const double t = stale_clock();
+        if (st.open) {
+            st.open = false;
+            ++stale_caught_;
+            if (stale_lines_ < 400) {
+                ++stale_lines_;
+                std::fprintf(stderr, "[rt] geometry stale caught up: tile 0x%llx copied again at t=%.1f s (stale since "
+                             "t<=%.1f)\n", static_cast<unsigned long long>(va), t, st.since);
+            }
+        }
+        st.copied = t;
+        st.version = version;
+        st.hash = 0;
+        st.since = -1;
+    }
+    template<class Copy>
+    void check_stale(Copy& copy) {  // mutex_ held
+        const auto& setting = stale_setting();
+        if (setting.seconds <= 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - stale_checked_).count() < setting.seconds) return;
+        stale_checked_ = now;
+        ++stale_checks_;
+        const double t = stale_clock();
+        stale_scratch_.resize(tile_size);
+        std::size_t looked = 0, hashed = 0, unreadable = 0, found = 0, pages = 0;
+        auto it = tiles_.lower_bound(stale_cursor_);
+        for (std::size_t n = 0; n < setting.tiles && n < tiles_.size(); ++n) {
+            if (it == tiles_.end()) it = tiles_.begin();
+            const Address va = it->first;
+            const Tile& tile = it->second;
+            ++it;
+            ++looked;
+            auto& st = stale_[va];
+            if (tile.retry) {
+                if (st.retry_since < 0) st.retry_since = t;
+                if (t - st.retry_since > 10 && !st.retry_logged && stale_lines_ < 400) {
+                    st.retry_logged = true;
+                    ++stale_lines_;
+                    std::fprintf(stderr, "[rt] geometry stale: tile 0x%llx left for retry since t=%.1f s (a write seen, "
+                                 "not copied yet), %zu views\n", static_cast<unsigned long long>(va), st.retry_since,
+                                 tile.views.size());
+                }
+                continue;
+            }
+            st.retry_since = -1;
+            if (written_since(tile)) continue;  // a write the watch saw: the next refresh copies it
+            if (copy(stale_scratch_.data(), reinterpret_cast<const std::uint8_t*>(va), tile_size) !=
+                    GeometryCopy::copied ||
+                written_since(tile)) {
+                ++unreadable;
+                continue;
+            }
+            ++hashed;
+            const std::uint64_t h = stale_hash(stale_scratch_.data(), tile_size);
+            const auto* page = pages_.find(va);
+            if (page && !page->stale && page->version == tile.version &&
+                std::memcmp(page->data, stale_scratch_.data(), tile_size)) {
+                ++pages;
+                ++stale_pages_differ_;
+            }
+            if (st.version != tile.version || st.since < 0) {  // first look at this version
+                if (st.version != tile.version) st.copied = -1;  // copied before the check knew
+                st.version = tile.version;
+                st.hash = h;
+                st.since = t;
+                continue;
+            }
+            if (st.hash == h || st.open) continue;
+            st.open = true;
+            ++found;
+            ++stale_open_;
+            if (stale_lines_ >= 400) continue;
+            ++stale_lines_;
+            char text[768];
+            int w = std::snprintf(text, sizeof(text), "[rt] geometry stale: tile 0x%llx changed unseen between t=%.1f "
+                                  "and t=%.1f s, last copied t=%.1f, version %llu, page %s; views",
+                                  static_cast<unsigned long long>(va), st.since, t, st.copied,
+                                  static_cast<unsigned long long>(tile.version),
+                                  !page ? "none" : page->stale ? "stale" :
+                                  std::memcmp(page->data, stale_scratch_.data(), tile_size) ? "differs" : "matches");
+            std::size_t listed = 0;
+            for (const auto id : tile.views) {
+                if (id >= views_.size() || !views_[id].alive) continue;
+                if (++listed > 6) break;
+                const View& v = views_[id];
+                if (w >= 0 && std::size_t(w) < sizeof(text))
+                    w += std::snprintf(text + w, sizeof(text) - w, " 0x%llx+0x%zx%s",
+                                       static_cast<unsigned long long>(v.source), v.size, v.paged ? "(paged)" : "");
+            }
+            std::fprintf(stderr, "%s (%zu)\n", text, tile.views.size());
+            st.hash = h;  // a further change is not reported again while open
+        }
+        stale_cursor_ = it == tiles_.end() ? 0 : it->first;
+        stale_tiles_ += hashed;
+        std::fprintf(stderr, "[rt] geometry stale check %llu t=%.0f s: %zu tiles looked at, %zu hashed, %zu unreadable, "
+                     "%zu newly stale, %zu paged pages differ from title memory; so far %llu stale, %llu caught up, "
+                     "%llu page differences; %.1f ms\n", static_cast<unsigned long long>(stale_checks_), t, looked,
+                     hashed, unreadable, found, pages, static_cast<unsigned long long>(stale_open_),
+                     static_cast<unsigned long long>(stale_caught_),
+                     static_cast<unsigned long long>(stale_pages_differ_),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count());
     }
     template<class Copy>
     void check_pages(Copy& copy) {  // mutex_ held
@@ -1248,6 +1409,7 @@ public:
         std::unique_lock lock(mutex_);
         ++submissions_;
         check_pages(copy);
+        check_stale(copy);
         auto now = leonida::geometry_writes::state().serial.load(std::memory_order_acquire);
         if (serial_ == now && !retry_) return;
         const auto start = std::chrono::steady_clock::now();
@@ -1304,6 +1466,7 @@ public:
             const auto tile_it = tiles_.find(va);
             if (tile_it == tiles_.end()) continue;
             Tile& tile = tile_it->second;
+            stale_copied(va, tile.version);
             const std::uint8_t* read = nullptr;
             bool read_done = false;
             if (auto* page = pages_.find(va)) {  // once, however many views cover it
