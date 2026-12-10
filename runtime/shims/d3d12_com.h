@@ -273,6 +273,9 @@ struct VulkanDeviceInfo {
     // VK_EXT_memory_budget is enabled on `device`: vulkan_vram_budget reads the GPU memory in use and the budget
     // from it (the title HUD's VRAM figure). Without it that figure is not available.
     bool memory_budget = false;
+    // LEONIDA_MEMORY_PRIORITY=1 and VK_EXT_memory_priority's memoryPriority feature: allocations may carry a priority
+    // (textures the GPU writes take the highest, so the OS moves other memory off the card first). Off: no priority.
+    bool memory_priority = false;
     std::uint32_t max_draw_indirect_count = 1;
 };
 

@@ -143,6 +143,7 @@ measured at 3 to 35 ms per submission and is the main CPU cost being tracked.
 | `LEONIDA_ARENA_CACHED=1` | arena in host-cached system memory; no gain (bis58), leave off |
 | `LEONIDA_HEAP_ANSWERS_KEEP=1` | keeps console heap V# answers across submissions (`src/console_heap_answer_cache.h`); V# resolve 6.9 to 0.9 ms a submission in bis73 |
 | `LEONIDA_SHADOW_RO_KEEP=1` | pages the title itself keeps read-only are copied once and then passed over until a change is noted; shadow walk 13.6 to 4.9 ms in bis74. Experimental: keep off until a verifying mode has run |
+| `LEONIDA_MEMORY_PRIORITY=1` | textures the GPU writes (render targets, depth, compute outputs) at memory priority 1.0, the rest at 0.5, through `VK_EXT_memory_priority` and `VK_EXT_pageable_device_local_memory`; off by default. Tested in bis82: it did not make `lib_cs_01891` cheap (318 ms a frame). Kept for when card memory is less full |
 
 `GeometryViews` (`runtime/shims/d3d12_geometry_views.h`) holds the geometry copies. A write beside a tile that has a
 read in flight is now reported again on the next refresh (`877ef146c`, test 4b in `runtime/test/geometry_views_test.cpp`).
@@ -157,7 +158,7 @@ to 230 per submission down to 0), and shadow-walk timers report where the submit
 
 | Variable | Kind | Effect |
 | --- | --- | --- |
-| `LEONIDA_GPU_PROFILE=<seconds>` | diagnostic | GPU time per shader from timestamp queries, per queue and kind; turns on the device-fault diagnostics object |
+| `LEONIDA_GPU_PROFILE=<seconds>` | diagnostic | GPU time per shader from timestamp queries, per queue and kind; turns on the device-fault diagnostics object. Each report also gives card memory in use against its budget (`[rt] gpu profile memory`) |
 | `LEONIDA_CAPTURE_AFTER=<frame>` | diagnostic | frame captures start at a given presented frame |
 | `LEONIDA_CAPTURE_RING` + `LEONIDA_CAPTURE_LIMIT` | diagnostic | keep only the last N captures in a ring of files |
 | `boot.ps1 -NoD3d12Trace` | diagnostic | leaves out the per-call API trace |

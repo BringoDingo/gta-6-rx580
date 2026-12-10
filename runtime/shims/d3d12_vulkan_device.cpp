@@ -8820,7 +8820,7 @@ struct DeviceState {
     VkDeviceMemory allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
                             VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags* chosen = nullptr,
                             bool device_address = false, std::uint32_t* chosen_type = nullptr,
-                            VkImage dedicated_image = VK_NULL_HANDLE) const {
+                            VkImage dedicated_image = VK_NULL_HANDLE, float priority = -1.0f) const {
         VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         for (const std::uint32_t i :
@@ -8832,6 +8832,13 @@ struct DeviceState {
                 dedicated.image = dedicated_image;
                 dedicated.pNext = allocate.pNext;
                 allocate.pNext = &dedicated;
+            }
+            // LEONIDA_MEMORY_PRIORITY: a priority only when the caller gives one and the device enabled the feature.
+            VkMemoryPriorityAllocateInfoEXT priority_info{VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT};
+            if (priority >= 0.0f && info.memory_priority) {
+                priority_info.priority = (std::min)(priority, 1.0f);
+                priority_info.pNext = allocate.pNext;
+                allocate.pNext = &priority_info;
             }
             allocate.allocationSize = requirements.size;
             allocate.memoryTypeIndex = i;
@@ -8872,6 +8879,20 @@ struct DeviceState {
                 }
             }
             if (allocated == VK_ERROR_OUT_OF_HOST_MEMORY) failures.fetch_add(1, std::memory_order_relaxed);
+            if (allocated == VK_SUCCESS && allocate.pNext == &priority_info) {
+                // What took a priority, at every further 128 MiB: how much of the card the switch protects.
+                static std::atomic<std::uint64_t> prioritized{0}, prioritized_count{0}, next_priority_log{0};
+                const std::uint64_t now_bytes =
+                    prioritized.fetch_add(requirements.size, std::memory_order_relaxed) + requirements.size;
+                prioritized_count.fetch_add(1, std::memory_order_relaxed);
+                std::uint64_t threshold = next_priority_log.load(std::memory_order_relaxed);
+                if (now_bytes >= threshold &&
+                    next_priority_log.compare_exchange_strong(threshold, threshold + (128ull << 20)))
+                    std::fprintf(stderr,
+                                 "[rt] memory priority: %.2f GiB in %llu allocations at priority %.2f (memory type %u)\n",
+                                 now_bytes / double(1ull << 30), static_cast<unsigned long long>(prioritized_count.load()),
+                                 double(priority_info.priority), i);
+            }
             if (allocated == VK_SUCCESS) {
                 // Device memory the runtime has allocated for resources, logged at every further 256 MiB, with the
                 // allocation that crossed the line: where a title's GPU memory goes.
@@ -10453,7 +10474,8 @@ public:
                     return E_OUTOFMEMORY;
                 }
                 if (!retry) {
-                    memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
+                    memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_,
+                                               false, nullptr, VK_NULL_HANDLE, gpu_written_priority());
                     if (memory_ && vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) == VK_SUCCESS) break;
                     if (memory_) { vk.vkFreeMemory(device_.info.device, memory_, nullptr); memory_ = VK_NULL_HANDLE; }
                     retry = host_transfer_;  // a failed allocation/bind retries on the staging path too
@@ -10610,6 +10632,16 @@ private:
         return true;
     }
 
+    // LEONIDA_MEMORY_PRIORITY: a texture the GPU writes itself (render target, depth buffer, unordered access) takes
+    // the highest memory priority, so under pressure the OS moves other memory off the card first; anything else
+    // keeps the default (-1: none given). allocate() ignores it unless the device enabled the feature.
+    float gpu_written_priority() const {
+        constexpr D3D12_RESOURCE_FLAGS written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        return (desc_.Flags & written) ? 1.0f : -1.0f;
+    }
+
     bool bind_texture_memory(bool stream, std::uint32_t allowed_types, VkMemoryRequirements& requirements,
                              std::uint32_t& type) {
         auto& vk = device_.context->vk;
@@ -10645,7 +10677,8 @@ private:
             auto selected = requirements;
             selected.memoryTypeBits &= allowed_types;
             memory_ = device_.allocate(selected, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_, false,
-                                       &type, dedicated.requiresDedicatedAllocation ? image_ : VK_NULL_HANDLE);
+                                       &type, dedicated.requiresDedicatedAllocation ? image_ : VK_NULL_HANDLE,
+                                       gpu_written_priority());
         }
         if (!pooled_image_ && (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)) {
             if (memory_) vk.vkFreeMemory(device_.info.device, memory_, nullptr);
@@ -24586,6 +24619,52 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     // Optional: VK_EXT_memory_budget gives the GPU memory in use and the budget (vulkan_vram_budget, the title HUD).
     info.memory_budget = has_device_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (info.memory_budget) device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // LEONIDA_MEMORY_PRIORITY=1 (off by default): memory priorities, for a full card. With VK_EXT_memory_priority each
+    // allocation may carry a priority (default 0.5); textures the GPU writes itself (render targets, depth buffers,
+    // compute outputs) take 1.0 (Resource::bind_texture_memory). VK_EXT_pageable_device_local_memory, when present,
+    // lets the driver page device-local memory by those priorities, so under pressure the OS moves other memory off
+    // the card before them. On a card whose memory is nearly all in use (bis81: 97% of its budget), whether the
+    // costly level of a pass is its inputs being moved out is what this tests.
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT priority_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+    if (char priority_switch[2]{};
+        GetEnvironmentVariableA("LEONIDA_MEMORY_PRIORITY", priority_switch, sizeof(priority_switch)) == 1 &&
+        priority_switch[0] == '1') {
+        const bool has_priority = has_device_extension(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+        const bool has_pageable =
+            has_priority && has_device_extension(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+        bool pageable = false;
+        if (has_priority) {
+            VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_query{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+            VkPhysicalDeviceMemoryPriorityFeaturesEXT priority_query{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT, has_pageable ? &pageable_query : nullptr};
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &priority_query};
+            vkGetPhysicalDeviceFeatures2(info.physical, &query);
+            if (priority_query.memoryPriority) {
+                info.memory_priority = true;
+                device_extensions.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+                priority_features.memoryPriority = VK_TRUE;
+                priority_features.pNext = const_cast<void*>(device_info.pNext);
+                device_info.pNext = &priority_features;
+                if (has_pageable && pageable_query.pageableDeviceLocalMemory) {
+                    pageable = true;
+                    device_extensions.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+                    pageable_features.pageableDeviceLocalMemory = VK_TRUE;
+                    pageable_features.pNext = const_cast<void*>(device_info.pNext);
+                    device_info.pNext = &pageable_features;
+                }
+            }
+        }
+        std::fprintf(stderr, "[rt] memory priority: %s%s\n",
+                     info.memory_priority ? "on (textures the GPU writes take 1.0, others 0.5)"
+                                          : "unavailable (no VK_EXT_memory_priority memoryPriority); switch has no effect",
+                     info.memory_priority ? (pageable ? "; pageable device-local memory on"
+                                                      : "; VK_EXT_pageable_device_local_memory unavailable")
+                                          : "");
+    }
     leonida::DeviceFaultFeatures fault_features;
     const bool aftermath = leonida::aftermath::enable();  // already on, before the instance: see above
     char device_fault[2]{};
