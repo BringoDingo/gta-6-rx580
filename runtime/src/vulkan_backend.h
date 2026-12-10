@@ -1407,6 +1407,9 @@ public:
                                                    std::size_t count, const ClampBatchTable& table) {
             indirect_clamp_->emit_batch(command_buffer, jobs, count, table);
         };
+        replay_.set_indirect_clamp_census_row = [this](const ClampedIndirect& job, std::uint32_t row) {
+            indirect_clamp_->set_census_row(job, row);
+        };
     }
     VkDevice device() const { return device_; }
 

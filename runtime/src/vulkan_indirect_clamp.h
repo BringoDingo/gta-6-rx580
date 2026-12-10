@@ -109,6 +109,11 @@ inline bool indirect_clamp_batch_enabled() {
 // The most calls one batched clamp dispatch covers: its table (96 bytes a call) fits one vkCmdUpdateBuffer.
 inline constexpr std::uint32_t indirect_clamp_max_batch_jobs = 512;
 
+// LOCAL DIAGNOSTIC (geometry_census.h), LEONIDA_CLAMP_BATCH=1: ClampedIndirect::census of a batched call whose census
+// counters the pass counts but whose row the replay only knows when it reaches the call, after the batch was recorded
+// (IndirectArgumentClamp::set_census_row gives it then; a call never reached keeps no row and adds to none).
+inline constexpr std::uint32_t indirect_clamp_census_row_later = 0xffffffffu;
+
 // The largest scratch allocation accepted for one ExecuteIndirect call.
 inline constexpr std::uint64_t indirect_clamp_max_scratch_bytes = std::uint64_t(64) << 20;
 
@@ -326,10 +331,14 @@ public:
     // Records the passes of `count` prepared calls at once (LEONIDA_CLAMP_BATCH=1): each call's counters filled, one
     // barrier, one dispatch (more only past the device's group limit) over `table`, the counters copied back, one
     // barrier. Emitted where the first of the calls would emit its own pass; the records it writes are those `emit`
-    // writes for each call. A call the table cannot hold (no table, past its size, a census call, a stride too wide
-    // for 32-bit indexing) sends the whole run back to a pass per call, in order.
+    // writes for each call. A call the table cannot hold (no table, past its size, a stride too wide for 32-bit
+    // indexing) sends the whole run back to a pass per call, in order.
     void emit_batch(VkCommandBuffer cb, const ClampedIndirect* const* jobs, std::size_t count,
                     const ClampBatchTable& table);
+
+    // LOCAL DIAGNOSTIC: the census row whose totals a recorded call's census counters go to when its submission
+    // completes (a call emitted with census indirect_clamp_census_row_later). Before the submission is released.
+    void set_census_row(const ClampedIndirect& job, std::uint32_t row);
 
     // What emit and emit_batch recorded since the process started: passes, dispatches and barriers (diagnostics and
     // the tests' measure of the batching).
@@ -803,13 +812,19 @@ inline void IndirectArgumentClamp::fill_counters(VkCommandBuffer cb, const Clamp
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset, job.list_budget == job.stats + 16 ? 20 : 16, 0);
     // Words 8-15: the mesh and dispatch counters.
     fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset + 32, 32, 0);
-    // Words 16-31: the census counters (geometry_census.h), and which row the slot's words belong to.
+    // Words 16-31: the census counters (geometry_census.h), and which row the slot's words belong to (a batched call
+    // whose row comes later gets it from set_census_row).
     if (job.census) {
         fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(cb, job.buffer, job.stats_scratch_offset + 64, 64, 0);
-        std::lock_guard lock(mutex_);
-        for (auto& area : areas_)
-            if (area.buffer == job.stats_buffer && job.stats_buffer) area.rows[job.stats_offset / HostArea::slot_bytes] = job.census;
+        if (job.census != indirect_clamp_census_row_later) set_census_row(job, job.census);
     }
+}
+
+inline void IndirectArgumentClamp::set_census_row(const ClampedIndirect& job, std::uint32_t row) {
+    if (!job.stats_buffer || row == indirect_clamp_census_row_later) return;
+    std::lock_guard lock(mutex_);
+    for (auto& area : areas_)
+        if (area.buffer == job.stats_buffer) area.rows[job.stats_offset / HostArea::slot_bytes] = row;
 }
 
 inline VkBufferCopy IndirectArgumentClamp::counters_copy(const ClampedIndirect& job) {
@@ -878,7 +893,7 @@ inline void IndirectArgumentClamp::emit_batch(VkCommandBuffer cb, const ClampedI
     for (std::size_t i = 0; i < count; ++i) {
         const ClampedIndirect& job = *jobs[i];
         const std::uint64_t job_groups = (std::uint64_t(job.max_records) + 63) / 64;
-        if (!table.buffer || !update || entries.size() >= table.jobs || job.census || !job.max_records ||
+        if (!table.buffer || !update || entries.size() >= table.jobs || !job.max_records ||
             job.max_records > detail::indirect_clamp_index_limit(job) || groups + job_groups > UINT32_MAX) {
             alone.push_back(&job);
             continue;
@@ -890,7 +905,7 @@ inline void IndirectArgumentClamp::emit_batch(VkCommandBuffer cb, const ClampedI
         batched.push_back(&job);
         groups += job_groups;
     }
-    // A call the table cannot hold (rare: a census call, a huge stride, a run past the table) sends the whole run
+    // A call the table cannot hold (rare: a huge stride, a run past the table) sends the whole run
     // back to a pass per call, in the list's order, so the list's first call still zeroes the work budget before any
     // other charges it. A single call needs no table either.
     if (!alone.empty() || entries.size() < 2) {

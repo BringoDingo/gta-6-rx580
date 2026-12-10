@@ -1388,6 +1388,9 @@ struct ReplayFunctions {
     std::function<bool(std::uint32_t, ClampBatchTable&)> prepare_indirect_clamp_batch;
     std::function<void(VkCommandBuffer, const ClampedIndirect* const*, std::size_t, const ClampBatchTable&)>
         emit_indirect_clamp_batch;
+    // LOCAL DIAGNOSTIC, LEONIDA_CLAMP_BATCH=1 with the geometry census: gives a batched call its census row once the
+    // replay reaches the call (IndirectArgumentClamp::set_census_row). Unset: no batching while the census runs.
+    std::function<void(const ClampedIndirect&, std::uint32_t)> set_indirect_clamp_census_row;
     bool external_graphics_scope = false;  // Caller supplies the rendering scope, pipeline and bindings for legacy draws.
     bool require_indirect_clamp = false;  // an enabled device refuses an indirect if scratch preparation fails
     // Optional VK_KHR_acceleration_structure: BuildRaytracingAccelerationStructure.
@@ -3397,13 +3400,14 @@ inline bool clamp_may_pass(const Command& command) {
 // dispatch and three barriers each. A run starts at a command that records a clamp and goes on over the commands a
 // clamp may pass (clamp_may_pass), taking the clamp of every command it reaches that records one, up to
 // indirect_clamp_max_batch_jobs; the command that ends it may still be in it (its clamp runs before it either way).
-// Off with the geometry census, whose clamps take their row when they are recorded. A run whose table cannot be had
-// keeps a pass per call.
+// With the geometry census, a census row is known only when the replay reaches its command: the batch counts every
+// call's census counters, and each later command of the run hands its row over when it is reached
+// (set_indirect_clamp_census_row; no batching without it). A run whose table cannot be had keeps a pass per call.
 inline void plan_indirect_clamp_batches(std::span<const Command> commands, PreparedList& out,
                                         const ReplayFunctions& vk) {
     out.clamp_batches.clear();
-    if (!indirect_clamp_batch_enabled() || census::enabled() || !vk.prepare_indirect_clamp_batch ||
-        !vk.emit_indirect_clamp_batch)
+    if (!indirect_clamp_batch_enabled() || (census::enabled() && !vk.set_indirect_clamp_census_row) ||
+        !vk.prepare_indirect_clamp_batch || !vk.emit_indirect_clamp_batch)
         return;
     std::vector<std::uint32_t> run;
     for (std::size_t i = 0; i < commands.size(); ++i) {
@@ -3426,21 +3430,32 @@ inline void plan_indirect_clamp_batches(std::span<const Command> commands, Prepa
 }
 
 // Records command `p`'s clamp pass: alone, as the head of its batch (every clamp of the run), or not at all when its
-// batch's head already did.
+// batch's head already did. `census`: the census counts this list (LOCAL DIAGNOSTIC), so the later calls of a batch
+// count their census counters too, their rows given when the replay reaches them (census_row_later).
 inline void emit_command_clamp(const PreparedList& prepared, const Prepared& p, const ClampedIndirect& job,
-                               VkCommandBuffer command_buffer, const ReplayFunctions& vk) {
+                               VkCommandBuffer command_buffer, const ReplayFunctions& vk, bool census = false) {
     if (p.clamp_batched) return;
     if (p.clamp_batch == Prepared::no_clamp_batch) {
         vk.emit_indirect_clamp(command_buffer, job);
         return;
     }
     const PreparedList::ClampBatch& batch = prepared.clamp_batches[p.clamp_batch];
+    std::vector<ClampedIndirect> later;
+    later.reserve(batch.commands.size());
+    for (std::size_t k = 1; k < batch.commands.size(); ++k) {
+        later.push_back(prepared.commands[batch.commands[k]].indirect_clamp);
+        later.back().census = census ? indirect_clamp_census_row_later : 0u;
+    }
     std::vector<const ClampedIndirect*> jobs;
     jobs.reserve(batch.commands.size());
     jobs.push_back(&job);
-    for (std::size_t k = 1; k < batch.commands.size(); ++k)
-        jobs.push_back(&prepared.commands[batch.commands[k]].indirect_clamp);
+    for (const ClampedIndirect& other : later) jobs.push_back(&other);
     vk.emit_indirect_clamp_batch(command_buffer, jobs.data(), jobs.size(), batch.table);
+}
+
+// A batched call's census row, once the replay reaches it (its pass was recorded by its batch's head).
+inline void give_batched_clamp_census_row(const Prepared& p, std::uint32_t row, const ReplayFunctions& vk) {
+    if (p.clamp_batched && row && vk.set_indirect_clamp_census_row) vk.set_indirect_clamp_census_row(p.indirect_clamp, row);
 }
 
 }  // namespace detail
@@ -5782,9 +5797,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                     if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
                     ClampedIndirect job = p.indirect_clamp;
                     job.census = row;
-                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk);
+                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk, counting);
                     if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 }
+                detail::give_batched_clamp_census_row(p, row, vk);
                 begin_statistics();
             }
             // What the indirect command reads: the clamped scratch, the application's own buffer, or for a counted
@@ -6053,9 +6069,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                     if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::clamp);
                     ClampedIndirect job = p.indirect_clamp;
                     job.census = row;
-                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk);
+                    detail::emit_command_clamp(prepared, p, job, command_buffer, vk, counting);
                     if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 }
+                detail::give_batched_clamp_census_row(p, row, vk);
                 begin_statistics();
             }
             if constexpr (Checkpoints)

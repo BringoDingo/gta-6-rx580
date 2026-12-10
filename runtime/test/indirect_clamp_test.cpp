@@ -711,7 +711,10 @@ int main() {
             leonida::IndirectArgumentClamp::Counters counters{};
             leonida::IndirectArgumentClamp::Recorded recorded{};
         };
-        const auto clamp_all = [&](bool batched, Result& result) {
+        // `rows` (one census row per call, or null): the calls count their census counters for those rows. Batched,
+        // the first call has its row when the batch is recorded and the others get theirs afterwards
+        // (set_census_row), as the replay hands them over when it reaches each command.
+        const auto clamp_all = [&](bool batched, Result& result, const std::uint32_t* rows = nullptr) {
             const auto counters_before = clamp.counters();
             const auto recorded_before = clamp.recorded();
             std::vector<VkBufferCopy> regions;
@@ -730,6 +733,7 @@ int main() {
                     jobs[c].index_bound = call.index_bound;
                     jobs[c].mesh_vertices_per_group = call.mesh_vertices;
                     jobs[c].mesh_group_cap = call.mesh_cap;
+                    if (rows) jobs[c].census = batched && c ? leonida::indirect_clamp_census_row_later : rows[c];
                     const VkDeviceSize bytes = VkDeviceSize(call.records) * jobs[c].stride;
                     copies.push_back({jobs[c].buffer, VkBufferCopy{jobs[c].offset, out_at, bytes}});
                     out_at += bytes;
@@ -761,6 +765,8 @@ int main() {
                     return true;
                 });
                 if (!ok) return false;
+                if (rows && batched)
+                    for (std::size_t c = 1; c < jobs.size(); ++c) clamp.set_census_row(jobs[c], rows[c]);
                 const auto* read = static_cast<const std::uint32_t*>(out_map);
                 result.words.assign(read, read + out_at / 4);
             }  // the batch is released: its counters are read, as a completed submission's are
@@ -807,6 +813,44 @@ int main() {
                     static_cast<unsigned long long>(together.recorded.barriers),
                     static_cast<unsigned long long>(alone.counters.records_clamped),
                     static_cast<unsigned long long>(alone.counters.counts_clamped));
+
+        // 12. The same run with the geometry census counting it (LEONIDA_GEOMETRY_CENSUS with LEONIDA_CLAMP_BATCH):
+        //     one row per kind, each run in rows of its own. Batched, with all rows but the first given after the
+        //     batch is recorded, every row comes out as a pass per call fills it, and the run is still one batch.
+        auto& book = leonida::census::Book::get();
+        static const char* const alone_names[5] = {"census alone 0", "census alone 1", "census alone 2",
+                                                   "census alone 3", "census alone 4"};
+        static const char* const together_names[5] = {"census batched 0", "census batched 1", "census batched 2",
+                                                      "census batched 3", "census batched 4"};
+        std::uint32_t alone_rows[5], together_rows[5];
+        for (int k = 0; k < 5; ++k) {
+            leonida::census::Key key{leonida::census::Type::compute};
+            key.a = alone_names[k];
+            alone_rows[k] = book.id(key);
+            key.a = together_names[k];
+            together_rows[k] = book.id(key);
+        }
+        std::vector<std::uint32_t> rows_alone(plan.size()), rows_together(plan.size());
+        for (std::size_t c = 0; c < plan.size(); ++c) {
+            rows_alone[c] = alone_rows[plan[c].kind];
+            rows_together[c] = together_rows[plan[c].kind];
+        }
+        Result census_alone{}, census_together{};
+        CHECK(clamp_all(false, census_alone, rows_alone.data()));
+        CHECK(clamp_all(true, census_together, rows_together.data()));
+        CHECK(census_alone.words == alone.words && census_together.words == alone.words);
+        CHECK(census_together.recorded.batches == 1 && census_together.recorded.dispatches == 1);
+        std::uint64_t census_records = 0;
+        for (int k = 0; k < 5; ++k) {
+            const auto a = book.totals(alone_rows[k]), b = book.totals(together_rows[k]);
+            CHECK(a.lists > 0 && a.records > 0);
+            CHECK(a.lists == b.lists && a.zero_counts == b.zero_counts && a.records == b.records);
+            CHECK(a.empty == b.empty && a.unfilled == b.unfilled && a.work == b.work && a.cut == b.cut);
+            CHECK(a.largest == b.largest);
+            census_records += b.records;
+        }
+        std::printf("indirect_clamp_test: census with batching: 5 rows identical to a pass per call (%llu records)\n",
+                    static_cast<unsigned long long>(census_records));
     }
 
     // Every case above ran under validation when LEONIDA_VK_VALIDATION=1.
