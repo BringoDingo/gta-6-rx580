@@ -537,7 +537,25 @@ the cap.
 - Finding across these runs: in each run the tower is whole or broken from when the yard first appears and does not
   change afterwards, and the window frame lines go missing in the same runs. This points at the first load and copy of
   those models, not at the draws of later frames.
-- bis69 to bis72: notes not available here.
+- bis69 to bis72: the mesh ledger runs plus `LEONIDA_MESH_PROBE` from 1,150 s, limited to four pipelines
+  (`LEONIDA_MESH_PROBE_ONLY`: OctaSLOD_5fd19871, TransformD_8f670aab~15, Transform_4dbafe93~6, TransformD_c5fd36bb~23).
+  The probe keeps the mesh scratch in the system-memory arena and slows the run, so these runs are not on the standard
+  settings. Each saved three probe frames of about 295 passes, none dropped for room.
+
+| Run | Outcome | Watchtower | Frames a second |
+|---|---|---|---|
+| bis69 | full run, no faults | whole | 0.43 |
+| bis70 | crash at 497 s, a write fault in game code (as bis62), before the yard and the probe | - | - |
+| bis71 | full run, no faults | whole | 0.42 |
+| bis72 | full run, no faults | broken | 0.52 |
+
+  Result: nothing in the four pipelines' outputs separates whole from broken. Byte comparison is useless (no two
+  passes match even between whole runs), the share of never-written slot words is 48 to 49% in all three, and the
+  group and vertex lists differ as much between the two whole runs as between whole and broken. Across the three
+  whole (bis67, 69, 71) and two broken (bis68, 72) ledgers, 7 of about 266 measures separate the groups, 6 of them
+  skinned-person pipelines with 6 to 10% fewer draws when broken (could be chance at two runs). The probe read no
+  inputs: the descriptor tables a mesh pass reads lie in a console descriptor heap past the arena, which the probe did
+  not look in (fixed in `48abe1d85`, not yet run). The tower's own draws remain unidentified.
 
 ## 2026-12-09: kept V# answers (bis73) and the title's read-only pages kept (bis74)
 
@@ -571,3 +589,18 @@ the cap.
   `LEONIDA_SHADOW_RO_KEEP`, so bis74's tower is not the switch's doing.
 - After bis75: `8b1ad79fe` lets batching run with the census on (each later command of a run hands over its census
   row when the replay reaches it), so the next run with the switch can be compared with bis73 directly.
+
+## 2026-12-09: clamp batching with the census on (bis76)
+
+- bis76: bis73's settings (`LEONIDA_HEAP_ANSWERS_KEEP=1`, mesh ledger and census on) plus `LEONIDA_CLAMP_BATCH=1`,
+  build `8b1ad79fe`. Full 1800 s, no faults, no hardware error, no display reset. Lowest free RAM 4.0 GB, lowest free
+  C: 24.9 GB.
+- Batching acted. Over the last 30 profile blocks (5 frames each), direct-queue clamp passes went from 1.22 to 0.16
+  for each mesh-as-compute command (bis67 1.23, bis73 1.22, bis75 1.23), and their GPU time from 457 ms a block
+  (bis73) to 130 ms, about 65 ms a frame less.
+- Frame rate 0.51 frames a second at 1200 to 1800 s against bis73's 0.49, both with `lib_cs_01891` at its slow level
+  (327 and 325 ms a run). The clamp saving is about 3% of a frame of some 2 s, which is what the change in frame rate
+  shows; it is within the run-to-run spread on its own. Submitting thread per submission: heaps 12.2, shadows 18.8,
+  replay 13.3 ms (bis73 12.2, 20.9, 13.2).
+- Last frame: the prison-window view with the watchtower broken (cabin floating, no shaft), as in bis75. The
+  wrong-texture block on the character's back is there as before.

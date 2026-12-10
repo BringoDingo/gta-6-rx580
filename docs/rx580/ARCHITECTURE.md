@@ -34,7 +34,10 @@ no `VK_EXT_mesh_shader`, so those draws used to be skipped.
 
 `LEONIDA_CLAMP_BATCH=1` (off by default, `998fb907a`) clamps runs of up to 512 indirect calls with one dispatch and
 three barriers, instead of a dispatch and three barriers per call (about 3,700 passes a frame in bis67). Byte-identical
-to the one-pass-per-call path in `indirect_clamp_test`; not yet run in the game.
+to the one-pass-per-call path in `indirect_clamp_test`. Until `8b1ad79fe` it switched itself off while the geometry
+census was on, so bis75, which had the census on, never batched; since then a batch works with the census too (each
+later call gets its census row when the replay reaches it). In bis76 it cut the direct-queue clamp passes 7 to 8
+times and their GPU time by about 65 ms a frame.
 
 Known gap: about 30k to 100k indirect draws per run are still skipped because robust index binding is not available
 on this driver (STATUS.txt, hurdle 4).
@@ -188,7 +191,7 @@ All off unless set; local diagnostics, not for measured runs.
 | Variable | Effect |
 | --- | --- |
 | `LEONIDA_GEOMETRY_CENSUS=1` | counts geometry pages, views, bind and allocation failures, cap refusals |
-| `LEONIDA_MESH_PROBE=<seconds>` | samples mesh-as-compute inputs and outputs (bis40, bis41) |
+| `LEONIDA_MESH_PROBE=<seconds>` | samples mesh-as-compute inputs and outputs (bis40, bis41, bis69 to bis72); keeps the mesh scratch in the arena, so not for timing. `LEONIDA_MESH_PROBE_ONLY=<a,b,...>` limits it to passes whose shader names contain one of the pieces. Reads descriptor tables in console heaps since `48abe1d85` |
 | `LEONIDA_MESH_LEDGER=<seconds>` | logs every mesh-as-compute draw and every dropped draw of one frame, with the clamped record the GPU saw; needs the census (bis67, bis68) |
 | `LEONIDA_DIFF_SWAP=<seconds>` | alternates library programs with local variants every n seconds to compare their cost (bis59) |
 
