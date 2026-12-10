@@ -309,7 +309,39 @@ private:
     Address stale_cursor_{};
     std::uint64_t stale_checks_{}, stale_tiles_{}, stale_open_{}, stale_caught_{}, stale_pages_differ_{},
         stale_recommit_differ_{};
-    std::size_t stale_lines_{};
+    std::size_t stale_lines_{}, unreadable_lines_{};
+    std::set<Address> unreadable_logged_;  // starts of unreadable runs already logged
+    // A run of neighbouring tiles title memory could not be read for, built as the check walks (in address order).
+    struct UnreadableRun {
+        Address start{}, end{};
+        GeometryCopy why{};
+        std::size_t views{};
+        std::string first_views;
+    } run_{};
+    void unreadable_tile(Address va, GeometryCopy why, const Tile& tile, double t) {
+        if (run_.end == va && run_.why == why) {
+            run_.end = va + tile_size;
+            run_.views += tile.views.size();
+            return;
+        }
+        flush_unreadable(t);
+        run_ = {va, va + tile_size, why, tile.views.size(), stale_views(tile, 4)};
+    }
+    // Each unreadable run is logged once (by its start), with its views, so a broken run's tower geometry can be
+    // looked for in the tiles the check cannot see.
+    void flush_unreadable(double t) {
+        if (run_.end > run_.start && unreadable_lines_ < 1500 && unreadable_logged_.insert(run_.start).second) {
+            ++unreadable_lines_;
+            std::fprintf(stderr, "[rt] geometry stale unreadable: [0x%llx, 0x%llx) %llu tiles at t=%.1f s, %s, %zu views "
+                         "over them, first:%s\n", static_cast<unsigned long long>(run_.start),
+                         static_cast<unsigned long long>(run_.end),
+                         static_cast<unsigned long long>((run_.end - run_.start) / tile_size), t,
+                         run_.why == GeometryCopy::unreadable ? "not committed" :
+                         run_.why == GeometryCopy::interrupted ? "interrupted" : "written while read",
+                         run_.views, run_.first_views.c_str());
+        }
+        run_ = {};
+    }
     struct StaleSetting {
         double seconds = 0;  // 0: off
         std::size_t tiles = 2048;
@@ -401,6 +433,7 @@ private:
             if (written_since(tile)) continue;  // a write the watch saw: the next refresh copies it
             const auto got = copy(stale_scratch_.data(), reinterpret_cast<const std::uint8_t*>(va), tile_size);
             if (got != GeometryCopy::copied || written_since(tile)) {
+                unreadable_tile(va, got == GeometryCopy::copied ? GeometryCopy::copied : got, tile, t);
                 if (got == GeometryCopy::unreadable) ++not_committed;
                 else if (got == GeometryCopy::interrupted) ++interrupted;
                 else ++written_during;
@@ -480,6 +513,7 @@ private:
             std::fprintf(stderr, "%s (%zu)\n", text, tile.views.size());
             st.hash = h;  // a further change is not reported again while open
         }
+        flush_unreadable(t);
         stale_cursor_ = it == tiles_.end() ? 0 : it->first;
         stale_tiles_ += hashed;
         std::fprintf(stderr, "[rt] geometry stale check %llu t=%.0f s: %zu tiles looked at, %zu hashed, %zu unreadable "
