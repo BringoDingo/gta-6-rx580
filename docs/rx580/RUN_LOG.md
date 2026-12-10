@@ -498,3 +498,26 @@ loads and stores down, which is why unaligned views need the shifted page stores
   more than within one. The original fell from 327 to 36 ms at about 1,264 s with the tile counts unchanged, so tile
   count does not explain the levels. Bindless table 2,560 MiB from about 1,260 s; free RAM about 100 MB at the lowest.
   Watchtower whole in the frames looked at.
+
+## 2026-12-09: kept V# answers (bis73) and the title's read-only pages kept (bis74)
+
+- `LEONIDA_HEAP_ANSWERS_KEEP=1` (new, off by default) keeps the console heap's V# answers across submissions, dropped
+  by the same slot changes as the slot records (`src/console_heap_answer_cache.h`). Test `console_heap_answer_cache`
+  (randomized model, plus a control that must catch a stale answer).
+- bis73: the standard settings plus the switch, ran its full 1804 s, no faults, no hardware error. 1200 to 1800 s
+  against bis67: V# resolve 6.9 to 0.9 ms a submission, heaps 17.9 to 12.3. Answers 87 to 91% hits; the cache
+  (262,144 entries) filled and started again 20 times. Shadows rose 14.4 to 21.0 (write-back 5.1 to 9.3), replay 10.1
+  to 13.3; 0.55 against 0.49 frames a second, within the spread between runs. Watchtower whole at the end.
+- `LEONIDA_SHADOW_RO_KEEP=1` (new, off by default): a page the title keeps read-only itself is copied once, then
+  passed over until the title memory map notes a change to it, a kernel write pins it or xmem aliases it. Before, these
+  pages were queried and read again at every refresh (815 KiB a submission in bis73, 90% of the bytes copied). Tests
+  `d3d12_shadow_ro_keep` and `_off`.
+- bis74: bis73's settings plus `LEONIDA_SHADOW_RO_KEEP=1`, ran its full 1803 s, no faults, no hardware error. Last
+  third against bis73: shadow walk 13.6 to 4.9 ms a submission, copies 11.5 to 3.8, VirtualQuery 36 to 0.1 calls a
+  refresh, 2,864 KiB a submission passed over. Write-back rose again, 11.4 to 15.2 (it has risen run on run without the
+  switch: 6.6, 7.9, 11.4), so the shadows phase only fell 21.0 to 16.3; 0.49 frames a second in both.
+- In every late bis74 frame looked at, the watchtower's shaft is missing, as are the window frame and some people.
+  The tower was also only partly drawn in bis50, bis51, bis56 and bis58 without the switch, so this does not show the
+  switch serves stale pages, nor that it does not. One gap found and closed after the run: a kernel write opened by a
+  file shim between two refreshes left no mark (`reopen_range` now drops the page from the kept set). Keep the switch
+  off until a mode that copies anyway and logs every kept page whose bytes changed has run.
