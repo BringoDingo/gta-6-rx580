@@ -1947,6 +1947,87 @@ int check_shadow_keep_refill(Context& c) {
     return 0;
 }
 
+// LEONIDA_SHADOW_RO_KEEP (on or off, as the environment says): a slot-133 shadow over a page the title keeps read-only
+// itself. The title changes protection through TitleVirtualProtect, which notes title_memory_map; this test calls
+// VirtualProtect and notes the change itself where the shim would. Each submission copies the shadow back:
+//   1. read-only, noted: the first refresh copies it (1); 2. no change: 1 again (passed over when on);
+//   3. rewritten to 2 behind an UNNOTED protection change: when on the shadow keeps 1 (the page was passed over, which
+//      is what saves the walk its query and read), when off it reads 2 - a write that bypasses the title's shims is
+//      outside what the switch covers;
+//   4. the change noted: 2 either way; 5. rewritten to 3 with the protection changes noted, as the title does: 3.
+int check_shadow_ro_keep(Context& c) {
+    constexpr UINT64 kPage = 4096, kAt = 16;
+    const char* setting = std::getenv("LEONIDA_SHADOW_RO_KEEP");
+    const bool keep = setting && std::strcmp(setting, "1") == 0;
+    auto* pages = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, 2 * kPage, MEM_TOP_DOWN | MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    EXPECT(pages);
+    pages[kAt] = 1;
+    const auto protect = [&](DWORD how, bool noted) {
+        DWORD old = 0;
+        const bool ok = VirtualProtect(pages, 2 * kPage, how, &old) != 0;
+        if (ok && noted) leonida::title_memory_map::changed(pages, 2 * kPage);
+        return ok;
+    };
+    // Read-only before the shadow exists: the title's protection, never the tracker's guard (kProtected), which the
+    // tracker trusts as its own and is not what the switch is about.
+    EXPECT(protect(PAGE_READONLY, true));
+    Ref<ID3D12Resource> shadow, readback;
+    EXPECT(SUCCEEDED(rt::d3d12::create_buffer_at_host_address(c.inner, pages, buffer_desc(2 * kPage), 0xFFFFFFFFu,
+                                                              IID_PPV_ARGS(&shadow.p))));
+    EXPECT(rt::d3d12::title_shadow_buffer(shadow.p));
+    const D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
+    const auto readback_desc = buffer_desc(kBytes);
+    EXPECT(SUCCEEDED(c.device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&readback.p))));
+    // One submission (the refresh, then the copy back): the shadow's byte, or -1 on a failure.
+    const auto submit = [&]() -> int {
+        Ref<ID3D12CommandAllocator> allocator;
+        Ref<ID3D12GraphicsCommandList> list;
+        if (FAILED(c.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.p))) ||
+            FAILED(c.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.p, nullptr,
+                                               IID_PPV_ARGS(&list.p))))
+            return -1;
+        list->CopyBufferRegion(readback.p, 0, shadow.p, 0, kBytes);
+        if (list->Close() != S_OK) return -1;
+        ID3D12CommandList* lists[] = {list.p};
+        c.queue->ExecuteCommandLists(1, lists);
+        if (rt::d3d12::last_execute_result(c.queue) != leonida::ReplayResult::success) return -1;
+        if (FAILED(c.queue->Signal(c.fence, ++c.fence_value)) ||
+            FAILED(c.fence->SetEventOnCompletion(c.fence_value, nullptr)))
+            return -1;
+        void* mapped = nullptr;
+        if (FAILED(readback->Map(0, nullptr, &mapped))) return -1;
+        const int got = static_cast<const std::uint8_t*>(mapped)[kAt];
+        readback->Unmap(0, nullptr);
+        return got;
+    };
+    const int first = submit();
+    const int again = submit();
+    EXPECT(protect(PAGE_READWRITE, false));
+    pages[kAt] = 2;
+    EXPECT(protect(PAGE_READONLY, false));
+    const int unnoted = submit();
+    leonida::title_memory_map::changed(pages, 2 * kPage);
+    const int noted = submit();
+    EXPECT(protect(PAGE_READWRITE, true));
+    pages[kAt] = 3;
+    EXPECT(protect(PAGE_READONLY, true));
+    const int title = submit();
+    std::printf("shadow read-only keep (%s): first %d, again %d, unnoted change %d, noted %d, title's change %d\n",
+                keep ? "on" : "off", first, again, unnoted, noted, title);
+    EXPECT(first == 1);
+    EXPECT(again == 1);
+    EXPECT(unnoted == (keep ? 1 : 2));
+    EXPECT(noted == 2);
+    EXPECT(title == 3);
+    shadow.reset();
+    protect(PAGE_READWRITE, true);
+    VirtualFree(pages, 0, MEM_RELEASE);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1964,6 +2045,7 @@ int main(int argc, char** argv) {
     const bool placed_write_back = argc == 2 && std::strcmp(argv[1], "--placed-writeback") == 0;
     const bool window_write_back_ranges = argc == 2 && std::strcmp(argv[1], "--window-writeback-ranges") == 0;
     const bool keep_refill = argc == 2 && std::strcmp(argv[1], "--shadow-keep-refill") == 0;
+    const bool ro_keep = argc == 2 && std::strcmp(argv[1], "--shadow-ro-keep") == 0;
     // LOCAL (geometry pages): only check_geometry_pages (with LEONIDA_GEOMETRY_MB; _PAGES=2, 1 or not).
     const bool pages_only = argc == 2 && std::strcmp(argv[1], "--geometry-pages") == 0;
     if (window_cap) {
@@ -2098,6 +2180,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::printf("title-placed buffer write back: the GPU's writes reached the title's pages\n");
+            return 0;
+        }
+        if (ro_keep) {
+            if (check_shadow_ro_keep(c)) return 1;
+            if (d.validation_errors()) {
+                std::fprintf(stderr, "%u validation errors\n", d.validation_errors());
+                return 1;
+            }
             return 0;
         }
         if (keep_refill) {

@@ -467,6 +467,7 @@ public:
         state_.assign((last_ - first_) / kPage, 0);
         idle_.assign(state_.size(), 0);
         protect_.assign(state_.size(), 0);
+        ro_kept_.assign(state_.size(), 0);
         sums_.assign(state_.size() * kPieces, 0);
         cover_.assign(state_.size(), 1);
         targets_.push_back({begin_, end_, shadow});
@@ -774,14 +775,20 @@ public:
             // Wine (NtQueryVirtualMemory waits for Wine's virtual-memory lock, which the mapping threads hold), a
             // fifth of the submitting thread's time. So are aliased pages whose cells no write reached (aliased_clean):
             // a mapping, commitment or protection change over a cell moves its version too.
+            // LEONIDA_SHADOW_RO_KEEP: the title's read-only pages copied since they last changed (read_only_keep).
+            const auto ro_kept = [&](std::size_t i) {
+                return ro_kept_[i] && !(state_[i] & (kRequery | kPinned | kAliased | kZero));
+            };
             const auto skip = [&](std::size_t i) {
                 const std::uint8_t s = state_[i];
                 return unchanged(s) || ((s & ~(kZero | kProtected)) == kAliased && aliased_clean(i)) ||
-                       (!copy_aliased_ && (s == kAliased || s == kZero || s == (kZero | kAliased)));
+                       (!copy_aliased_ && (s == kAliased || s == kZero || s == (kZero | kAliased))) || ro_kept(i);
             };
             if (!full_walk && skip(i0)) {
                 std::size_t i = i0 + 1;
                 while (i < state_.size() && skip(i)) ++i;
+                for (std::size_t k = i0; k < i; ++k)
+                    if (ro_kept(k) && cover_[k]) copy_bytes_[unsigned(Copy::read_only_kept)] += kPage;
                 at = first_ + i * kPage;
                 continue;
             }
@@ -837,6 +844,8 @@ public:
                     break;
                 }
             const bool streaming = (region.Protect & PAGE_WRITECOMBINE) != 0;
+            // Looked at now: kept again only if guard_read_only copies it as the title's read-only page below.
+            for (std::size_t i = i0; i < i1; ++i) ro_kept_[i] = 0;
             switch (kind) {
             case Kind::zero:
                 for (std::size_t i = i0; i < i1; ++i) {
@@ -972,6 +981,7 @@ public:
             state_.insert(state_.begin(), n, std::uint8_t(0));
             idle_.insert(idle_.begin(), n, std::uint8_t(0));
             protect_.insert(protect_.begin(), n, std::uint32_t(0));
+            ro_kept_.insert(ro_kept_.begin(), n, std::uint8_t(0));
             sums_.insert(sums_.begin(), n * kPieces, std::uint64_t(0));
             cover_.insert(cover_.begin(), n, 0u);
             first_ = first;
@@ -980,6 +990,7 @@ public:
             state_.resize((last - first_) / kPage, 0);
             idle_.resize(state_.size(), 0);
             protect_.resize(state_.size(), 0);
+            ro_kept_.resize(state_.size(), 0);
             sums_.resize(state_.size() * kPieces, 0);
             cover_.resize(state_.size(), 0);
             last_ = last;
@@ -1001,6 +1012,7 @@ public:
             cover_[at + i] += other.cover_[i];
             idle_[at + i] = other.idle_[i];
             protect_[at + i] = 0;
+            ro_kept_[at + i] = 0;  // copied again once
             std::copy_n(other.sums_.begin() + std::ptrdiff_t(i * kPieces), kPieces,
                         sums_.begin() + std::ptrdiff_t((at + i) * kPieces));
         }
@@ -1139,6 +1151,10 @@ public:
         bool guarded = false;
         for (std::size_t i = (from - first_) / kPage, i1 = (to - first_) / kPage; i < i1; ++i) {
             state_[i] &= ~kClean;
+            // LEONIDA_SHADOW_RO_KEEP: a kernel write may land here between two refreshes (its pin over by the next
+            // walk, which then saw nothing): copied again. bis74 showed stale geometry with the switch on; this was one
+            // hole, not proven the only one.
+            ro_kept_[i] = 0;
             guarded |= (state_[i] & kProtected) != 0;
         }
         if (guarded) reopen_locked(from, to);
@@ -1207,7 +1223,8 @@ public:
     // Why the last refresh() copied the bytes it did (copy_bytes): pages guarded now (written since, or new), pages left
     // writable (no guard possible), pages xmem maps at another address too, pages pinned for a kernel write,
     // read-only pages that are not this tracker's, copy-on-write pages, write-watched pages found written.
-    enum class Copy { guarded, unguarded, aliased, pinned, read_only, copy_on_write, write_watched, count };
+    // read_only_kept: not copied - read-only pages of the title's passed over (LEONIDA_SHADOW_RO_KEEP), counted only.
+    enum class Copy { guarded, unguarded, aliased, pinned, read_only, copy_on_write, write_watched, read_only_kept, count };
     const std::array<std::uint64_t, unsigned(Copy::count)>& copy_bytes() const { return copy_bytes_; }
     // The last refresh()'s copies as pieces (one per job and target: a slot-133 buffer is a few KiB, so a run of
     // pages over many of them is many pieces), those under 4 KiB, those that go on where the one before ended in both
@@ -1332,10 +1349,13 @@ private:
             while (j < i1 && clean_at(j) == clean) ++j;
             if (!clean && !(!copy_aliased_ && (state_[i] & kAliased))) {
                 for (std::size_t k = i; k < j; ++k) state_[k] &= ~kZero;
-                add_job(i, j, streaming,
-                        state_[i] & kAliased  ? Copy::aliased
-                        : state_[i] & kPinned ? Copy::pinned
-                                              : Copy::read_only);
+                const Copy why = state_[i] & kAliased  ? Copy::aliased
+                                 : state_[i] & kPinned ? Copy::pinned
+                                                       : Copy::read_only;
+                add_job(i, j, streaming, why);
+                // The title's own read-only page: passed over from the next walk until it changes (read_only_keep).
+                if (why == Copy::read_only && read_only_keep())
+                    for (std::size_t k = i; k < j; ++k) ro_kept_[k] = 1;
             }
             i = j;
         }
@@ -1553,6 +1573,20 @@ private:
         }();
         return on;
     }
+    // LEONIDA_SHADOW_RO_KEEP=1 (off by default): a page the title keeps read-only itself (not this tracker's guard,
+    // not aliased, not pinned) is copied once and then passed over like a page this tracker guards (ro_kept_), until
+    // its mapping, commitment or protection changes (kRequery: TitleVirtualProtect, xmem's mappings and reopenings all
+    // note title_memory_map), a kernel write pins it, xmem aliases it, or a walk goes over everything. Nothing writes a
+    // read-only page without one of those first: a write faults, and the fault handler opens no page it does not own
+    // without noting it (stray_read_only only with LEONIDA_STRAY_RO_HEAL=1, which this does not cover). Before, such
+    // pages were queried and read again at every refresh (bis67: ~756 KiB a submission, copies ~9.5 ms).
+    static bool read_only_keep() {
+        static const bool on = [] {
+            char value[4] = {};
+            return GetEnvironmentVariableA("LEONIDA_SHADOW_RO_KEEP", value, sizeof(value)) == 1 && value[0] == '1';
+        }();
+        return on;
+    }
     static constexpr std::size_t kPieces = kPage / leonida::shadow_keep::kPiece;
     std::size_t copy_changed(const Job& job) {
         std::size_t copied = 0;
@@ -1711,6 +1745,8 @@ private:
     // LOCAL FIX (LEONIDA_SHADOW_QUERY_CACHE=1): per page, the protection the last VirtualQuery found for a hot
     // write-watched writable page, with bit 31 set; 0: unknown. Cleared when a page turns hot again.
     Vector<std::uint32_t> protect_;
+    // LEONIDA_SHADOW_RO_KEEP: per page, 1 when it was copied as the title's read-only page (read_only_keep).
+    Vector<std::uint8_t> ro_kept_;
     Vector<std::uint64_t> sums_;  // per 256-byte piece from first_: sum of the bytes copied last, 0: not known
     bool runs_stale_ = false;         // a page became hot or cold: watch_runs_ is rebuilt at the next refresh
     std::uint64_t refresh_asks_ = 0;
@@ -3466,10 +3502,12 @@ struct DeviceState {
         const auto kib = [&](ShadowPages::Copy c) { return double(shadow_copy_bytes[unsigned(c)]) / 1024.0 / count; };
         std::fprintf(stderr,
                      "[rt] d3d12: slot-133 shadow copies by cause, KiB a submission: guarded now %.1f, unguarded %.1f, "
-                     "aliased %.1f, pinned %.1f, read-only (not ours) %.1f, copy-on-write %.1f, write-watched %.1f\n",
+                     "aliased %.1f, pinned %.1f, read-only (not ours) %.1f, copy-on-write %.1f, write-watched %.1f; "
+                     "read-only kept, not copied (LEONIDA_SHADOW_RO_KEEP) %.1f\n",
                      kib(ShadowPages::Copy::guarded), kib(ShadowPages::Copy::unguarded), kib(ShadowPages::Copy::aliased),
                      kib(ShadowPages::Copy::pinned), kib(ShadowPages::Copy::read_only),
-                     kib(ShadowPages::Copy::copy_on_write), kib(ShadowPages::Copy::write_watched));
+                     kib(ShadowPages::Copy::copy_on_write), kib(ShadowPages::Copy::write_watched),
+                     kib(ShadowPages::Copy::read_only_kept));
         std::fprintf(stderr,
                      "[rt] d3d12: slot-133 shadow copies as pieces, a refresh: %.1f pieces (%.1f under 4 KiB, %.1f going on "
                      "where the one before ended), %.1f copy calls (%.1f offered to the GPU); walk %.3f ms, copies %.3f "
