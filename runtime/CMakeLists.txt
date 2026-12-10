@@ -5165,6 +5165,10 @@ if(TARGET Vulkan::Headers)
     # The differential-execution verdict (src/diff_exec_verdict.h) from synthetic counters.
     add_executable(diff_exec_verdict_test test/diff_exec_verdict_test.cpp)
     add_test(NAME diff_exec_verdict COMMAND diff_exec_verdict_test)
+    # The mesh probe's input reads (src/mesh_probe.h): descriptor tables in a console heap's GPU copy, past the arena.
+    add_executable(mesh_probe_test test/mesh_probe_test.cpp)
+    target_link_libraries(mesh_probe_test PRIVATE Vulkan::Headers)
+    add_test(NAME mesh_probe COMMAND mesh_probe_test)
     # The GPU address arena's size from LEONIDA_ARENA_MB and synthetic device buffer limits.
     add_executable(arena_size_test test/arena_size_test.cpp)
     target_link_libraries(arena_size_test PRIVATE Vulkan::Headers)

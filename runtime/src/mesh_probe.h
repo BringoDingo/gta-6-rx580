@@ -64,6 +64,12 @@ struct Config {
     // the copy's end; null when nothing does. Such a range is read by the CPU when the pass is recorded (status
     // copied_host), so it can be one refresh older than what the GPU reads.
     std::function<const std::uint8_t*(std::uint64_t va, std::uint64_t& room)> outside;
+    // The descriptor tables the mesh passes read (user dwords 8 and 9, and the V#s in them) lie in a console descriptor
+    // heap's GPU copy, at shader addresses past the arena (the heaps are placed after it). Not the arena and not a
+    // geometry copy, so view() found nothing and every input
+    // was logged as outside_arena. Copies `bytes` at shader VA `va` into `out` and returns true when a heap holds them;
+    // false when none does or its lock is busy. Unset: those inputs stay outside_arena, as before.
+    std::function<bool(std::uint64_t va, std::uint64_t bytes, std::vector<std::uint8_t>& out)> console;
 };
 
 struct Pass {
@@ -128,6 +134,8 @@ public:
             return false;
         }
         if (state_ != State::capturing) return false;
+        const std::string text = describe();
+        if (!wanted(text)) return false;
         const std::uint32_t most = std::min(max_slots, pass.direct_groups);
         const std::uint32_t slots = std::uint32_t(std::min<std::uint64_t>(most, (768u << 10) / pass.slot_bytes));
         if (!slots) return false;
@@ -143,7 +151,6 @@ public:
         header[7] = pass.max_primitives, header[8] = slots, header[9] = pass.direct_groups;
         header[10] = pass.direct_groups == 0xffffffffu, header[11] = pass.record;
         header[16] = header[17] = header[18] = header[19] = 0xcdcdcdcdu;  // stays so if the copy never runs
-        const std::string text = describe();
         std::memcpy(reinterpret_cast<char*>(header) + 80, text.data(), std::min<std::size_t>(text.size(), 256 - 81));
         header[14] = header_bytes;
         std::uint8_t* at = config_.mapped + used_;
@@ -164,6 +171,28 @@ public:
     }
 
 private:
+    // LEONIDA_MESH_PROBE_ONLY=<a,b,...>: sample only the passes whose description (the census name of the pass's
+    // shaders) contains one of the comma-separated pieces, so a small range
+    // holds every pass of those pipelines. Unset or empty: every pass, as before.
+    static bool wanted(const std::string& text) {
+        static const std::vector<std::string> pieces = [] {
+            std::vector<std::string> out;
+            const char* env = std::getenv("LEONIDA_MESH_PROBE_ONLY");
+            const std::string all = env ? env : "";
+            for (std::size_t from = 0; from <= all.size();) {
+                std::size_t to = all.find(',', from);
+                if (to == std::string::npos) to = all.size();
+                if (to > from) out.push_back(all.substr(from, to - from));
+                from = to + 1;
+            }
+            return out;
+        }();
+        if (pieces.empty()) return true;
+        for (const std::string& piece : pieces)
+            if (text.find(piece) != std::string::npos) return true;
+        return false;
+    }
+
     struct Blob {
         VkDeviceSize at = 0, source = 0, bytes = 0;  // in the probe's range; in the arena
     };
@@ -174,14 +203,23 @@ private:
         return config_.mapped - config_.region + va;
     }
 
-    // Host view of `bytes` at shader VA `va`: in the arena, or in a geometry copy past it.
+    // Host view of `bytes` at shader VA `va`: in the arena, in a geometry copy past it, or in a console descriptor heap's
+    // GPU copy (config_.console). The last is a copy in console_copy_, valid until the next view() call: every caller
+    // reads what it needs before asking again.
     const std::uint8_t* view(std::uint64_t va, std::uint64_t bytes) const {
         if (const std::uint8_t* p = arena_at(va, bytes)) return p;
-        if (va < config_.arena_bytes || !config_.outside) return nullptr;
-        std::uint64_t room = 0;
-        const std::uint8_t* p = config_.outside(va, room);
-        return p && room >= bytes ? p : nullptr;
+        if (va < config_.arena_bytes) return nullptr;
+        if (config_.outside) {
+            std::uint64_t room = 0;
+            const std::uint8_t* p = config_.outside(va, room);
+            if (p && room >= bytes) return p;
+        }
+        if (config_.console && bytes && bytes <= max_console_read && config_.console(va, bytes, console_copy_) &&
+            console_copy_.size() >= bytes)
+            return console_copy_.data();
+        return nullptr;
     }
+    static constexpr std::uint64_t max_console_read = 4u << 20;  // the largest input is 1 MiB
 
     // Copies [source, source + bytes) of the arena, or of a geometry copy, aside (once per captured frame).
     std::uint32_t blob(std::uint64_t source, std::uint64_t bytes, Sample& out) {
@@ -347,6 +385,7 @@ private:
     std::uint32_t count_ = 0, dropped_ = 0;
     VkDeviceSize blob_used_ = 0;  // taken from the top of the range
     std::map<std::pair<std::uint64_t, std::uint64_t>, Blob> blobs_;
+    mutable std::vector<std::uint8_t> console_copy_;  // view()'s answer from a console heap
 };
 
 // LOCAL DIAGNOSTIC. LEONIDA_MESH_LEDGER=<seconds>: every <seconds>, for one presented frame, log EVERY mesh-as-compute
