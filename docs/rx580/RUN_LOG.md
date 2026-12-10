@@ -755,3 +755,23 @@ the cap.
 - Named draws: skinned character draws are the top graphics cost, about 114 ms a frame as draws and 38 ms as mesh
   passes run as compute, about 0.35 ms a draw. Cascade shadows are about 1 % of the frame.
 - Health: lowest free RAM 8.2 GB, no system errors. Last frame: the yard through the window, whole.
+
+## 2026-12-10: bis84, the memory-placement probe (step 2a)
+
+- Build: commit 09c7e767c, a clean rebuild with the VS 2022 Build Tools MSVC 14.44.35207 toolset (an earlier build
+  had mixed in 14.42 headers from the wrong environment; every object was rebuilt). gta6rt.exe SHA-256 3605AB83...
+  Standard settings plus the GPU profile, the compute input probe on 01891, 01912, 01871 and the skinned character and
+  terrain draws (each compute program sampled at its own rate, one dispatch in 10 after the first 30), heap records
+  for 01891's light textures, the memory breakdown with its card split every 60 s, and the stale geometry check every
+  3 s from the first frame.
+- Ran its full 1803 s, no faults. 0.73 frames a second after 1000 s. 01891 at 170 ms a frame, 01912 42, 01871 32:
+  between the cheap level (34, 28, 7.5 in bis83) and the costly one (324, 74, 62): the levels are not two.
+- Memory: every texture the probed programs and draws read is a runtime image in card memory, including 01891's
+  outputs and its per-light textures (BC-compressed, 256 x 256). At the end, on the card 5640 MiB: texture blocks
+  2506, render targets 2148, sampled textures 317, other 652 of 691. In system memory: the arena (2048 MiB) and every
+  geometry copy (2948 MiB). 01891's buffer inputs are arena, arena shadow and geometry copies, among them its light
+  records. Textures are not the placement problem; buffers are.
+- Stale geometry check: 500 checks, no tile changed unseen. 237 tiles were left waiting for a copy after a seen write
+  for over 10 s (232 of them in one group at about 530 s). About half the tiles looked at each time could not be read
+  from title memory, so the check covers the other half. Tower whole in the last frame: a broken-tower run is needed
+  to tell what the check shows there.
