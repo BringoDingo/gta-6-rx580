@@ -564,3 +564,10 @@ the cap.
   switch serves stale pages, nor that it does not. One gap found and closed after the run: a kernel write opened by a
   file shim between two refreshes left no mark (`reopen_range` now drops the page from the kept set). Keep the switch
   off until a mode that copies anyway and logs every kept page whose bytes changed has run.
+- bis75: bis73's settings plus `LEONIDA_CLAMP_BATCH=1`, ran its full 1803 s, no faults, no hardware error. The run
+  wrapper keeps the geometry census on, and batching is off while it is: clamp passes 2,323 runs for 2,383 commands, so
+  the switch was not exercised. 0.64 frames a second (1200 to 1800 s) against bis73's 0.49, from `lib_cs_01891` at
+  28 ms a run against 325, the level flip seen before. The late frames lack the watchtower's shaft without
+  `LEONIDA_SHADOW_RO_KEEP`, so bis74's tower is not the switch's doing.
+- After bis75: `8b1ad79fe` lets batching run with the census on (each later command of a run hands over its census
+  row when the replay reaches it), so the next run with the switch can be compared with bis73 directly.
