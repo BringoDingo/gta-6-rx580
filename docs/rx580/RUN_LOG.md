@@ -685,3 +685,38 @@ the cap.
   updates, longest 24 ms, 3 over 1 ms).
 - So the title thread waits for the GPU, not for our copy of the fence. Its CPU time is no separate limit; making the
   GPU work shorter is what shortens its wait.
+
+## 2026-12-10: card memory against the budget (bis81)
+
+- With `LEONIDA_GPU_PROFILE`, each report now adds `[rt] gpu profile memory:` (VK_EXT_memory_budget over the
+  device-local heaps: in use against the budget, and system memory the GPU uses). The question: does `lib_cs_01891`
+  run at its costly level (about 325 ms a frame) when card memory is over its budget, and at its cheap level (20 to
+  36 ms) when it is not?
+- bis81: bis78's settings. Full 1800 s, no faults, no hardware error, no display reset. Lowest free RAM 4.5 GB, lowest
+  free C: 24.6 GB. 900 to 1800 s: 0.64 frames a second, GPU direct queue 83% busy, 01891 at its costly level.
+- Card memory climbs during loading (0.3 GB to 6.4 GB by 430 s) and sits at 6.86 GB of a 7.08 GB budget (97%) from
+  about 650 s to the end, never over. 01891 first runs at 745 s, already at its costly level, and stays there.
+  Nothing changes during the run for its cost to follow.
+- System memory the GPU uses: 2.37 GB with the card nearly empty (the 2 GiB buffer arena and the title windows, put
+  there on purpose), then about 3.4 GB more while the world loads (the 3 GiB geometry budget,
+  `LEONIDA_GEOMETRY_HOST=1`), 5.7 GB in all. Nearly all of it is placed there by the runtime, not moved off a full card;
+  whatever the driver may have moved out is at most a few hundred MB, and this figure cannot show it. (Windows'
+  counters: 6.4 GB card, 6.4 GB shared.)
+- So the card is close to full before 01891 first runs, which fits data being pushed out of it, without showing it.
+  Last frame: watchtower whole.
+
+## 2026-12-10: textures the GPU writes kept on the card (bis82)
+
+- `LEONIDA_MEMORY_PRIORITY=1` (new, off by default): with `VK_EXT_memory_priority` (and
+  `VK_EXT_pageable_device_local_memory` when present, as on the RX 580) the textures the GPU writes itself (render
+  targets, depth buffers, compute outputs) are allocated at priority 1.0, everything else at the default 0.5, so under
+  pressure the OS moves other memory off the card first. `[rt] memory priority:` lines say how much took the high
+  priority. `d3d12_texture_memory_test` passes with it on and off, with no validation error.
+- The test: about 40% of past runs had `lib_cs_01891` at its cheap level. If its costly level is its inputs being
+  moved off a full card, three cheap runs in a row with the switch on (6% by luck) would show it; one costly run
+  would make it unlikely.
+- bis82: bis81's settings plus the switch. Full 1800 s, no faults, no hardware error, no display reset. Lowest free RAM
+  4.1 GB, lowest free C: 24.1 GB. 2.14 GiB in 1,171 allocations took priority 1.0. Card 6.84 of 7.06 GB, as in bis81.
+  900 to 1800 s: 0.64 frames a second, 01891 at 318 ms a frame from its first run (719 s): the costly level.
+- So keeping GPU-written textures on the card does not make 01891 cheap; the memory explanation is unlikely. The two
+  further runs were not made: they could not change that. Last frame: watchtower whole.
