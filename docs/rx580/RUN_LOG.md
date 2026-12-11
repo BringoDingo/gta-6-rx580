@@ -800,3 +800,25 @@ the cap.
   Every unreadable tile was title memory no longer committed (none interrupted or written while read). 15 tiles, all
   in small paged views, waited over 10 s for a copy after a seen write, scattered from 52 to 607 s; no group like
   bis84's at 530 s.
+
+## 2026-12-10: bis86, graphics pipelines optimized, and a driver check of the flag
+
+- Same build as bis85. Standard settings, but `LEONIDA_FAST_PIPELINES=compute` (graphics pipelines built with the
+  driver's optimization), against a copy of the pipeline cache, every pipeline build traced, 2643 s.
+- The world loaded as usual, no faults. Of 1361 graphics builds, 1358 came from the cache and 3 were compiled (longest
+  41.5 s); all were done by about 600 s. 01891 stayed at about 167 ms a run from 617 s to the end.
+- Draws against bis84 (same 01891 level, 1500 to 1800 s), by GPU time per draw: the ten costliest draws took 7.8 %
+  more, most within 8 % either way, one skinned-character pipeline 60 % more. No gain.
+- The hits came from `pipeline_cache.heavy.bin`, a second cache opened only when a build misses the main one (bis85 never
+  opened it). Its optimized graphics entries most likely date from the two runs of 26 November that built graphics
+  optimized; every later writer asked for unoptimized graphics. A cache opened only sometimes is a possible source of
+  run-to-run differences.
+- Driver check, no game run: a standalone Vulkan program built the costliest skinned-character pixel shader (1.13 MB
+  of SPIR-V) with and without `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`, reading the results through
+  `VK_AMD_shader_info`. Optimized: 5.2 s to build, 192 VGPRs, no scratch, 31139 instructions. Unoptimized: 3.5 s, 194
+  VGPRs, 512 bytes of scratch, 40566 instructions. Built twice against one cache in either order, with a marker in
+  the shader so the driver's own cache had not seen it, the second build compiled in full: the driver applies the flag
+  and keys its caches on it. So bis86 did run optimized graphics, and 23 % fewer instructions did not make the draws
+  faster. `LEONIDA_FAST_PIPELINES=all` stays.
+- 192 VGPRs leaves room for one wave per SIMD on this GPU (256 per lane), so the shader cannot hide memory waits behind
+  other waves. Next: the same figures for the costliest pipelines.
