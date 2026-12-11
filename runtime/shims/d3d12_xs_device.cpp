@@ -4751,21 +4751,63 @@ static bool console_heap_range_plausible(const D3D12_DESCRIPTOR_HEAP_DESC* desc,
     return true;
 }
 
+// The last region this thread found readable (and whether writable), kept while the title's address space has not
+// changed: leonida::title_memory_map's generation moves on every allocation, free, commit, decommit, map or protection
+// change the title's calls make (xmem.cpp), so a cached region is only used at the generation it was looked up at.
+// Every shader view the title creates checks two small ranges, almost always inside the same few regions, and a
+// VirtualQuery each was about a quarter of the title thread's CPU in the first scene (bis103's sampler). Only a
+// range inside one region is cached, and only a yes; a no always asks again. A page the runtime's own write
+// watching guards after the lookup is not seen by this cache: reading it raises the tracker's own fault, as any read
+// of watched title memory does. OFF by default (LEONIDA_ACCESSIBLE_CACHE=1 turns it on): it hit 99% and gave the
+// first scene no speed (bis104), and that run ended on a game breakpoint at a site not seen before; protection changes
+// the runtime makes itself (write-watch guards, remaps of placed memory) may not move the title memory generation, so
+// a cached yes could be stale. Plain data: no thread_local
+// destructor in gta6rt.exe.
+struct AccessibleRegion {
+    std::uintptr_t begin = 0, end = 0;
+    std::uint64_t generation = ~std::uint64_t(0);
+    bool writable = false;
+};
+static thread_local AccessibleRegion t_accessible_region;
+
 static bool accessible_range(const void* ptr, std::size_t bytes, bool writable) {
     if (!ptr || !bytes) return false;
+    static const bool cache_on = [] {
+        char value[4] = {};
+        return GetEnvironmentVariableA("LEONIDA_ACCESSIBLE_CACHE", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    const auto addr0 = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uint64_t generation = leonida::title_memory_map::generation();
+    if (cache_on) {
+        const AccessibleRegion& c = t_accessible_region;
+        if (c.generation == generation && addr0 >= c.begin && bytes <= c.end - c.begin && addr0 <= c.end - bytes &&
+            (!writable || c.writable)) {
+            accessible_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
     const auto* p = static_cast<const std::uint8_t*>(ptr);
     std::size_t remaining = bytes;
+    bool first = true;
     while (remaining) {
         MEMORY_BASIC_INFORMATION mbi{};
+        accessible_queries.fetch_add(1, std::memory_order_relaxed);
         if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
         const DWORD protect = mbi.Protect & 0xffu;
         if ((mbi.Protect & PAGE_GUARD) || protect == PAGE_NOACCESS || protect == PAGE_EXECUTE) return false;
-        if (writable && protect != PAGE_READWRITE && protect != PAGE_WRITECOPY &&
-            protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY) return false;
+        const bool can_write = protect == PAGE_READWRITE || protect == PAGE_WRITECOPY ||
+                               protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+        if (writable && !can_write) return false;
         const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
         const auto addr = reinterpret_cast<std::uintptr_t>(p);
         const std::size_t avail = static_cast<std::size_t>(base + mbi.RegionSize - addr);
-        if (avail >= remaining) return true;
+        if (avail >= remaining) {
+            // One region held the whole range: kept for the next asking at this generation. The generation read
+            // before the query, so a change during it leaves the entry looking stale at once.
+            if (first && cache_on) t_accessible_region = {base, base + mbi.RegionSize, generation, can_write};
+            return true;
+        }
+        first = false;
         remaining -= avail;
         p += avail;
     }

@@ -129,6 +129,7 @@
 #include <d3d12.h>
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -143,6 +144,9 @@ namespace leonida::native_pso { struct GraphicsDesc; }
 namespace rt::xmem { struct PageBatch; }
 
 namespace rt::d3d12_xs {
+
+// accessible_range's counters (d3d12_xs_device.cpp), read and cleared by the console heap step's log line.
+inline std::atomic<std::uint64_t> accessible_hits{0}, accessible_queries{0};
 
 // Wraps `real` and returns the requested device interface through `out`. Takes ownership of one reference to
 // `real` on success; on failure the caller keeps its reference. Returns E_NOINTERFACE if `riid` is not a D3D12

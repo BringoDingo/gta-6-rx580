@@ -126,6 +126,7 @@
 #include <type_traits>
 #include <cwchar>
 #include <intrin.h>
+#include <emmintrin.h>
 #include <smmintrin.h>
 #include <vector>
 
@@ -672,6 +673,8 @@ public:
     std::size_t targets() const { return targets_.size(); }
     // The pages covered: [first(), last()), 4 KiB aligned.
     std::uintptr_t first() const { return first_; }
+    // Where the first target's bytes are in the title's memory: for_each_copied's offsets are from here.
+    std::uintptr_t title_begin() const { return begin_; }
     std::uintptr_t last() const { return last_; }
     bool contains(std::uintptr_t address) const { return address >= first_ && address < last_; }
     std::uint64_t faults() const { return faults_.load(std::memory_order_relaxed); }
@@ -701,7 +704,7 @@ public:
 
     // Brings every target up to date with the pages. Returns the bytes copied into them. With copy_aliased false, pages
     // xmem maps at another address too are left as they are this time (DeviceState::refresh_shadows throttles them).
-    std::size_t refresh(bool copy_aliased = true) {
+    std::size_t refresh(bool copy_aliased = true, bool copy_data = true) {
         const auto walk_start = std::chrono::steady_clock::now();
         pieces_ = {};
         copy_aliased_ = copy_aliased;
@@ -925,6 +928,13 @@ public:
         pieces_.walk_ms = std::chrono::duration<double, std::milli>(copy_start - walk_start).count();
         const walk_prof::Scope copy_timed(walk_prof::copy);
         std::size_t copied = 0;
+        if (!copy_data) {
+            // The caller reads the title's bytes itself (for_each_copied says where): the copy is not made here.
+            for (const Job& job : jobs_) copied += job.bytes;
+            pieces_.copy_ms = 0;
+            refresh_queries_ = queries;
+            return copied;
+        }
         for (const Job& job : jobs_) {
             if (keep_gpu_writes()) {  // only the pieces whose title bytes changed (src/shadow_keep.h)
                 copied += copy_changed(job);
@@ -1872,6 +1882,162 @@ bool watch_shadow_writes() {
     }();
     return installed;
 }
+
+// The console descriptor heap's compare in the GPU mode (refresh_console_heap_gpu): the title's heap bytes against the
+// last ones seen, 4 KiB at a time, and only a block that differs is looked at slot by slot. A slot that differs is read
+// once into a local and that value goes to the snapshot (`previous`) and to the GPU pass's input both, so the two
+// cannot disagree; a torn value (the title writes while it is read) is fixed by the next pass, as with the copy this
+// replaces. Segments of the range go to a few worker threads (never joined: the pool lives for the process, and its
+// threads sleep when idle). A fault on a page that went away mid-pass ends that segment (the next walk zeroes it).
+struct HeapCompareSegment {
+    std::size_t begin = 0, end = 0;  // byte offsets from the heap's start, slot-aligned
+    std::uint32_t* out = nullptr;    // room for every slot of the segment
+    std::size_t count = 0;           // slots found different, in out
+    volatile std::size_t progress = 0;
+    bool faulted = false;
+    bool dry = false;                // only look: per-slot memcmp, nothing stored (the cross-check's reference scan)
+};
+struct HeapCompareContext {
+    const std::uint8_t* title = nullptr;
+    std::uint8_t* previous = nullptr;
+    std::uint8_t* input = nullptr;
+};
+
+inline bool heap_block_equal(const std::uint8_t* a, const std::uint8_t* b, std::size_t bytes) {
+    __m128i acc = _mm_setzero_si128();
+    for (std::size_t i = 0; i < bytes; i += 64) {
+        const __m128i x0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+        const __m128i x1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 16)),
+                                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 16)));
+        const __m128i x2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 32)),
+                                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 32)));
+        const __m128i x3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 48)),
+                                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 48)));
+        acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3)));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) == 0xFFFF;
+}
+
+// No object with a destructor here: __try.
+inline void heap_compare_body(HeapCompareSegment& seg, const HeapCompareContext& ctx) {
+    constexpr std::size_t kSlot = 32, kBlock = 4096;
+    std::size_t at = seg.begin;
+    while (at + kSlot <= seg.end) {
+        seg.progress = at;
+        std::size_t block_end = std::min(at + kBlock, seg.end);
+        block_end = at + (block_end - at) / kSlot * kSlot;
+        if (!seg.dry && (block_end - at) % 64 == 0 && heap_block_equal(ctx.title + at, ctx.previous + at, block_end - at)) {
+            at = block_end;
+            continue;
+        }
+        for (; at < block_end; at += kSlot) {
+            if (seg.dry) {
+                if (std::memcmp(ctx.previous + at, ctx.title + at, kSlot)) seg.out[seg.count++] = std::uint32_t(at / kSlot);
+                continue;
+            }
+            const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx.title + at));
+            const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx.title + at + 16));
+            const __m128i plo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx.previous + at));
+            const __m128i phi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctx.previous + at + 16));
+            const int same = _mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(lo, plo), _mm_cmpeq_epi8(hi, phi)));
+            if (same == 0xFFFF) continue;
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(ctx.previous + at), lo);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(ctx.previous + at + 16), hi);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(ctx.input + at), lo);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(ctx.input + at + 16), hi);
+            seg.out[seg.count++] = std::uint32_t(at / kSlot);
+        }
+    }
+    seg.progress = seg.end;
+}
+
+// Whether two slots differ, false if the title's page is gone (nothing to compare).
+inline bool heap_slot_stale(const std::uint8_t* snapshot, const std::uint8_t* title) {
+    __try {
+        return std::memcmp(snapshot, title, 32) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline void heap_compare_segment(HeapCompareSegment& seg, const HeapCompareContext& ctx) {
+    seg.count = 0;
+    seg.faulted = false;
+    __try {
+        heap_compare_body(seg, ctx);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        seg.faulted = true;
+    }
+}
+
+class HeapComparePool {
+public:
+    static HeapComparePool& get() {
+        static HeapComparePool* pool = new HeapComparePool;  // never deleted: its threads outlive static destruction
+        return *pool;
+    }
+    // Compares every segment, the caller taking part. Segments are handed out one at a time.
+    void run(std::vector<HeapCompareSegment>& segments, const HeapCompareContext& ctx) {
+        if (workers_ == 0 || segments.size() < 2) {
+            for (auto& seg : segments) heap_compare_segment(seg, ctx);
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            segments_ = &segments;
+            ctx_ = ctx;
+            next_.store(0, std::memory_order_relaxed);
+            finished_ = 0;
+            ++epoch_;
+        }
+        wake_.notify_all();
+        work();
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] { return finished_ == workers_; });
+        segments_ = nullptr;
+    }
+
+private:
+    HeapComparePool() {
+        char value[8] = {};
+        unsigned want = 3;
+        if (GetEnvironmentVariableA("LEONIDA_HEAP_COMPARE_THREADS", value, sizeof(value)) > 0)
+            want = unsigned(std::strtoul(value, nullptr, 10));
+        const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+        workers_ = std::min(want, cores > 1 ? cores - 1 : 0u);
+        for (unsigned i = 0; i < workers_; ++i) std::thread([this] { loop(); }).detach();
+    }
+    void work() {
+        auto& segments = *segments_;
+        for (std::size_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < segments.size();)
+            heap_compare_segment(segments[i], ctx_);
+    }
+    void loop() {
+        std::uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [&] { return epoch_ != seen; });
+                seen = epoch_;
+            }
+            work();
+            {
+                std::lock_guard lock(mutex_);
+                ++finished_;
+            }
+            done_.notify_one();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::uint64_t epoch_ = 0;
+    unsigned workers_ = 0, finished_ = 0;
+    std::vector<HeapCompareSegment>* segments_ = nullptr;
+    HeapCompareContext ctx_;
+    std::atomic<std::size_t> next_{0};
+};
 
 // A ShadowPages the fault handler knows of for its whole life: registered before it protects anything, removed once
 // its destructor has made every page writable again.
@@ -5556,6 +5722,19 @@ struct DeviceState {
         std::uint64_t images[5] = {};  // by TitleImage
         std::map<std::string, std::uint64_t> refused_reasons;
         double ms = 0, pages_ms = 0, fix_ms = 0, retry_ms = 0;  // ms: all; the others its parts
+        // The GPU mode's parts, a submission's averages at the log line: the page walk under its lock (scan), the copy of
+        // what changed, the loop over the copied slots, and the queueing of the slots to the pass.
+        double scan_ms = 0, copy_ms = 0, loop_ms = 0, queue_ms = 0;
+        // What the loop is given, per submission: copied ranges, the slots it compares, those that differ, and the pieces
+        // (and bytes) the copy compared.
+        std::uint64_t loop_ranges = 0, loop_slots = 0, loop_differ = 0, copy_pieces = 0, copy_piece_bytes = 0;
+        std::array<std::uint64_t, unsigned(ShadowPages::Copy::count)> copy_cause{};  // the copy's bytes by cause
+        // The cross-check (LEONIDA_HEAP_CROSSCHECK=N: every Nth submission the full per-slot compare also runs, first):
+        // runs, slots it found different, those the fast compare did not take (still stale after it), those that were
+        // back to equal by then (written and written back between the two), segments that faulted, and the compare's ms.
+        std::uint64_t cross_runs = 0, cross_seen = 0, cross_missed = 0, cross_raced = 0, compare_faults = 0;
+        std::uint64_t submissions = 0;
+        double compare_ms = 0, cross_ms = 0;
         // Changed slots by class (before the fix budget), since the last log line: all-zero, V# pair, T#, other
         // words; V# halves whose 16 bytes were seen before (a direct-mapped memo of 65536 keys, so a lower bound of
         // how often an exact-key translation would be found again); the slot records' work: changes applied, index
@@ -5955,15 +6134,28 @@ struct DeviceState {
 
     // Before every submission, ahead of the slot-133 shadows.
     void refresh_console_heaps() {
+        using step_clock = std::chrono::steady_clock;
+        const auto step_ms = [](step_clock::time_point a, step_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        const auto lock_start = step_clock::now();
         std::lock_guard lock(console_heap_mutex);
+        const auto lock_end = step_clock::now();
+        step_lock_ms += step_ms(lock_start, lock_end);
+        ++step_count;
         const bool heap_pass = heap_gpu && console_heap_gpu_enabled();
         if (heap_pass) console_heap_gpu_begin();
         else if (heap_gpu) heap_gpu->drain(context->completed_retire_ticket(), [](int, std::uint32_t, std::uint32_t) {}, [](int) {});
+        step_begin_ms += step_ms(lock_end, step_clock::now());
         struct GpuEnd {  // after every heap's slots are queued, however the loop ends
             DeviceState& state;
             bool on;
             ~GpuEnd() {
-                if (on) state.console_heap_gpu_end();
+                if (!on) return;
+                const auto end_start = std::chrono::steady_clock::now();
+                state.console_heap_gpu_end();
+                state.step_end_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_start).count();
             }
         } gpu_end{*this, heap_pass};
         // Every change since the last submission, for every heap; one made from now on (by another thread, or by a
@@ -6065,7 +6257,83 @@ struct DeviceState {
             heap->refused_reasons.clear();
             heap->copied = heap->vsharps = heap->unbacked = heap->retried = heap->reused = heap->deferred_fixes = 0;
             for (auto& n : heap->images) n = 0;
+            if (heap->gpu >= 0)
+                std::fprintf(stderr,
+                             "[rt] d3d12: console heap step a submission (heap 0x%llx, GPU pass): scan %.3f ms (page walk "
+                             "under its lock), copy %.3f, slot loop %.3f, queue %.3f; the call: lock wait %.3f, pass "
+                             "begin %.3f, pass end %.3f (all heaps, %llu submissions); accessible_range cache %llu hits, "
+                             "%llu VirtualQuery calls since the last line; the loop's input a submission: %.1f ranges, %.0f "
+                             "KiB, %.0f slots compared, %.2f differ; the copy compared %.1f pieces\n",
+                             static_cast<unsigned long long>(heap->console_va), heap->scan_ms / count,
+                             heap->copy_ms / count, heap->loop_ms / count, heap->queue_ms / count,
+                             step_count ? step_lock_ms / double(step_count) : 0.0,
+                             step_count ? step_begin_ms / double(step_count) : 0.0,
+                             step_count ? step_end_ms / double(step_count) : 0.0,
+                             static_cast<unsigned long long>(step_count),
+                             static_cast<unsigned long long>(rt::d3d12_xs::accessible_hits.exchange(0)),
+                             static_cast<unsigned long long>(rt::d3d12_xs::accessible_queries.exchange(0)),
+                             double(heap->loop_ranges) / count, double(heap->copy_piece_bytes) / 1024.0 / count,
+                             double(heap->loop_slots) / count, double(heap->loop_differ) / count,
+                             double(heap->copy_pieces) / count);
+            if (heap->gpu >= 0)
+                std::fprintf(stderr,
+                             "[rt] d3d12: console heap compare: %.3f ms a submission (threads: caller + workers); "
+                             "cross-check: %llu runs (%.2f ms each), %llu slots the full compare saw, %llu missed, "
+                             "%llu written back meanwhile; segments that faulted %llu\n",
+                             heap->compare_ms / count, static_cast<unsigned long long>(heap->cross_runs),
+                             heap->cross_runs ? heap->cross_ms / double(heap->cross_runs) : 0.0,
+                             static_cast<unsigned long long>(heap->cross_seen),
+                             static_cast<unsigned long long>(heap->cross_missed),
+                             static_cast<unsigned long long>(heap->cross_raced),
+                             static_cast<unsigned long long>(heap->compare_faults));
+            if (heap->gpu >= 0) {
+                const auto kib = [&](ShadowPages::Copy c) { return double(heap->copy_cause[unsigned(c)]) / 1024.0 / count; };
+                std::fprintf(stderr,
+                             "[rt] d3d12: console heap 0x%llx copy by cause, KiB a submission: guarded now %.1f, unguarded "
+                             "%.1f, aliased %.1f, pinned %.1f, read-only (not ours) %.1f, copy-on-write %.1f, write-watched "
+                             "%.1f\n",
+                             static_cast<unsigned long long>(heap->console_va), kib(ShadowPages::Copy::guarded),
+                             kib(ShadowPages::Copy::unguarded), kib(ShadowPages::Copy::aliased),
+                             kib(ShadowPages::Copy::pinned), kib(ShadowPages::Copy::read_only),
+                             kib(ShadowPages::Copy::copy_on_write), kib(ShadowPages::Copy::write_watched));
+                // Which pins hold the heap's pages: offsets from the heap's start, size, whether the request is
+                // overlapped (and returned), and the pin's id. A pin on the whole heap that never ends is why every
+                // refresh copies all of it.
+                unsigned shown = 0, total = 0;
+                leonida::kernel_writes::describe_pins(
+                    std::uintptr_t(heap->console_va), std::uintptr_t(heap->console_va) + std::uintptr_t(heap->bytes),
+                    [&](const leonida::kernel_writes::Pin& pin, std::uint64_t now, bool still_pending) {
+                        ++total;
+                        if (shown++ < 4)
+                            std::fprintf(stderr,
+                                         "[rt] d3d12: console heap pin #%llu: %s, %.1f KiB from heap%+lld, began %.1f s "
+                                         "ago, %s%s, handle 0x%llx offset 0x%llx\n",
+                                         static_cast<unsigned long long>(pin.id), pin.source,
+                                         double(pin.end - pin.begin) / 1024.0,
+                                         static_cast<long long>(pin.begin) - static_cast<long long>(heap->console_va),
+                                         double(now - pin.began_ms) / 1000.0,
+                                         pin.overlapped ? "overlapped" : "no OVERLAPPED (ends with the call or release)",
+                                         pin.overlapped ? (!pin.returned ? ", call still running"
+                                                           : still_pending ? ", completion not seen"
+                                                                           : ", completed (dropped at the next ask)")
+                                                        : "",
+                                         static_cast<unsigned long long>(pin.handle),
+                                         static_cast<unsigned long long>(pin.offset));
+                    });
+                if (total) std::fprintf(stderr, "[rt] d3d12: console heap pins overlapping it: %u\n", total);
+                const auto totals = leonida::kernel_writes::pin_totals();
+                std::fprintf(stderr,
+                             "[rt] d3d12: title pins, all memory: %zu pins, %.1f MiB, oldest %.1f s, %zu overlapped "
+                             "requests returned and still pending\n",
+                             totals.count, double(totals.bytes) / 1048576.0, double(totals.oldest_ms) / 1000.0,
+                             totals.overlapped_pending);
+            }
             heap->ms = heap->pages_ms = heap->fix_ms = heap->retry_ms = 0;
+            heap->scan_ms = heap->copy_ms = heap->loop_ms = heap->queue_ms = 0;
+            heap->loop_ranges = heap->loop_slots = heap->loop_differ = heap->copy_pieces = heap->copy_piece_bytes = 0;
+            heap->copy_cause = {};
+            heap->compare_ms = heap->cross_ms = 0;
+            if (&heap == &console_heaps.front()) step_lock_ms = step_begin_ms = step_end_ms = 0, step_count = 0;
             if (start - arena_log_time >= std::chrono::seconds(60)) {
                 arena_log_time = start;
                 report_arena_peak();
@@ -6073,6 +6341,8 @@ struct DeviceState {
         }
     }
     std::chrono::steady_clock::time_point arena_log_time{};  // console_heap_mutex held
+    double step_lock_ms = 0, step_begin_ms = 0, step_end_ms = 0;  // refresh_console_heaps' parts (console_heap_mutex held,
+    std::uint64_t step_count = 0;                                  // but the lock wait, which is taken before it)
 
     // The heap's pages imported as host memory (see above): true with `heap` filled in, false when they cannot be
     // (no VK_EXT_external_memory_host, a page not committed or write-combined, a driver refusal, or a device address
@@ -6499,6 +6769,9 @@ struct DeviceState {
     std::uint64_t gpu_backed_blocks = ~0ull;  // the title-window blocks' layout generations at the last rebuild
     std::chrono::steady_clock::time_point gpu_backed_at{};
     std::vector<std::uint32_t> gpu_queue_scratch;
+    std::vector<HeapCompareSegment> compare_segments;  // console_heap_mutex held
+    std::vector<std::uint32_t> compare_found;
+    std::vector<std::uint8_t> compare_taken;
     bool gpu_rescan = false, gpu_rescan_after_resolve = false;
     std::chrono::steady_clock::time_point gpu_rescan_asked{};
     // LEONIDA_CONSOLE_GPU_FILTER=1 (default off): a release, an alias range that went or a word answered since asks
@@ -6941,8 +7214,19 @@ struct DeviceState {
         const auto ms = [](clock::time_point a, clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
+        static const bool fast_compare = [] {  // LEONIDA_HEAP_FAST_COMPARE=0: the copy and the per-slot compare as before
+            char value[4] = {};
+            return !(GetEnvironmentVariableA("LEONIDA_HEAP_FAST_COMPARE", value, sizeof(value)) == 1 && value[0] == '0');
+        }();
+        static const std::uint64_t cross_every = [] {  // LEONIDA_HEAP_CROSSCHECK=N (0 off)
+            char value[16] = {};
+            return GetEnvironmentVariableA("LEONIDA_HEAP_CROSSCHECK", value, sizeof(value)) > 0
+                       ? std::strtoull(value, nullptr, 10) : 16ull;
+        }();
         const auto t0 = clock::now();
-        heap.copied += heap.pages->refresh();
+        heap.copied += heap.pages->refresh(true, !fast_compare);
+        heap.scan_ms += heap.pages->pieces().walk_ms;
+        heap.copy_ms += heap.pages->pieces().copy_ms;
         auto& queued = gpu_queue_scratch;
         queued.clear();
         // The tracker zeroed these in `input` too: the pass copies the zeros.
@@ -6958,12 +7242,11 @@ struct DeviceState {
         const auto t1 = clock::now();
         std::uint32_t binds = 0;
         bool over = false;
-        heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) {
-            const std::size_t end = std::min<std::size_t>(offset + bytes, std::size_t(heap.bytes));
-            for (std::size_t at = offset & ~std::size_t(kDescriptorSize - 1); at + kDescriptorSize <= end;
-                 at += kDescriptorSize) {
-                if (!std::memcmp(heap.previous + at, heap.input + at, kDescriptorSize)) continue;
-                std::memcpy(heap.previous + at, heap.input + at, kDescriptorSize);
+        const auto loop_start = clock::now();
+        heap.copy_pieces += heap.pages->pieces().pieces;
+        for (unsigned c = 0; c < unsigned(ShadowPages::Copy::count); ++c) heap.copy_cause[c] += heap.pages->copy_bytes()[c];
+        // What a slot that differs does, with `heap.previous` already holding its new value.
+        const auto changed = [&](std::size_t at) {
                 note_changed_slot(heap, heap.previous + at);
                 const std::size_t slot = at / kDescriptorSize;
                 heap.gpu_high = std::max(heap.gpu_high, std::uint32_t(slot + 1));
@@ -6972,7 +7255,7 @@ struct DeviceState {
                     queued.push_back(std::uint32_t(slot));
                     set_vsharp_bit(heap, slot, w[2] || w[6]);
                     heap.retry[slot] = 0;
-                    continue;
+                    return;
                 }
                 set_vsharp_bit(heap, slot, false);
                 if (tsharps_off_thread) {
@@ -6986,7 +7269,7 @@ struct DeviceState {
                     if (tsharp) tsharp_jobs.push_back(words);
                     else ++heap.images[unsigned(TitleImage::not_tsharp)];
                     heap.retry[slot] = 0;
-                    continue;
+                    return;
                 }
                 // Past LEONIDA_CONSOLE_FIX_US of registering T#s, the rest wait for retry_console_tsharps (copied as
                 // they are meanwhile).
@@ -7004,9 +7287,96 @@ struct DeviceState {
                         heap.retries.push_back(std::uint32_t(slot));
                     }
                 }
+        };
+        if (fast_compare) {
+            auto& segments = compare_segments;
+            auto& found = compare_found;
+            segments.clear();
+            const std::size_t heap_bytes = std::size_t(heap.bytes) / kDescriptorSize * kDescriptorSize;
+            if (found.size() < heap_bytes / kDescriptorSize) found.resize(heap_bytes / kDescriptorSize);
+            constexpr std::size_t kSegmentBytes = std::size_t(1) << 21;
+            heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) {
+                std::size_t from = (offset + kDescriptorSize - 1) / kDescriptorSize * kDescriptorSize;
+                const std::size_t to = std::min<std::size_t>(offset + bytes, heap_bytes) / kDescriptorSize * kDescriptorSize;
+                ++heap.loop_ranges;
+                heap.copy_piece_bytes += bytes;
+                for (; from < to; from += kSegmentBytes) {
+                    HeapCompareSegment seg;
+                    seg.begin = from;
+                    seg.end = std::min(from + kSegmentBytes, to);
+                    seg.out = found.data() + from / kDescriptorSize;
+                    segments.push_back(seg);
+                }
+            });
+            HeapCompareContext ctx;
+            ctx.title = reinterpret_cast<const std::uint8_t*>(heap.pages->title_begin());
+            ctx.previous = heap.previous;
+            ctx.input = heap.input;
+            // The cross-check's reference: every slot against the snapshot by memcmp, before the fast compare, nothing
+            // stored. Slots it lists that the fast compare then leaves stale are misses.
+            const bool cross = cross_every && ++heap.submissions % cross_every == 0;
+            std::vector<std::uint32_t> reference;
+            if (cross) {
+                const auto c0 = clock::now();
+                std::vector<HeapCompareSegment> dry = segments;
+                std::vector<std::uint32_t> scratch(heap_bytes / kDescriptorSize);
+                for (auto& seg : dry) {
+                    seg.dry = true;
+                    seg.out = scratch.data() + seg.begin / kDescriptorSize;
+                    heap_compare_segment(seg, ctx);
+                    reference.insert(reference.end(), seg.out, seg.out + seg.count);
+                }
+                heap.cross_ms += ms(c0, clock::now());
+            }
+            const auto cmp0 = clock::now();
+            HeapComparePool::get().run(segments, ctx);
+            heap.compare_ms += ms(cmp0, clock::now());
+            for (const HeapCompareSegment& seg : segments) {
+                heap.loop_slots += (seg.end - seg.begin) / kDescriptorSize;
+                heap.compare_faults += seg.faulted;
+                heap.loop_differ += seg.count;
+                for (std::size_t k = 0; k < seg.count; ++k) changed(std::size_t(seg.out[k]) * kDescriptorSize);
+            }
+            if (cross) {
+                ++heap.cross_runs;
+                heap.cross_seen += reference.size();
+                std::vector<std::uint8_t>& taken = compare_taken;
+                if (taken.size() < heap_bytes / kDescriptorSize) taken.assign(heap_bytes / kDescriptorSize, 0);
+                for (const HeapCompareSegment& seg : segments)
+                    for (std::size_t k = 0; k < seg.count; ++k) taken[seg.out[k]] = 1;
+                for (const std::uint32_t slot : reference) {
+                    if (taken[slot]) continue;
+                    const std::size_t at = std::size_t(slot) * kDescriptorSize;
+                    // Stale still: the title's bytes are not what the snapshot holds. Equal now: it was written back.
+                    if (heap_slot_stale(heap.previous + at, ctx.title + at)) {
+                        if (heap.cross_missed++ < 8)
+                            std::fprintf(stderr, "[rt] d3d12: console heap cross-check MISSED slot %u (heap+0x%zx)\n",
+                                         slot, at);
+                    } else {
+                        ++heap.cross_raced;
+                    }
+                }
+                for (const HeapCompareSegment& seg : segments)
+                    for (std::size_t k = 0; k < seg.count; ++k) taken[seg.out[k]] = 0;
+            }
+        } else
+        heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) {
+            const std::size_t end = std::min<std::size_t>(offset + bytes, std::size_t(heap.bytes));
+            ++heap.loop_ranges;
+            heap.copy_piece_bytes += bytes;
+            for (std::size_t at = offset & ~std::size_t(kDescriptorSize - 1); at + kDescriptorSize <= end;
+                 at += kDescriptorSize) {
+                ++heap.loop_slots;
+                if (!std::memcmp(heap.previous + at, heap.input + at, kDescriptorSize)) continue;
+                ++heap.loop_differ;
+                std::memcpy(heap.previous + at, heap.input + at, kDescriptorSize);
+                changed(at);
             }
         });
+        const auto loop_end = clock::now();
         heap_gpu->queue(heap.gpu, queued.begin(), queued.end());
+        heap.loop_ms += ms(loop_start, loop_end);
+        heap.queue_ms += ms(loop_end, clock::now());
         heap.gpu_queued += queued.size();
         if (!tsharp_jobs.empty()) {
             {

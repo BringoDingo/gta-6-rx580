@@ -883,3 +883,13 @@ frame by frame and full scale is not survived. With the scale also pinned to 2/3
 renders), bis92b ran its full 1203 s with no faults and a normal picture. The FidelityFX passes cost 62 ms a frame
 in bis90 (median) and are gone; the title's own upscale costs 0.5 ms. Whole-run totals are not comparable between
 the two (different play-throughs, bis92b ended in a heavier scene); per-call costs are.
+
+## 2026-12-11: the console heap's compare without the copy (bis103 to bis109)
+
+Samples of the title thread in the first scene showed the heap step as the largest cost: every submission copied the console descriptor heap (27 MiB) and compared 884,736 slots one by one to find about one that changed (bis105: copy 3.3 ms, loop 4.6 ms, scan 0.9 ms). The heap's pages are all pinned, because the heap lies inside a buffer the GPU uses as imported host memory (a `hold` pin, which lasts as long as the import): such pages cannot be write-watched or guarded (a read-only page in an import loses the device), so every submission has to read them. The fix reads less often per byte: no copy, a 4 KiB block compare split over the submitting thread and three workers, single slots only in blocks that differ, and a slot that differs read once for both the snapshot and the GPU pass (`LEONIDA_HEAP_FAST_COMPARE`, default on).
+
+- Heap step per submission: about 8 ms to about 3 ms (compare 1.7-1.9 ms, near the memory's speed for 27 MiB live plus the snapshot; scan 0.9 ms).
+- First scene (same script, bis109, 5 minutes, `-HeapCard -OwnUpscaler -QualityGroups vol,lod`, silent audio): median 55.9 frames/s from t=28-130 s (bis103: 35.0, bis105: 36.1); a 2-minute run (bis108) read 83. The shadows phase moved between runs (2.4-5.6 ms per submission) without a change to it; not explained.
+- Cross-check (`LEONIDA_HEAP_CROSSCHECK`, every 16th submission, the old per-slot compare run first): 1,945 runs in bis109, 11,928 slots seen, 0 missed, 12 written back in between.
+- Also tried: a cache for the per-view readability check (`LEONIDA_ACCESSIBLE_CACHE=1`, off by default): 99% hits, no speed gain, and the one run with it ended on a game breakpoint at a site not seen before; not shown to be the cause.
+- The game world is still limited by the GPU, not by this.

@@ -14,6 +14,7 @@
 #include <spatialaudioclient.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -740,6 +741,8 @@ public:
         scratch_.assign(static_cast<size_t>(kObjectFrames) * 4, 0);
     }
     bool start_clock() { return clock_.start(kDefaultPeriodHns, &SpatialStream::tick, this); }
+    std::atomic<long long> last_pass_qpc_{0};
+    std::atomic<int> logged_gaps_{0};
 
     HRESULT STDMETHODCALLTYPE GetAvailableDynamicObjectCount(UINT32* value) override {
         if (!value) return E_POINTER;
@@ -784,8 +787,30 @@ public:
         for (SpatialObject* o : ended) o->Release();
         return S_OK;
     }
+    // The title's mixer calls this once per pass (10 ms). A gap of three passes or more while the stream runs means the
+    // mixer was late: on a real endpoint that is a dropout. Each gap is logged with the seconds since the process
+    // started (the "t=" of the submit-phase lines), up to 400 of them, so dropouts can be matched to stalls.
+    void note_pass_gap() {
+        LARGE_INTEGER now, freq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        const long long last = last_pass_qpc_.exchange(now.QuadPart);
+        if (!last) return;
+        const double gap_ms = double(now.QuadPart - last) * 1000.0 / double(freq.QuadPart);
+        if (gap_ms < 30.0 || logged_gaps_.fetch_add(1) >= 400) return;
+        FILETIME created, exited, kernel, user, current;
+        double since_start = -1.0;
+        GetSystemTimeAsFileTime(&current);
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+            const auto ticks = [](const FILETIME& f) { return (static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+            since_start = double(ticks(current) - ticks(created)) / 1e7;
+        }
+        std::fprintf(stderr, "[rt] audio: mixer pass late by %.0f ms (%.0f ms since the last BeginUpdatingAudioObjects) at t=%.1f s\n",
+                     gap_ms - 10.0, gap_ms, since_start);
+    }
     HRESULT STDMETHODCALLTYPE BeginUpdatingAudioObjects(UINT32* available, UINT32* frames) override {
         if (!available || !frames) return E_POINTER;
+        note_pass_gap();
         Lock l(lock_);
         if (updating_) return SPTLAUDCLNT_E_OUT_OF_ORDER;
         updating_ = true;

@@ -111,7 +111,7 @@ void keep_title_watchdog_kicked(std::uint8_t* base) {
 // locally and not kept in the repository, as for the watchdog. Each change is made only where the image holds
 // exactly the expected bytes and the new bytes are as long; otherwise it is skipped and said so. RVA in hex.
 void apply_title_patches(std::uint8_t* base, std::size_t image_size) {
-    static char spec[2048];
+    static char spec[16384];
     const DWORD n = GetEnvironmentVariableA("LEONIDA_TITLE_PATCH", spec, sizeof(spec));
     if (!n || n >= sizeof(spec)) return;
     const auto unhex = [](const char* from, const char* to, std::vector<std::uint8_t>& out) {

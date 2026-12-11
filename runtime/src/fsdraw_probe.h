@@ -327,6 +327,16 @@ inline void dump_words(const char* tag, const char* what, std::uint64_t va, std:
 // For each slot: the CPU bytes, the arena bytes at the same VA (what a shader's heap_base + VA loads), and what the
 // CPU bytes are (null, V# with its base, or T# with whether it has a bindless entry). A V# whose base is inside the
 // arena has its first 16 dwords printed from the arena.
+// Whether `bytes` at `p` are committed and readable now. The title's memory can be unmapped or reused between the
+// alias check and the read, and a probe must not end the run (bis100 died in the CB read below).
+inline bool readable_now(const void* p, std::size_t bytes) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    const auto end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return reinterpret_cast<std::uintptr_t>(p) + bytes <= end;
+}
+
 inline void describe_table(const char* tag, std::uint64_t va, std::uint32_t slots, const std::uint8_t* cpu,
                            const char* heap_kind) {
     // LEONIDA_FSDRAW_SLOTS=<n>: how many of a table's slots are shown (4 by default; a composite's textures sit later).
@@ -372,7 +382,8 @@ inline void describe_table(const char* tag, std::uint64_t va, std::uint32_t slot
                 std::uint64_t lo = 0, hi = 0;
                 std::uint32_t title_words[16]{};
                 const bool title_readable =
-                    title_va_aliases().title_memory(source, lo, hi) && hi - source >= sizeof title_words;
+                    title_va_aliases().title_memory(source, lo, hi) && hi - source >= sizeof title_words &&
+                    readable_now(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source)), sizeof title_words);
                 if (title_readable)
                     std::memcpy(title_words, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source)),
                                 sizeof title_words);
@@ -402,7 +413,8 @@ inline void describe_table(const char* tag, std::uint64_t va, std::uint32_t slot
             // VA, also outside the arena, is no CPU address.
             std::uint64_t title_lo = 0, title_hi = 0;
             if (made && !in_arena && location && title_va_aliases().title_memory(location, title_lo, title_hi) &&
-                title_hi - location >= 64) {
+                title_hi - location >= 64 &&
+                readable_now(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(location)), 64)) {
                 std::uint32_t cb[16]{};
                 std::memcpy(cb, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(location)), sizeof cb);
                 std::fprintf(stderr, "[rt] fsdraw: %s   slot %u CB at title 0x%llx: [%s]\n", tag, i,

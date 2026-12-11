@@ -742,6 +742,11 @@ struct Pin {
     const OVERLAPPED* overlapped;  // null: ends when the call returns
     std::uint64_t id;
     bool returned;  // the call returned with the request pending: from now on the OVERLAPPED says when it ends
+    // For the logs only: which call made the pin, when (GetTickCount64), the file handle and offset of a read.
+    const char* source = "";
+    std::uint64_t began_ms = 0;
+    std::uintptr_t handle = 0;
+    std::uint64_t offset = 0;
 };
 
 struct State {
@@ -773,6 +778,39 @@ inline bool overlapped_pending(const OVERLAPPED* overlapped) {
     }
 }
 
+// Every pin there is, for the logs: how many, their bytes (overlaps counted twice), the age of the oldest in ms, and
+// how many of those are overlapped requests whose call returned and that still look pending.
+struct PinTotals {
+    std::size_t count = 0, overlapped_pending = 0;
+    std::uint64_t bytes = 0, oldest_ms = 0;
+};
+inline PinTotals pin_totals() {
+    State& s = state();
+    PinTotals t;
+    if (!s.count.load(std::memory_order_acquire)) return t;
+    const std::uint64_t now = GetTickCount64();
+    std::lock_guard lock(s.mutex);
+    for (const Pin& pin : s.pins) {
+        ++t.count;
+        t.bytes += pin.end - pin.begin;
+        t.oldest_ms = (std::max)(t.oldest_ms, now - pin.began_ms);
+        if (pin.overlapped && pin.returned && overlapped_pending(pin.overlapped)) ++t.overlapped_pending;
+    }
+    return t;
+}
+
+// The pins overlapping [begin, end) with what the logs say about each: f(pin, now_ms, still_pending).
+template<class F>
+void describe_pins(std::uintptr_t begin, std::uintptr_t end, F&& f) {
+    State& s = state();
+    if (!s.count.load(std::memory_order_acquire)) return;
+    const std::uint64_t now = GetTickCount64();
+    std::lock_guard lock(s.mutex);
+    for (const Pin& pin : s.pins)
+        if (pin.begin < end && begin < pin.end)
+            f(pin, now, pin.overlapped && pin.returned && overlapped_pending(pin.overlapped));
+}
+
 // The pinned ranges overlapping [begin, end), for the layer's refresh. Overlapped pins whose call returned and whose
 // request completed since are dropped first; one whose call is still running stays (see the top of this file).
 template<class F>
@@ -790,7 +828,8 @@ void for_each_pin(std::uintptr_t begin, std::uintptr_t end, F&& f) {
 
 // Before the kernel writes [buffer, buffer + bytes): pins the range (until end_write(), or until `overlapped` completes
 // when it is not null) and opens it. Returns the pin's id, 0 when nothing was pinned.
-inline std::uint64_t begin_write(const void* buffer, std::size_t bytes, const OVERLAPPED* overlapped) {
+inline std::uint64_t begin_write(const void* buffer, std::size_t bytes, const OVERLAPPED* overlapped,
+                                 const char* source = "write", std::uintptr_t handle = 0) {
     State& s = state();
     const Opener opener = s.opener.load(std::memory_order_acquire);
     if (!opener || !buffer || !bytes) return 0;
@@ -799,7 +838,9 @@ inline std::uint64_t begin_write(const void* buffer, std::size_t bytes, const OV
     {
         std::lock_guard lock(s.mutex);
         id = s.next_id++;
-        s.pins.push_back({begin, begin + bytes, overlapped, id, false});
+        std::uint64_t offset = 0;
+        if (overlapped) offset = (std::uint64_t(overlapped->OffsetHigh) << 32) | overlapped->Offset;
+        s.pins.push_back({begin, begin + bytes, overlapped, id, false, source, GetTickCount64(), handle, offset});
         s.count.store(s.pins.size(), std::memory_order_release);
     }
     // After the pin: a refresh that runs from here on leaves the range writable.
@@ -837,7 +878,7 @@ inline std::uint64_t hold(const void* buffer, std::size_t bytes) {
     {
         std::lock_guard lock(s.mutex);
         id = s.next_id++;
-        s.pins.push_back({begin, begin + bytes, nullptr, id});
+        s.pins.push_back({begin, begin + bytes, nullptr, id, false, "hold (GPU import)", GetTickCount64()});
         s.count.store(s.pins.size(), std::memory_order_release);
     }
     // After the pin: a guard a refresh made before it is lifted, and no refresh from here on makes one.
@@ -925,7 +966,7 @@ inline bool store(void* destination, std::uint64_t value, std::size_t bytes) {
 // destination pinned and opened first, and retried once if it fails with ERROR_NOACCESS anyway (after committing
 // first-touch pages: the title retries such a read forever, `0x314200`, so the retry has to change something).
 inline BOOL read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPOVERLAPPED overlapped) {
-    const std::uint64_t pin = begin_write(buffer, bytes, overlapped);
+    const std::uint64_t pin = begin_write(buffer, bytes, overlapped, "ReadFile", reinterpret_cast<std::uintptr_t>(file));
     BOOL ok = ::ReadFile(file, buffer, bytes, read, overlapped);
     if (!ok && GetLastError() == ERROR_NOACCESS && reopen(buffer, bytes))
         ok = ::ReadFile(file, buffer, bytes, read, overlapped);
@@ -937,7 +978,7 @@ inline BOOL read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
 
 inline BOOL read_file_ex(HANDLE file, LPVOID buffer, DWORD bytes, LPOVERLAPPED overlapped,
                          LPOVERLAPPED_COMPLETION_ROUTINE routine) {
-    const std::uint64_t pin = begin_write(buffer, bytes, overlapped);
+    const std::uint64_t pin = begin_write(buffer, bytes, overlapped, "ReadFileEx", reinterpret_cast<std::uintptr_t>(file));
     BOOL ok = ::ReadFileEx(file, buffer, bytes, overlapped, routine);
     if (!ok && GetLastError() == ERROR_NOACCESS && reopen(buffer, bytes))
         ok = ::ReadFileEx(file, buffer, bytes, overlapped, routine);
@@ -955,7 +996,8 @@ inline BOOL read_file_scatter(HANDLE file, FILE_SEGMENT_ELEMENT segments[], DWOR
     std::vector<std::uint64_t> pins;
     const DWORD count = segments ? (bytes + info.dwPageSize - 1) / info.dwPageSize : 0;
     for (DWORD i = 0; i < count; ++i)
-        pins.push_back(begin_write(segments[i].Buffer, info.dwPageSize, overlapped));
+        pins.push_back(begin_write(segments[i].Buffer, info.dwPageSize, overlapped, "ReadFileScatter",
+                                   reinterpret_cast<std::uintptr_t>(file)));
     BOOL ok = ::ReadFileScatter(file, segments, bytes, reserved, overlapped);
     if (!ok && GetLastError() == ERROR_NOACCESS && count) {
         for (DWORD i = 0; i < count; ++i) reopen(segments[i].Buffer, info.dwPageSize);
