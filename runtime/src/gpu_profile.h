@@ -1,5 +1,6 @@
 #pragma once
-// LOCAL DIAGNOSTIC. LEONIDA_GPU_PROFILE=<seconds>: GPU time per shader, reported to stderr every <seconds>.
+// LOCAL DIAGNOSTIC. LEONIDA_GPU_PROFILE=<seconds>: GPU time per shader, reported to stderr every <seconds>
+// (LEONIDA_GPU_PROFILE_TOP=<n>: list n pipelines, default 30).
 //
 // Each direct and compute submission gets a timestamp query pool. A timestamp is written (bottom of pipe) at the start
 // of the submission, wherever the replayed commands change pipeline or kind (draw, dispatch, copy, clear, resolve),
@@ -139,6 +140,16 @@ inline double period_seconds() {
     return seconds;
 }
 inline bool enabled() { return period_seconds() > 0; }
+// LEONIDA_GPU_PROFILE_TOP=<n>: how many pipelines each report lists, costliest first (default 30). A large n lists
+// the cheap ones too, to see whether a small program ran at all.
+inline std::size_t top_count() {
+    static const std::size_t n = [] {
+        const char* v = std::getenv("LEONIDA_GPU_PROFILE_TOP");
+        const long long k = v && *v ? std::atoll(v) : 0;
+        return k > 0 ? std::size_t(k) : std::size_t(30);
+    }();
+    return n;
+}
 
 enum class Kind : std::uint8_t { start, draw, dispatch, copy, clear, resolve, clamp, mesh_pass, other };
 inline const char* kind_name(Kind k) {
@@ -507,7 +518,7 @@ private:
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",
                              q ? "compute" : "direct ", kind_name(kind), t.ns / 1e6, (unsigned long long)t.runs,
                              (unsigned long long)t.commands);
-        const std::size_t top = std::min<std::size_t>(rows.size(), 30);
+        const std::size_t top = std::min<std::size_t>(rows.size(), top_count());
         for (std::size_t i = 0; i < top; ++i) {
             const auto& [k, t] = rows[i];
             std::fprintf(stderr, "[rt] gpu profile top: %s %-15s %9.1f ms %7llu runs %8llu cmds %8.3f ms/run  %s%s%s\n",
