@@ -106,6 +106,62 @@ void keep_title_watchdog_kicked(std::uint8_t* base) {
     }
 }
 
+// LEONIDA_TITLE_PATCH="<rva>:<expected hex>:<new hex>[;...]": short byte changes to the title's image before it runs,
+// for title options a build keeps in its code (which upscaler it takes, for one). The places and bytes are measured
+// locally and not kept in the repository, as for the watchdog. Each change is made only where the image holds
+// exactly the expected bytes and the new bytes are as long; otherwise it is skipped and said so. RVA in hex.
+void apply_title_patches(std::uint8_t* base, std::size_t image_size) {
+    static char spec[2048];
+    const DWORD n = GetEnvironmentVariableA("LEONIDA_TITLE_PATCH", spec, sizeof(spec));
+    if (!n || n >= sizeof(spec)) return;
+    const auto unhex = [](const char* from, const char* to, std::vector<std::uint8_t>& out) {
+        out.clear();
+        if ((to - from) % 2) return false;
+        for (const char* c = from; c < to; c += 2) {
+            const auto nibble = [](char h) -> int {
+                if (h >= '0' && h <= '9') return h - '0';
+                if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                return -1;
+            };
+            const int hi = nibble(c[0]), lo = nibble(c[1]);
+            if (hi < 0 || lo < 0) return false;
+            out.push_back(std::uint8_t(hi << 4 | lo));
+        }
+        return !out.empty();
+    };
+    for (char* item = spec; item && *item;) {
+        char* end = std::strchr(item, ';');
+        if (end) *end = 0;
+        char* rest = nullptr;
+        const unsigned long long rva = std::strtoull(item, &rest, 16);
+        const char* first = rest && *rest == ':' ? rest + 1 : nullptr;
+        const char* second = first ? std::strchr(first, ':') : nullptr;
+        std::vector<std::uint8_t> expect, replace;
+        if (!second || !unhex(first, second, expect) || !unhex(second + 1, second + 1 + std::strlen(second + 1), replace) ||
+            expect.size() != replace.size() || rva >= image_size || expect.size() > image_size - rva) {
+            std::fprintf(stderr, "[rt] loader: LEONIDA_TITLE_PATCH: \"%s\" is not <rva>:<expected hex>:<new hex> of equal "
+                                 "lengths inside the image; skipped\n", item);
+        } else if (std::memcmp(base + rva, expect.data(), expect.size()) != 0) {
+            std::fprintf(stderr, "[rt] loader: LEONIDA_TITLE_PATCH: the title's bytes at +0x%llx are not the expected "
+                                 "ones (another build?); skipped\n", rva);
+        } else {
+            DWORD old = 0;
+            if (VirtualProtect(base + rva, replace.size(), PAGE_EXECUTE_READWRITE, &old)) {
+                std::memcpy(base + rva, replace.data(), replace.size());
+                VirtualProtect(base + rva, replace.size(), old, &old);
+                FlushInstructionCache(GetCurrentProcess(), base + rva, replace.size());
+                std::fprintf(stderr, "[rt] loader: LEONIDA_TITLE_PATCH: %zu bytes changed at +0x%llx\n", replace.size(),
+                             rva);
+            } else {
+                std::fprintf(stderr, "[rt] loader: LEONIDA_TITLE_PATCH: +0x%llx could not be made writable; skipped\n",
+                             rva);
+            }
+        }
+        item = end ? end + 1 : nullptr;
+    }
+}
+
 // LEONIDA_PEEK="<rva>:3,<rva>,<rva>" (diagnostic): a thread prints the 8-byte values at these RVAs of the
 // title's image (":n" = n consecutive values, at most 32; "RVA>OFF" reads through the pointer stored at the RVA, at
 // pointer + OFF, both hex) every LEONIDA_PEEK_SECONDS (default 10). For answering "what does this
@@ -702,6 +758,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::printf("running %s\n", main_module.name.c_str());
         std::fflush(stdout);
+        apply_title_patches(main_module.base, main_module.size);
         keep_title_watchdog_kicked(main_module.base);
         start_title_peek(main_module.base);
         leonida::dev_overlay::start();  // LEONIDA_DEV_OVERLAY=1

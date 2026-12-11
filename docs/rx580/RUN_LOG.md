@@ -873,3 +873,13 @@ the cap.
   only from pages the CPU is seen to write, so a write it does not see (the GPU's, or a value the runtime writes for
   the title after submission) leaves it stale. Under investigation; the switch stays off by default.
 - `LEONIDA_GPU_PROFILE_TOP=<n>` lists more than 30 pipelines a report (bis89 used 400).
+
+## 2026-12-11: the title's own upscaler instead of FidelityFX (bis92, bis92b)
+
+`LEONIDA_TITLE_PATCH` (see the runtime README) changes short, checked byte runs in the title's image before it runs.
+Used to take the title's own upscaler instead of FidelityFX, as the D3D12 runtime's `LEONIDA_OWN_UPSCALER` does.
+The upscaler choice alone stops the title at a breakpoint after 129 s (bis92): on Series S its scale is then taken
+frame by frame and full scale is not survived. With the scale also pinned to 2/3 (1280x720, as FidelityFX
+renders), bis92b ran its full 1203 s with no faults and a normal picture. The FidelityFX passes cost 62 ms a frame
+in bis90 (median) and are gone; the title's own upscale costs 0.5 ms. Whole-run totals are not comparable between
+the two (different play-throughs, bis92b ended in a heavier scene); per-call costs are.
