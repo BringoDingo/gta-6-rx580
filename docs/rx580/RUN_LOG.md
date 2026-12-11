@@ -867,5 +867,9 @@ the cap.
   matters, but this one buffer is not the whole gap. bis90 also ran the GPU heap pass, which by itself (run gpu6)
   changed nothing.
 - New `LEONIDA_SHADOW_BAR_MB=<n>`: title buffers of 64 MiB or more shadowed in the card's 256 MiB CPU-visible
-  window instead of read in place; by default that is the constants heap. Next run: bis91.
+  window instead of read in place; by default that is the constants heap. **Do not use it**: in bis91 (with the
+  heap card copy) the GPU stopped finishing work about 9.5 minutes in, during the opening cutscene, and the device
+  was lost at 632 s; 01891 never ran. bis90, the same without it, ran clean. Likely cause: the copy is refreshed
+  only from pages the CPU is seen to write, so a write it does not see (the GPU's, or a value the runtime writes for
+  the title after submission) leaves it stale. Under investigation; the switch stays off by default.
 - `LEONIDA_GPU_PROFILE_TOP=<n>` lists more than 30 pipelines a report (bis89 used 400).
