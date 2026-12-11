@@ -826,3 +826,21 @@ the cap.
   (loads through a bound read-only buffer instead of raw buffer pointers; not yet written). In an offline build with
   that change the same skinned shader needs 128 VGPRs optimized (two waves) and still 174 unoptimized (one), so
   optimized graphics may only pay off after it. Retest optimized graphics once that change is in.
+
+## 2026-12-10: bis87a, two texture mip levels dropped; new baseline with empty acceleration structures
+
+- Same build as bis85, `LEONIDA_TEXTURE_MIP_DROP=2`, meant as the first of up to three runs with card memory under
+  75 % of the budget. Stopped after about 18 minutes: memory settled at 88 % (6.38 of 7.22 GB) against 97 % in bis85,
+  texture blocks 1795 MiB against 2676 MiB. The run missed the memory goal, so it does not test the memory theory.
+  01891 took 28 to 75 ms a run (eight runs), never the 167 ms level of bis86; one short run, a hint at most.
+- Offline, no run: no program in the GPU-time top 20 traces rays (64 compute programs contain BVH intersections;
+  in bis85 only one ran, during loading). With `LEONIDA_RT_AS=off` no structure is built, so the few ray-tracing
+  programs that run walk whatever the structures' memory holds.
+- New value `LEONIDA_RT_AS=empty`: every build is recorded with nothing in it, so each structure is a header and a
+  root with no children, and every ray misses after one step. Runs from bis88 on use it instead of `off`: **a new
+  baseline**. Do not compare runs before and after it as equal.
+- Seen while testing it, on this GPU: `vk_xdxr_build_test` followed by `xdxr_bvh.py check-build` fails every BOX16
+  case (half-precision boxes, used for bottom-level builds with `MINIMIZE_MEMORY`): validation errors and rays that
+  miss what they should hit. The failures are the same without the change. Irrelevant while ray tracing is off;
+  must be fixed before it is turned on. `d3d12_vulkan_device_test` also fails one allocation-size check (tiled 4x
+  MSAA against the host), likewise without the change.

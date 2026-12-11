@@ -654,6 +654,33 @@ int main(int argc, char** argv) {
         std::printf("copies: blas_clone, blas_compacted (%llu bytes), tlas_refit_clone\n",
                     static_cast<unsigned long long>(compacted));
     }
-    std::printf("tlas: %u instances, %u bytes\nvk_xdxr_build_test: built every case\n", count, layout.size);
+    std::printf("tlas: %u instances, %u bytes\n", count, layout.size);
+
+    // An empty TLAS, as LEONIDA_RT_AS=empty builds every structure (make_empty_acceleration_structure_build): no
+    // instances, over memory full of random bytes. check-build validates the header and root the build writes and
+    // traces rays against an empty scene, so every ray must miss without reading the random bytes.
+    {
+        XdxrLayout empty_layout;
+        EXPECT(empty_layout.compute(0, true));
+        Buffer edst = make(gpu, empty_layout.size + 256), escratch = make(gpu, std::size_t(empty_layout.scratch));
+        EXPECT(edst.buffer && escratch.buffer);
+        std::mt19937 garbage(23);
+        auto* words = static_cast<std::uint32_t*>(edst.map);
+        for (std::size_t w = 0; w < (empty_layout.size + 256) / 4; ++w) words[w] = std::uint32_t(garbage());
+        const std::uint64_t ebase = (edst.address + 255) & ~std::uint64_t(255);
+        EXPECT(gpu.run([&](VkCommandBuffer cb) {
+            recorded = builder.record_tlas(cb, empty_layout, 0, ebase, escratch.address, bias);
+            barrier_to_host(gpu, cb);
+            return recorded;
+        }));
+        const char* ebytes = static_cast<const char*>(edst.map) + (ebase - edst.address);
+        EXPECT(header_size(ebytes) <= empty_layout.size);
+        EXPECT(write_file(dir + "/tlas_empty.bin", ebytes, header_size(ebytes)));
+        const std::string ejson = "{\"kind\": \"tlas\", \"address\": " + std::to_string(ebase) + ", \"bias\": " +
+                                  std::to_string(bias) + ", \"blas\": [], \"instances\": []}\n";
+        EXPECT(write_file(dir + "/tlas_empty.json", ejson.data(), ejson.size()));
+        std::printf("tlas_empty: 0 instances, %u bytes\n", empty_layout.size);
+    }
+    std::printf("vk_xdxr_build_test: built every case\n");
     return 0;
 }

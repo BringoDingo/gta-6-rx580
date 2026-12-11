@@ -23311,8 +23311,24 @@ bool acceleration_structures_off() {
     return off;
 }
 
+// LEONIDA_RT_AS=empty: every build is recorded with nothing in it (make_empty_acceleration_structure_build), so each
+// structure is a written header and a root with no children: every ray misses at the root, after one step, and
+// nothing is read from memory no build wrote. Copies and postbuilds run as usual, on those empty structures. The
+// picture lacks what the rays would find, as with =off, without traversal walking leftover memory.
+bool acceleration_structures_empty() {
+    static const bool empty = [] {
+        char value[8] = {};
+        std::size_t length = 0;
+        const bool set = getenv_s(&length, value, "LEONIDA_RT_AS") == 0 && length > 1 && !std::strcmp(value, "empty");
+        if (set) std::fprintf(stderr, "[rt] d3d12: LEONIDA_RT_AS=empty: acceleration structures are built empty, every ray misses\n");
+        return set;
+    }();
+    return empty;
+}
+
 bool resolve_acceleration_structure_build(IUnknown* device, leonida::BuildAccelerationStructure& build) {
     if (acceleration_structures_off()) return false;
+    if (acceleration_structures_empty()) leonida::make_empty_acceleration_structure_build(build);
     Device* d = list_device(device);
     return !d || d->resolve_xdxr_build(build);
 }

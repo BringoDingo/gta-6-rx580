@@ -4968,6 +4968,13 @@ Vulkan AS would be invisible to them. Two paths:
    batched/streaming builds are not implemented. The
    reported `RaytracingTier` is unchanged (`NOT_SUPPORTED`). Checked by `runtime/test/d3d12_xdxr_rt_test.cpp` through
    the D3D12 API.
+   Two diagnostic values leave the structures out. `LEONIDA_RT_AS=off` records no build or copy at all, so a
+   traversal shader reads whatever the structure's memory held before (old data, or another resource's). With
+   `LEONIDA_RT_AS=empty` every build is recorded with no instances or geometry (and an update as a full build) into
+   the destination the title gave. The structure is then a header and a root with four invalid child slots, so every
+   ray misses at the root after one step, and nothing is read that a build did not write. Copies and postbuilds run
+   as usual, on those empty structures. `runtime/test/vk_xdxr_build_test.cpp` builds such a top-level structure over
+   random bytes (`tlas_empty`), and `tools/xdxr_bvh.py check-build` validates it and traces rays that must all miss.
 
 **Open:** which path the game uses. Resolve by logging the first call to the standard AS methods and by tracing the
 builder's command-list usage. If XDXR batched/streaming builds are used, their structs and compression formats need

@@ -695,6 +695,19 @@ struct BuildAccelerationStructure {
     std::vector<RtTriangleGeometry> triangles;
 };
 
+// LEONIDA_RT_AS=empty: the build as one with nothing in it, written to the same destination. A TLAS gets no
+// instances, a BLAS no geometry; an update becomes a full build (its source may hold another element count). The
+// structure is then a header and one root whose four child slots are invalid, so traversal ends at the root with no
+// hit and reads no memory the build did not write. The scratch and destination addresses are kept.
+inline void make_empty_acceleration_structure_build(BuildAccelerationStructure& b) {
+    b.update = false;
+    b.src_va = 0;
+    b.instances_va = 0;
+    b.instance_count = 0;
+    b.instance_pointers = false;
+    b.triangles.clear();
+}
+
 // CopyRaytracingAccelerationStructure. `mode` is D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE; replay supports
 // CLONE (0) and COMPACT (1) for XDXR structures.
 struct CopyAccelerationStructure {
