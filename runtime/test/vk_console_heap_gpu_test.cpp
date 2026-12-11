@@ -643,6 +643,51 @@ int main() {
         EXPECT(round(all, 6, false) == 0);
     }
     std::puts("console heap pass, clustered words: ok");
+    {
+        // LEONIDA_CONSOLE_HEAP_CARD: a copy the CPU cannot write starts as junk; queue_fill zeroes it at the start of
+        // the next pass, before the slots are written, so a queued slot keeps what the pass wrote and every other
+        // byte reads zero.
+        constexpr std::uint32_t kFillSlots = 64;
+        void* fill_in_data = nullptr;
+        void* fill_copy_data = nullptr;
+        const VkBuffer fill_in = d.buffer(VkDeviceSize(kFillSlots) * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &fill_in_data);
+        const VkBuffer fill_copy = d.buffer(VkDeviceSize(kFillSlots) * 32,
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                            &fill_copy_data);
+        EXPECT(fill_in && fill_copy && fill_in_data && fill_copy_data);
+        auto* fin = static_cast<std::uint32_t*>(fill_in_data);
+        auto* fout = static_cast<std::uint8_t*>(fill_copy_data);
+        std::memset(fin, 0, std::size_t(kFillSlots) * 32);
+        std::memset(fout, 0xab, std::size_t(kFillSlots) * 32);
+        constexpr std::uint32_t kKept = 7;
+        // Words that are no buffer pair (dword 3's type bits set), copied as they are.
+        for (int i = 0; i < 8; ++i) fin[8 * kKept + i] = 0xc0000000u | std::uint32_t(0x100 + i);
+        const int fill_heap = gpu.add_heap(d.device_address(fill_in), d.device_address(fill_copy), kFillSlots);
+        EXPECT(fill_heap >= 0);
+        gpu.queue_fill(fill_copy, 0, VkDeviceSize(kFillSlots) * 32);
+        EXPECT(gpu.pending());
+        gpu.queue(fill_heap, kKept);
+        bool recorded = false;
+        EXPECT(d.run([&](VkCommandBuffer cb) { return recorded = gpu.record(cb); }));
+        gpu.commit(true, 13);
+        gpu.drain(13, [](int, std::uint32_t, std::uint32_t) {}, [](int) {});
+        EXPECT(recorded);
+        std::size_t wrong = 0;
+        for (std::uint32_t b = 0; b < kFillSlots * 32; ++b) {
+            const bool kept = b / 32 == kKept;
+            const std::uint8_t want = kept ? reinterpret_cast<const std::uint8_t*>(fin)[b] : 0;
+            if (fout[b] != want) ++wrong;
+        }
+        EXPECT(wrong == 0);
+        // A fill dropped with its buffer is not recorded.
+        std::memset(fout, 0xab, std::size_t(kFillSlots) * 32);
+        gpu.queue_fill(fill_copy, 0, VkDeviceSize(kFillSlots) * 32);
+        gpu.drop_copies_to(fill_copy);
+        EXPECT(!gpu.pending());
+        EXPECT(fout[0] == 0xab);
+        gpu.remove_heap(fill_heap);
+    }
+    std::puts("console heap pass, zero fill before the slots (LEONIDA_CONSOLE_HEAP_CARD): ok");
     const auto stats = gpu.take_stats();
     std::printf("console heap pass: %llu passes, %llu slots, %llu updates, %llu misses, %llu overflows, %llu failed\n",
                 (unsigned long long)stats.passes, (unsigned long long)stats.slots, (unsigned long long)stats.updates,

@@ -422,10 +422,19 @@ public:
         if (keep) keeps_.push_back(std::move(keep));
     }
 
-    // Queued copies into `dst` dropped (its buffer is about to go); copies already recorded stay with their pass.
+    // A zero fill for the start of the next pass, before the copies and the heap translation
+    // (LEONIDA_CONSOLE_HEAP_CARD: a heap copy in card memory, which the CPU cannot write, starts as null slots).
+    void queue_fill(VkBuffer dst, VkDeviceSize offset, VkDeviceSize bytes) {
+        std::lock_guard lock(mutex_);
+        fills_.push_back({dst, offset, bytes});
+    }
+
+    // Queued copies and fills into `dst` dropped (its buffer is about to go); those already recorded stay with their
+    // pass.
     void drop_copies_to(VkBuffer dst) {
         std::lock_guard lock(mutex_);
         std::erase_if(copies_, [dst](const Copy& c) { return c.dst == dst; });
+        std::erase_if(fills_, [dst](const Fill& f) { return f.dst == dst; });
     }
 
     // Every buffer pair of slots [0, slots) translated again by the next pass: one dispatch over the range, no list
@@ -555,7 +564,18 @@ public:
         const auto barrier = fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
         const auto dispatch = fn<PFN_vkCmdDispatch>("vkCmdDispatch");
         const auto push = fn<PFN_vkCmdPushConstants>("vkCmdPushConstants");
-        // The copies first (another kind of work in the same prelude), then what reads their destinations may run.
+        // The fills first, then the copies (other kinds of work in the same prelude), then what reads their
+        // destinations may run.
+        if (!fills_.empty()) {
+            const auto fill = fn<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
+            for (const Fill& f : fills_) fill(cb, f.dst, f.offset, f.bytes, 0);
+            VkMemoryBarrier filled{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            filled.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &filled, 0, nullptr, 0,
+                    nullptr);
+            fills_.clear();
+        }
         if (!copies_.empty()) {
             std::stable_sort(copies_.begin(), copies_.end(), [](const Copy& a, const Copy& b) {
                 return a.src != b.src ? a.src < b.src : a.dst < b.dst;
@@ -838,6 +858,10 @@ private:
         VkBuffer src, dst;
         VkBufferCopy region;
     };
+    struct Fill {
+        VkBuffer dst;
+        VkDeviceSize offset, bytes;
+    };
     struct Pass {
         Buffer buffer;
         std::array<std::uint64_t, table_count> versions{};
@@ -892,7 +916,7 @@ private:
         h.queued[slot] = std::uint32_t(h.work.size());
     }
     bool pending_locked() const {
-        if (keys_.has_updates() || clear_keys_ || !copies_.empty()) return true;
+        if (keys_.has_updates() || clear_keys_ || !copies_.empty() || !fills_.empty()) return true;
         for (const Heap& h : heaps_)
             if (!h.work.empty() || h.rescan || h.rescan_filtered) return true;
         return false;
@@ -1054,6 +1078,7 @@ private:
     std::vector<Pass> in_flight_;
     std::vector<Buffer> pool_;
     std::vector<Copy> copies_;
+    std::vector<Fill> fills_;  // queue_fill, recorded before the copies
     std::vector<std::shared_ptr<void>> keeps_;
     ConsoleHeapSpans change_shader_, change_title_;  // pending rescan_filtered() spans
     std::vector<Buffer> retired_;                    // removed heaps' metadata

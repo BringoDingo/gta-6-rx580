@@ -5515,6 +5515,7 @@ struct DeviceState {
         VkDeviceSize guard = 0;       // null bytes after the GPU copy (heap_guard_bytes/heap_guard_for), its allocation
         bool resource_heap = false;   // a CBV/SRV/UAV heap; a sampler heap's S#s are copied as written
         bool imported = false;
+        bool on_card = false;  // LEONIDA_CONSOLE_HEAP_CARD: the copy is `buffer` in card memory; `copy` is null
         std::uint8_t* copy = nullptr;  // writable GPU mirror of the console heap
         // Keep large scratch allocations out of the low addresses the title can use for its heap.
         std::unique_ptr<std::uint8_t, FreeConsoleScratch> scratch;
@@ -6154,6 +6155,69 @@ struct DeviceState {
         return true;
     }
 
+    // LEONIDA_CONSOLE_HEAP_CARD: `heap`'s copy and `guard` null bytes in card memory the CPU does not map, at a
+    // shader VA a 32-bit descriptor-table pointer reaches; its [input | previous] in host memory. False: nothing kept.
+    bool place_console_heap_on_card(ConsoleHeap& heap, VkDeviceSize guard) {
+        auto& vk = context->vk;
+        const VkDeviceSize span = heap.bytes + guard;
+        VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        create.size = span;
+        create.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        share(create);
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory card_memory = VK_NULL_HANDLE;
+        const auto refuse = [&](const char* why) {
+            if (buffer) vk.vkDestroyBuffer(info.device, buffer, nullptr);
+            if (card_memory) vk.vkFreeMemory(info.device, card_memory, nullptr);
+            std::fprintf(stderr, "[rt] d3d12: LEONIDA_CONSOLE_HEAP_CARD: console descriptor heap 0x%llx (%llu KiB and "
+                                 "%llu KiB of guard) stays off the card: %s\n",
+                         static_cast<unsigned long long>(heap.console_va),
+                         static_cast<unsigned long long>(heap.bytes >> 10), static_cast<unsigned long long>(guard >> 10),
+                         why);
+            return false;
+        };
+        if (vk.vkCreateBuffer(info.device, &create, nullptr, &buffer) != VK_SUCCESS) return refuse("no buffer");
+        VkMemoryRequirements requirements{};
+        vk.vkGetBufferMemoryRequirements(info.device, buffer, &requirements);
+        // Card memory the CPU does not see: the types without HOST_VISIBLE (the 256 MiB BAR heap is left alone).
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+                requirements.memoryTypeBits &= ~(1u << i);
+        VkMemoryPropertyFlags chosen = 0;
+        std::uint32_t type = 0;
+        {
+            leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::windows);
+            card_memory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &chosen, true, &type);
+        }
+        if (!card_memory) return refuse("no card memory");
+        if (vk.vkBindBufferMemory(info.device, buffer, card_memory, 0) != VK_SUCCESS) return refuse("bind failed");
+        VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bda.buffer = buffer;
+        const VkDeviceAddress address = vk.vkGetBufferDeviceAddress(info.device, &bda);
+        const std::uint64_t shader_va = address - arena.address;  // mod 2^64, as for an import
+        if (!address || span > (std::uint64_t(1) << 32) || shader_va > (std::uint64_t(1) << 32) - span)
+            return refuse("its address lies beyond what 32-bit descriptor-table pointers reach");
+        heap.scratch.reset(static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, std::size_t(heap.bytes) * 2, MEM_TOP_DOWN | MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)));
+        if (!heap.scratch) return refuse("no host memory for its input");
+        heap.input = heap.scratch.get();
+        heap.previous = heap.scratch.get() + heap.bytes;
+        heap.buffer = buffer;
+        heap.memory = card_memory;
+        heap.shader_va = shader_va;
+        heap.guard = guard;
+        heap.copy = nullptr;
+        heap.imported = false;
+        heap.on_card = true;
+        std::fprintf(stderr, "[rt] d3d12: LEONIDA_CONSOLE_HEAP_CARD: console descriptor heap 0x%llx's copy and %llu MiB "
+                             "guard in card memory (memory type %u, flags 0x%x) at heap_base + 0x%llx\n",
+                     static_cast<unsigned long long>(heap.console_va), static_cast<unsigned long long>(guard >> 20),
+                     unsigned(type), unsigned(chosen), static_cast<unsigned long long>(shader_va));
+        return true;
+    }
+
     // Gives the console heap at `console_va` a GPU view: `shader_va` is where shaders read it. False when there is
     // none (the heap then stays where only the CPU sees it, as without this).
     bool add_console_heap(std::uint64_t console_va, VkDeviceSize bytes, std::uint64_t& shader_va, bool resource_heap) {
@@ -6176,8 +6240,11 @@ struct DeviceState {
         // fetch and the pass's writes stay on the card. The CPU never writes the copy then (the pass does); [input |
         // previous] stay in host memory. No room in the arena: the import, as without the switch.
         bool in_arena = false;
-        if (resource_heap && geometry.cap() && heap_gpu && console_heap_gpu_enabled() && console_heap_arena_enabled() &&
-            bytes <= SIZE_MAX / 2) {
+        if (resource_heap && geometry.cap() && heap_gpu && console_heap_gpu_enabled() && console_heap_card_enabled() &&
+            bytes <= SIZE_MAX / 2)
+            in_arena = place_console_heap_on_card(*heap, guard);
+        if (!in_arena && resource_heap && geometry.cap() && heap_gpu && console_heap_gpu_enabled() &&
+            console_heap_arena_enabled() && bytes <= SIZE_MAX / 2) {
             VkDeviceSize offset = 0;
             const VkDeviceSize size = bytes + guard;
             if (arena_allocate(size, 65536, offset, arena_descriptor_heap)) {
@@ -6221,7 +6288,7 @@ struct DeviceState {
             import_console_heap(*heap, console_va);
         }
         if (!heap->imported) {
-            if (!heap->copy) {
+            if (!heap->copy && !heap->on_card) {
                 VkDeviceSize offset = 0;
                 // At the console VA itself when the arena reaches that far, else anywhere: with the guard first.
                 bool placed = false;
@@ -6249,7 +6316,7 @@ struct DeviceState {
                 heap->shader_va = offset;
                 heap->copy = arena.mapped + offset;
             }
-            std::memset(heap->copy, 0, std::size_t(bytes + heap->guard));
+            if (heap->copy) std::memset(heap->copy, 0, std::size_t(bytes + heap->guard));
             if (!heap->input) {
                 heap->mirror.assign(std::size_t(bytes), 0);
                 heap->made.assign(std::size_t(bytes), 0);
@@ -6272,11 +6339,25 @@ struct DeviceState {
         arena_guard_bytes.fetch_add(guarded, std::memory_order_relaxed);
         if (heap_gpu && console_heap_gpu_enabled() && heap->scratch && resource_heap && !imported)
             attach_console_heap_gpu(*heap);
+        if (heap->on_card) {
+            if (heap->gpu < 0) {
+                // Only the pass can write card memory the CPU does not map: without it the heap has no GPU view.
+                std::fprintf(stderr, "[rt] d3d12: LEONIDA_CONSOLE_HEAP_CARD: console descriptor heap 0x%llx got no "
+                                     "pass; left without a GPU copy\n",
+                             static_cast<unsigned long long>(console_va));
+                arena_guard_bytes.fetch_sub(guarded, std::memory_order_relaxed);
+                console_heap_ranges().remove(console_va);
+                context->vk.vkDestroyBuffer(info.device, heap->buffer, nullptr);
+                context->vk.vkFreeMemory(info.device, heap->memory, nullptr);
+                return false;
+            }
+            heap_gpu->queue_fill(heap->buffer, 0, bytes + heap->guard);
+        }
         {
             std::lock_guard lock(console_heap_mutex);
             if (heap->gpu >= 0) gpu_heaps[std::size_t(heap->gpu)] = heap.get();
             if (!imported) refresh_console_heap(*heap, nullptr);
-            if (heap->copy) {
+            if (heap->copy || heap->on_card) {
                 std::unique_lock ranges(console_copy_ranges_mutex);
                 console_copy_ranges.emplace_back(heap->console_va, heap->bytes);
             }
@@ -6629,6 +6710,18 @@ struct DeviceState {
         static const bool on = [] {
             char value[4] = {};
             return GetEnvironmentVariableA("LEONIDA_CONSOLE_HEAP_GPU", value, sizeof(value)) == 1 && value[0] == '1';
+        }();
+        return on;
+    }
+    // LOCAL (RX 580). LEONIDA_CONSOLE_HEAP_CARD=1 (with LEONIDA_CONSOLE_HEAP_GPU=1): a resource heap's copy and its
+    // null guard in card memory that the CPU never maps. Without Resizable BAR the arena and the scratch import are
+    // system memory, so every descriptor fetch of every shader crosses the bus; here the pass zero-fills the copy once
+    // and writes every slot. No such memory, or an address 32-bit descriptor-table pointers cannot reach: the heap
+    // takes the path it takes without the switch.
+    static bool console_heap_card_enabled() {
+        static const bool on = [] {
+            char value[4] = {};
+            return GetEnvironmentVariableA("LEONIDA_CONSOLE_HEAP_CARD", value, sizeof(value)) == 1 && value[0] == '1';
         }();
         return on;
     }
@@ -9524,6 +9617,7 @@ public:
         // Before the memory goes to the deferred queue: no submission copies into it after this.
         if (shadow_) device_.remove_shadow(shadow_);
         if (shadow_ && !in_arena_) device_.remove_copy_target(shadow_);
+        if (bar_bytes_) bar_shadow_budget().fetch_add(bar_bytes_, std::memory_order_relaxed);
         if (host_import_) {
             // VK_EXT_external_memory_host needs the caller's pages to stay valid for the imported memory's whole
             // lifetime, and a title may free them right after releasing the resource. So the memory is not left to
@@ -9803,6 +9897,28 @@ public:
     // that VA would not reach it, so the root views and V#s the layer writes for it name its device address minus
     // heap_base instead (alias_title_va, docs/d3d12_vulkan.md section 3.3 "Title-placed buffers"); V#s the title
     // writes into memory itself keep its VA. The pages stay the caller's: nothing is zeroed.
+    // LOCAL (RX 580). LEONIDA_SHADOW_BAR_MB=<n>: a title-placed buffer of at least LEONIDA_SHADOW_BAR_MIN_MB (64 by
+    // default) is not imported but shadowed, and its shadow is card memory the CPU can write (the 256 MiB window a card
+    // without Resizable BAR has), up to n MiB in all. An import is the title's pages in system memory, read over the
+    // bus by every shader; the shadow is brought up to date from those pages before every submission, as any shadow.
+    // One way only, as any shadow: a buffer the title reads GPU output from must stay an import, so only large
+    // buffers (the constants heap) are taken by default. No such memory: the shadow goes where it goes without this.
+    static std::atomic<std::int64_t>& bar_shadow_budget() {
+        static std::atomic<std::int64_t> left{[] {
+            const char* v = std::getenv("LEONIDA_SHADOW_BAR_MB");
+            return v && *v ? std::int64_t((std::min)(std::strtoull(v, nullptr, 10), 4096ull) << 20) : std::int64_t(0);
+        }()};
+        return left;
+    }
+    static bool bar_shadow_wanted(VkDeviceSize bytes) {
+        static const VkDeviceSize min_bytes = [] {
+            const char* v = std::getenv("LEONIDA_SHADOW_BAR_MIN_MB");
+            return VkDeviceSize(v && *v ? std::strtoull(v, nullptr, 10) : 64ull) << 20;
+        }();
+        return bytes && bytes >= min_bytes &&
+               std::int64_t(bytes) <= bar_shadow_budget().load(std::memory_order_relaxed);
+    }
+
     HRESULT create_host_buffer(void* address) {
         // LEONIDA_SLOT133_IMPORT=0 (diagnostic): no title-placed buffer is imported; each takes the shadow fallback,
         // so no GPU store can reach title memory through an import.
@@ -9811,6 +9927,7 @@ public:
             return v && std::strcmp(v, "0") == 0;
         }();
         if (no_import) return E_NOTIMPL;
+        if (bar_shadow_wanted(desc_.Width)) return E_NOTIMPL;  // LEONIDA_SHADOW_BAR_MB: shadowed on the card instead
         auto& vk = device_.context->vk;
         const VkDeviceSize alignment = device_.info.host_pointer_alignment;
         if (!device_.get_host_pointer_properties || !alignment) return E_NOTIMPL;
@@ -10011,12 +10128,22 @@ public:
         if (!address || !desc_.Width || desc_.Width > ~UINT64(0) - D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
             return E_INVALIDARG;
         const auto* pages = static_cast<const std::uint8_t*>(address);
+        // LEONIDA_SHADOW_BAR_MB: card memory the CPU can write, before the arena (system memory without Resizable BAR).
+        bool bar = false;
+        if (bar_shadow_wanted(desc_.Width)) {
+            const std::int64_t want = std::int64_t(desc_.Width);
+            std::int64_t left = bar_shadow_budget().load(std::memory_order_relaxed);
+            while (left >= want &&
+                   !bar_shadow_budget().compare_exchange_weak(left, left - want, std::memory_order_relaxed)) {
+            }
+            bar = left >= want;
+        }
         // The shadow is a range of the GPU address arena when it fits there (docs/d3d12_vulkan.md section 3.3).
         // The title's VA is a user-mode Windows address far above 4 GiB, past the arena, so a shader's heap_base + VA would miss
         // any buffer of the layer's; the root views and V#s the layer writes for that VA name the arena offset
         // instead (src/title_va_alias.h), a VA below 4 GiB that a root view and a V#'s 48 bits both hold. The arena
         // is host-visible, so the per-submission copy writes it in place.
-        if (device_.arena.mapped && device_.arena_allocate(desc_.Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+        if (!bar && device_.arena.mapped && device_.arena_allocate(desc_.Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
                                                            arena_offset_, DeviceState::arena_buffer)) {
             in_arena_ = true;
             shadow_ = device_.arena.mapped + arena_offset_;
@@ -10036,9 +10163,10 @@ public:
             alias_title_va(arena_offset_);
             return S_OK;
         }
-        log_once("a title-placed shadow buffer does not fit the GPU address arena (raise LEONIDA_ARENA_MB), so it "
-                 "has its own memory; size in KiB:",
-                 int(desc_.Width / 1024));
+        if (!bar)
+            log_once("a title-placed shadow buffer does not fit the GPU address arena (raise LEONIDA_ARENA_MB), so it "
+                     "has its own memory; size in KiB:",
+                     int(desc_.Width / 1024));
         const bool need_bda = device_.info.buffer_device_address || device_.arena.buffer != VK_NULL_HANDLE;
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = desc_.Width;
@@ -10055,10 +10183,29 @@ public:
         // As an upload buffer (D3D-96): the CPU writes it at every submission and the GPU reads it, so VRAM through
         // Resizable BAR where there is one, system memory otherwise.
         leonida::memory_breakdown::Owner owner(leonida::memory_breakdown::Consumer::windows);
-        memory_ = device_.allocate(requirements,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                   device_.upload_in_vram ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0, &memory_flags_,
-                                   need_bda);
+        if (bar) {
+            memory_ = device_.allocate(requirements,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                       0, &memory_flags_, need_bda);
+            if (memory_) {
+                bar_bytes_ = desc_.Width;
+                std::fprintf(stderr, "[rt] d3d12: LEONIDA_SHADOW_BAR_MB: title-placed buffer %p (%llu KiB) shadowed in "
+                                     "card memory the CPU writes (flags 0x%x); %lld KiB of the budget left\n",
+                             address, static_cast<unsigned long long>(desc_.Width >> 10), unsigned(memory_flags_),
+                             static_cast<long long>(bar_shadow_budget().load(std::memory_order_relaxed) >> 10));
+            } else {
+                bar_shadow_budget().fetch_add(std::int64_t(desc_.Width), std::memory_order_relaxed);
+                std::fprintf(stderr, "[rt] d3d12: LEONIDA_SHADOW_BAR_MB: no card memory for title-placed buffer %p "
+                                     "(%llu KiB); shadowed in system memory\n",
+                             address, static_cast<unsigned long long>(desc_.Width >> 10));
+            }
+        }
+        if (!memory_)
+            memory_ = device_.allocate(requirements,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                       device_.upload_in_vram ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0, &memory_flags_,
+                                       need_bda);
         void* shadow = nullptr;
         if (!memory_ || vk.vkBindBufferMemory(device_.info.device, buffer_, memory_, 0) != VK_SUCCESS ||
             vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &shadow) != VK_SUCCESS)
@@ -11391,6 +11538,7 @@ private:
     bool host_import_ = false;  // memory_ is the caller's pages (create_host_buffer): freed at once, not deferred
     std::uint64_t host_pin_ = 0;  // create_host_buffer: the pages' leonida::kernel_writes pin while memory_ lives
     std::uint8_t* shadow_ = nullptr;  // create_shadow_buffer: memory_ mapped, in DeviceState::shadows
+    VkDeviceSize bar_bytes_ = 0;      // LEONIDA_SHADOW_BAR_MB: the shadow's bytes in the card's CPU-visible window
     bool aliased_ = false;            // va_ is in leonida::title_va_aliases(), reached at title_alias_
     std::uint64_t title_alias_ = 0;
     bool reserved_ = false;

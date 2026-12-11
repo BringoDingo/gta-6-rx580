@@ -844,3 +844,28 @@ the cap.
   miss what they should hit. The failures are the same without the change. Irrelevant while ray tracing is off;
   must be fixed before it is turned on. `d3d12_vulkan_device_test` also fails one allocation-size check (tiled 4x
   MSAA against the host), likewise without the change.
+
+## 2026-12-11: the per-call gap against VIctory, and shader data moved to card memory (bis89, bis90)
+
+- Comparison with VIctory (the D3D12 port on the same RX 580): about 8 frames a second in play against 0.8 to 1.0
+  here, 98 ms of GPU time a frame against 810 to 1060. Per draw call, the skinned character pass costs 0.53 ms here
+  and 0.013 ms there; deferred, terrain and shadow passes 4 to 13 times. This runtime also issues 2 to 5 times the
+  calls, but the views differ (VIctory's run was played, this one stands still), so that part is not settled. The
+  depth pyramid and GPU culling programs run in both.
+- The waiting around each call is not the cost: the cheapest mesh pass goes through the same barrier, expansion,
+  barrier and draw for 0.012 ms a call, so at least 97 % of the skinned pass's 0.53 ms is shader time. Batching
+  calls would win at most about 37 ms a frame.
+- 01891 (fog) has stayed at one of two levels for a whole run since bis59 (bis88 about 38 ms, bis89 about 170 ms a
+  frame). VIctory never shows the costly level: at most 36 ms a frame over two runs.
+- Where the data every shader reads lives, without Resizable BAR: the console descriptor heap copy (38 MiB plus a
+  64 MiB null guard), the arena (about 1.1 GiB of default-heap buffers), the constants heap (a 174 MiB title
+  import) and the geometry copies (about 1.3 GiB) are all system memory, read over the bus. Only the bindless
+  table and the mesh scratch were in card memory.
+- New `LEONIDA_CONSOLE_HEAP_CARD=1` (with `LEONIDA_CONSOLE_HEAP_GPU=1`): the descriptor heap copy in card memory.
+  bis90 against bis89: every pass compared costs 22 to 26 % less per call (skinned 0.53 to 0.40 ms), GPU time
+  1058 to 881 ms a frame, 0.78 to 0.89 frames a second, with 01891 at its costly level in both. Memory placement
+  matters, but this one buffer is not the whole gap. bis90 also ran the GPU heap pass, which by itself (run gpu6)
+  changed nothing.
+- New `LEONIDA_SHADOW_BAR_MB=<n>`: title buffers of 64 MiB or more shadowed in the card's 256 MiB CPU-visible
+  window instead of read in place; by default that is the constants heap. Next run: bis91.
+- `LEONIDA_GPU_PROFILE_TOP=<n>` lists more than 30 pipelines a report (bis89 used 400).
