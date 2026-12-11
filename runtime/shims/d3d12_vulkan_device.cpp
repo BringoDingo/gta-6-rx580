@@ -18019,7 +18019,12 @@ public:
                              static_cast<unsigned long long>(stats.mapped_fills));
                 stats.mapped_checks = stats.mapped_changed = stats.mapped_fills = 0;
             }
-            if (leonida::fsdraw::enabled()) log_title_census("refresh");
+            if (leonida::fsdraw::enabled()) {
+                log_title_census("refresh");
+            } else if (stale_log_count() && leonida::diagnostic_ms() >= stale_log_next_ms_) {
+                stale_log_next_ms_ = leonida::diagnostic_ms() + 10000;   // every 10 s without the census
+                log_stale_textures();
+            }
         }
         inside.reset();
         lock.unlock();
@@ -18054,6 +18059,10 @@ private:
         std::chrono::steady_clock::time_point last_log{};
     };
     TitleTextureStats title_stats_;                                 // under title_texture_mutex
+    // LEONIDA_TEXTURE_STALE_LOG: when log_title_census first saw each stale texture stale (diagnostic_ms), by address;
+    // an entry goes when its texture is no longer stale or is retired. Under title_texture_mutex.
+    std::map<std::uint64_t, std::uint64_t> stale_seen_ms_;
+    std::uint64_t stale_log_next_ms_ = 0;
     bool title_pass_ = false;                                      // in refresh_title_textures, likewise
     std::atomic<std::int64_t> title_refreshed_{0};                 // steady_clock ticks of the last pass
     std::atomic<std::uint64_t> refreshed_present_{~std::uint64_t(0)};  // LEONIDA_REFRESH_PER_FRAME: present of the last full refresh
@@ -18812,6 +18821,71 @@ private:
         return refuse_title_view("SRV refused for the texture", d, address);
     }
 
+    // LEONIDA_TEXTURE_STALE_LOG=<n> (diagnostic; 0 or unset: off): which title textures are stale, i.e. changed bytes
+    // were seen but not uploaded again (budget, or memory not readable then), so the image still shows older contents.
+    // One census line by format and size, and the n textures stale longest, each with its address (the one slot-70 views
+    // and LEONIDA_TEXTURE_PROBE name it by), shape, kind and fill state. From log_title_census, or every 10 s of refresh
+    // passes when that census is off; under title_texture_mutex.
+    static unsigned stale_log_count() {
+        static const unsigned n = [] {
+            const char* v = std::getenv("LEONIDA_TEXTURE_STALE_LOG");
+            return v ? unsigned(std::strtoul(v, nullptr, 10)) : 0u;
+        }();
+        return n;
+    }
+
+    void log_stale_textures() {
+        const unsigned want = stale_log_count();
+        if (!want) return;
+        const std::uint64_t now = leonida::diagnostic_ms();
+        struct Row { std::uint64_t since, address; const TitleTexture* t; };
+        std::vector<Row> rows;
+        std::map<std::tuple<int, std::uint64_t, unsigned>, std::pair<std::size_t, std::size_t>> by_shape;  // count, waiting
+        for (const auto& [address, t] : state_.title_textures) {
+            if (t->gpu_written || !t->layout_known || !t->resource || !t->stale) continue;
+            const auto seen = stale_seen_ms_.try_emplace(address, now).first->second;
+            rows.push_back({seen, address, t.get()});
+            const D3D12_RESOURCE_DESC& rd = t->resource->desc();
+            auto& shape = by_shape[{int(rd.Format), rd.Width, rd.Height}];
+            ++shape.first;
+            shape.second += t->memory.pending();
+        }
+        for (auto it = stale_seen_ms_.begin(); it != stale_seen_ms_.end();) {   // no longer stale, or retired
+            const auto t = state_.title_textures.find(it->first);
+            if (t == state_.title_textures.end() || !t->second->stale) it = stale_seen_ms_.erase(it); else ++it;
+        }
+        std::vector<std::pair<std::size_t, std::string>> shapes;
+        for (const auto& [key, n] : by_shape) {
+            char text[80];
+            std::snprintf(text, sizeof(text), "fmt %d %llux%u: %zu (%zu waiting)", std::get<0>(key),
+                          static_cast<unsigned long long>(std::get<1>(key)), std::get<2>(key), n.first, n.second);
+            shapes.emplace_back(n.first, text);
+        }
+        std::sort(shapes.begin(), shapes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string census;
+        for (std::size_t i = 0; i < shapes.size() && i < 16; ++i) census += (i ? "; " : "") + shapes[i].second;
+        std::fprintf(stderr, "[rt] stale textures t=%.1f s: %zu stale in %zu shapes, most: %s\n", double(now) / 1000.0,
+                     rows.size(), shapes.size(), census.c_str());
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+            return a.since != b.since ? a.since < b.since : a.address < b.address;
+        });
+        for (std::size_t i = 0; i < rows.size() && i < want; ++i) {
+            const TitleTexture& t = *rows[i].t;
+            const D3D12_RESOURCE_DESC& rd = t.resource->desc();
+            std::fprintf(stderr,
+                         "[rt] stale texture 0x%llx: %llux%ux%u fmt %d mips %u, %s%s, layout %s mode %u, seen stale for %.1f s, "
+                         "%s, %llu fills, filled from mip %u, readable from %u, viewed from %u, %u T#s\n",
+                         static_cast<unsigned long long>(rows[i].address), static_cast<unsigned long long>(rd.Width),
+                         rd.Height, unsigned(rd.DepthOrArraySize), int(rd.Format), unsigned(rd.MipLevels),
+                         t.owned ? "slot 70" : "slot 133", t.mapped ? ", mapped" : "",
+                         t.layout_guessed ? "guessed" : t.layout_from_xg ? "XG" : "viewed", t.layout.mode,
+                         double(now - rows[i].since) / 1000.0,
+                         t.memory.pending() ? "waits for readable memory" : "memory readable",
+                         static_cast<unsigned long long>(t.fills), t.filled_from, t.readable_from, t.view_mip,
+                         t.resource->shader_views());
+        }
+    }
+
     // One line of what slot 70 was asked for, and one of what the refresh did since the last line (NOTES: step 4).
     void log_title_census(const char* when) {
         TitleTextureStats& s = title_stats_;
@@ -18937,6 +19011,7 @@ private:
                          static_cast<unsigned long long>(s.probes[1]), double(s.probe_ns[1]) * 1e-6,
                          static_cast<unsigned long long>(s.rechecks[1]),
                          static_cast<unsigned long long>(s.readable_now[1]));
+            log_stale_textures();
             s.passes = s.checked = s.hashed = s.changed = s.deferred = s.filled_bytes = s.max_pass_bytes = 0;
             std::fprintf(stderr,
                          "[rt] title texture pass split: written ranges and map changes %.3f ms/pass (%.1f map ranges a "
