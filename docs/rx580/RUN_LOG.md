@@ -822,3 +822,7 @@ the cap.
   faster. `LEONIDA_FAST_PIPELINES=all` stays.
 - 192 VGPRs leaves room for one wave per SIMD on this GPU (256 per lane), so the shader cannot hide memory waits behind
   other waves. Next: the same figures for the costliest pipelines.
+- Later finding, 2026-12-10, offline: this negative result was measured before a translator fix to scalar loads
+  (loads through a bound read-only buffer instead of raw buffer pointers; not yet written). In an offline build with
+  that change the same skinned shader needs 128 VGPRs optimized (two waves) and still 174 unoptimized (one), so
+  optimized graphics may only pay off after it. Retest optimized graphics once that change is in.
