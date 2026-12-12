@@ -190,6 +190,10 @@ public:
             // LOCAL: LEONIDA_CAPTURE_AFTER=<n> starts capturing at presented frame n, so a long run's limit is not
             // spent on its menus before the world.
             if (const char* after = std::getenv("LEONIDA_CAPTURE_AFTER")) capture_after_ = std::max(0, std::atoi(after));
+            // LOCAL: LEONIDA_CAPTURE_AFTER_S=<s> also holds capturing back until <s> seconds after this presenter was
+            // made, for a run whose frame rate changes (loading screens run ten times faster than the world).
+            if (const char* after_s = std::getenv("LEONIDA_CAPTURE_AFTER_S")) capture_after_s_ = std::max(0, std::atoi(after_s));
+            capture_t0_ = std::chrono::steady_clock::now();
             // LOCAL: LEONIDA_CAPTURE_RING=1 never stops at the limit: captures overwrite ring_000..ring_<limit-1>, so the
             // last frames of a run are on disk however long it ran (index.txt names the real frame).
             if (const char* ring = std::getenv("LEONIDA_CAPTURE_RING")) capture_ring_ = *ring && *ring != '0';
@@ -565,6 +569,8 @@ private:
         // draining the previous disk sample and any acquire/recreate retry; an unshown attempt consumes no slot.
         const bool disk_sample = capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
                                  presented_ >= std::uint64_t(capture_after_) &&
+                                 (capture_after_s_ == 0 ||
+                                  std::chrono::steady_clock::now() - capture_t0_ >= std::chrono::seconds(capture_after_s_)) &&
                                  presented_ % std::uint64_t(capture_every_) == 0;
         const bool inspect = splash_owner_ && capture_ptr_;
         // Merely allocating a temporary splash buffer does not require a copy. In particular, a minimized
@@ -1958,6 +1964,8 @@ private:
     int capture_every_ = 30;  // presented frames between files
     int capture_limit_ = 24;  // files at most
     int capture_after_ = 0;   // the first presented frame that may be captured
+    int capture_after_s_ = 0;  // LOCAL: seconds after the presenter's creation before any capture (0: none)
+    std::chrono::steady_clock::time_point capture_t0_{};
     bool capture_ring_ = false;  // LEONIDA_CAPTURE_RING: overwrite capture_limit_ files in turn
     bool capture_repeat_ = false;  // LEONIDA_CAPTURE_REPEAT
     struct CaptureHistory {

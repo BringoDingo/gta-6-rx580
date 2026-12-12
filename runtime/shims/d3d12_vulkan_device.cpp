@@ -1252,8 +1252,20 @@ public:
         double walk_ms = 0, copy_ms = 0;
     };
     const Pieces& pieces() const { return pieces_; }
+    // LEONIDA_WRITE_VIEW_LOG: the 256-byte pieces the last refresh() really copied (the bytes that differed from those
+    // copied before), not the jobs they were found in. Cleared by the caller; capped.
+    void log_changed(bool on) { log_changed_ = on; }
+    template <class F>
+    void take_changed(F&& f) {
+        std::lock_guard lock(changed_mutex_);
+        for (const auto& [a, n] : changed_) f(a, n);
+        changed_.clear();
+    }
 
 private:
+    bool log_changed_ = false;
+    std::mutex changed_mutex_;
+    std::vector<std::pair<std::uintptr_t, std::size_t>> changed_;
     // How a committed, readable page is watched: by the kernel (clean, written or, pinned or aliased, open) or by
     // a guard.
     enum class Watch { clean, written, open, guard };
@@ -1619,6 +1631,10 @@ private:
                         std::memcpy(t.shadow + (from - t.begin), source + (from - a), to - from);
                         copied += to - from;
                     });
+                    if (log_changed_) {
+                        std::lock_guard lock(changed_mutex_);
+                        if (changed_.size() < (1u << 20)) changed_.push_back({a, std::size_t(b - a)});
+                    }
                 });
             at += n;
         }
@@ -3546,6 +3562,11 @@ struct DeviceState {
     std::mutex wv_mutex;
     std::map<std::uintptr_t, std::uintptr_t> wv_ranges;  // begin -> end, disjoint
     std::uint64_t wv_views = 0, wv_new_ranges = 0, wv_outside_shadows = 0;
+    // LEONIDA_WRITE_VIEW_LOG: pieces this refresh copied from the title that overlap a range bound by a submission whose
+    // ticket has not completed (its copy back has not run): the race where the whole piece overwrites fresh GPU bytes.
+    std::uint64_t wv_race_pieces = 0, wv_race_bytes = 0, wv_race_total_pieces = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> wv_pending_snapshot;  // merged, by start
+    std::uint64_t wv_changed_all = 0, wv_changed_hit = 0;  // bytes whose title content really changed, and on write-view ranges
     std::uint64_t wv_copy_hit = 0, wv_copy_all = 0;  // bytes the refreshes copied, and of them on write-view ranges
     std::array<std::uint64_t, unsigned(ShadowPages::Copy::count)> wv_hit_by_cause{};
     void note_write_view(std::uint64_t va, std::uint64_t bytes, const char* what) {
@@ -3711,8 +3732,44 @@ struct DeviceState {
         std::vector<TracePiece> trace_pieces;
         std::size_t trace_written_pieces = 0;
         const bool wv_on = write_view_log() && !wv_ranges.empty();
+        if (write_view_log()) {
+            // Ranges of submissions still on the GPU (write_back_titles above left only the unfinished batches).
+            wv_pending_snapshot.clear();
+            {
+                std::lock_guard lock(title_write_back_mutex);
+                for (const auto& batch : title_write_back_pending)
+                    for (const auto& r : batch.second) wv_pending_snapshot.push_back(r);
+            }
+            std::sort(wv_pending_snapshot.begin(), wv_pending_snapshot.end());
+            std::size_t out = 0;  // merge to disjoint ranges so a piece is looked up by binary search
+            for (const auto& r : wv_pending_snapshot) {
+                if (out && r.first <= wv_pending_snapshot[out - 1].second)
+                    wv_pending_snapshot[out - 1].second = std::max(wv_pending_snapshot[out - 1].second, r.second);
+                else
+                    wv_pending_snapshot[out++] = r;
+            }
+            wv_pending_snapshot.resize(out);
+        }
         for (const ShadowPagesPtr& s : shadows) {
+            if (write_view_log()) s->log_changed(true);
             copied += s->refresh(copy_aliased);
+            if (write_view_log())
+                s->take_changed([&](std::uintptr_t address, std::size_t bytes) {
+                    ++wv_race_total_pieces;
+                    auto it = std::upper_bound(wv_pending_snapshot.begin(), wv_pending_snapshot.end(),
+                                               std::make_pair(std::uint64_t(address), ~std::uint64_t(0)));
+                    if (it != wv_pending_snapshot.begin() && std::prev(it)->second > address) --it;
+                    bool hit = false;
+                    for (; it != wv_pending_snapshot.end() && it->first < address + bytes; ++it) {
+                        if (it->second <= address) continue;
+                        hit = true;
+                        wv_race_bytes += std::min<std::uint64_t>(it->second, address + bytes) - std::max<std::uint64_t>(it->first, address);
+                    }
+                    if (hit) ++wv_race_pieces;
+                    if (!wv_on) return;
+                    wv_changed_all += bytes;
+                    wv_changed_hit += write_view_overlap(address, bytes);
+                });
             if (wv_on)
                 s->for_each_job([&](std::uintptr_t address, std::size_t bytes, ShadowPages::Copy why) {
                     wv_copy_all += bytes;
@@ -3812,7 +3869,8 @@ struct DeviceState {
                          "[rt] d3d12: write views: %llu made, %llu disjoint ranges (%llu KiB), %llu ranges outside every shadowed "
                          "copy; this period the refreshes copied %.1f KiB a submission, of it %.1f KiB on write-view "
                          "ranges (guarded %.1f, unguarded %.1f, aliased %.1f, pinned %.1f, read-only %.1f, copy-on-write "
-                         "%.1f, write-watched %.1f)\n",
+                         "%.1f, write-watched %.1f); bytes really changed and so copied: %.2f KiB a submission, of it %.2f KiB "
+                         "on write-view ranges (only these overwrite what a shader stored)\n",
                          static_cast<unsigned long long>(views), static_cast<unsigned long long>(ranges),
                          static_cast<unsigned long long>(bytes / 1024),
                          static_cast<unsigned long long>(wv_outside_shadows), double(wv_copy_all) / 1024.0 / count,
@@ -3823,7 +3881,15 @@ struct DeviceState {
                          double(wv_hit_by_cause[unsigned(ShadowPages::Copy::pinned)]) / 1024.0 / count,
                          double(wv_hit_by_cause[unsigned(ShadowPages::Copy::read_only)]) / 1024.0 / count,
                          double(wv_hit_by_cause[unsigned(ShadowPages::Copy::copy_on_write)]) / 1024.0 / count,
-                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::write_watched)]) / 1024.0 / count);
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::write_watched)]) / 1024.0 / count,
+                         double(wv_changed_all) / 1024.0 / count, double(wv_changed_hit) / 1024.0 / count);
+            std::fprintf(stderr,
+                         "[rt] d3d12: write-back race check: %llu of %llu changed pieces a period (%.1f a submission) overlapped a range "
+                         "of a submission still running, %.2f KiB a submission (upper bound: bound ranges include read-only use)\n",
+                         static_cast<unsigned long long>(wv_race_pieces), static_cast<unsigned long long>(wv_race_total_pieces),
+                         double(wv_race_pieces) / count, double(wv_race_bytes) / 1024.0 / count);
+            wv_race_pieces = wv_race_bytes = wv_race_total_pieces = 0;
+            wv_changed_all = wv_changed_hit = 0;
             wv_copy_all = wv_copy_hit = 0;
             wv_hit_by_cause = {};
         }
