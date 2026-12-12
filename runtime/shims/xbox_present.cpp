@@ -120,6 +120,25 @@ HRESULT XboxPresentation::GetFrameStatisticsX(std::uint64_t token, UINT type_mas
     return from_pacer(pacer_.get_frame_statistics(token, type_mask, count, out));
 }
 
+namespace {
+// LEONIDA_PRESENT_TRACE: the title's resource a present names, numbered in the order the presents first name them (its
+// swapchain buffers), next to the backing the present resolves it to.
+void trace_source(ID3D12Resource* resource, const D3D12_RESOURCE_DESC& desc) {
+    if (!leonida::present_trace::enabled()) return;
+    static std::vector<const ID3D12Resource*> seen;
+    std::size_t index = 0;
+    while (index < seen.size() && seen[index] != resource) ++index;
+    if (index != seen.size()) return;  // only the first present naming a resource is logged
+    seen.push_back(resource);
+    std::fprintf(stderr,
+                 "[rt] present-trace: PresentX names title resource %p (buffer #%zu of %zu named so far), backing id 0x%llx, "
+                 "%llux%u fmt %d flags 0x%x\n",
+                 static_cast<const void*>(resource), index, seen.size(),
+                 static_cast<unsigned long long>(resource_id(resource)), static_cast<unsigned long long>(desc.Width),
+                 desc.Height, int(desc.Format), unsigned(desc.Flags));
+}
+}  // namespace
+
 HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParameters* planes,
                                    const XboxPresentParameters* params) {
     // One trace line per present, whatever path the call takes out of present_x: the queue proxy's PresentX slot is
@@ -138,6 +157,9 @@ static HRESULT present_diag(int line, HRESULT hr) {
 HRESULT XboxPresentation::present_x(UINT plane_count, const XboxPresentPlaneParameters* planes,
                                     const XboxPresentParameters* params) {
     std::lock_guard serialise(present_mutex_);
+    if (leonida::present_trace::enabled())
+        leonida::present_trace::rec(2, static_cast<std::uint64_t>(presents_) + 1, planes && plane_count ? planes[0].Token : 0,
+                                    plane_count, 0);
     if (leonida::local_diagnostics()) {
         static std::atomic<int> dumped{0};
         if (dumped.fetch_add(1) < 6) {
@@ -275,6 +297,7 @@ HRESULT XboxPresentation::present_x(UINT plane_count, const XboxPresentPlanePara
             const XboxViewRect* place = placement(p);
             leonida::PresentPlane& out = composed.plane[i];
             out.source = resource_id(source);
+            if (i == 0) trace_source(source, source_desc);
             if (source_rect) {
                 out.source_rect = {source_rect->left, source_rect->top, source_rect->right, source_rect->bottom};
                 out.has_source_rect = true;
@@ -306,6 +329,7 @@ HRESULT XboxPresentation::present_x(UINT plane_count, const XboxPresentPlanePara
     const XboxPresentPlaneParameters& plane = planes[0];
     ID3D12Resource* resource = plane.ppResources[0];
     const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    trace_source(resource, desc);
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return present_diag(262, E_INVALIDARG);
     D3D12_HEAP_PROPERTIES heap{};
     D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;

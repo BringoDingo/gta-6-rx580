@@ -23,6 +23,7 @@
 // 78 SetFrameIntervalX, 79 ScheduleFrameEventX and 80 WaitFrameEventX. The slots can be moved with LEONIDA_XS_*_SLOT
 // for a trace that disagrees. The frame-event calls answer from a per-device token counter: there is no vblank source
 // behind the device before a presenter exists, so WaitFrameEventX returns at once with a fresh non-zero token.
+#include "../src/present_trace.h"
 #include "../src/title_va_alias.h"
 #include "d3d12_xs_device.h"
 #include "xmem.h"
@@ -4337,8 +4338,8 @@ HRESULT proxy_schedule_frame_event_x(DeviceProxy* self, std::uint64_t event, std
 
 // Xbox device slot 80 (public HLE): WaitFrameEventX(event, timeout_ms, pEvent, flags, &token). When a presenter is
 // attached, forwards directly to it; otherwise returns at once with a fresh non-zero token so boot tests cannot stall.
-HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::uint64_t timeout_ms,
-                                 std::uint64_t flags, std::uint64_t token_word) {
+HRESULT proxy_wait_frame_event_x_impl(DeviceProxy* self, std::uint64_t event, std::uint64_t timeout_ms,
+                                      std::uint64_t flags, std::uint64_t token_word) {
     auto* token = reinterpret_cast<std::uint64_t*>(token_word);
     HRESULT hr = S_OK;
     if (call_presentation(self, [&](const PresentationHandler& p) {
@@ -4356,6 +4357,18 @@ HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::ui
 #endif
     *token = self->frame_tokens->issue();
     return S_OK;
+}
+
+// LEONIDA_PRESENT_TRACE: the call recorded in the trace ring (when it asked, when it returned, the token it got).
+HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::uint64_t timeout_ms, std::uint64_t flags,
+                                 std::uint64_t token_word) {
+    if (!leonida::present_trace::enabled()) return proxy_wait_frame_event_x_impl(self, event, timeout_ms, flags, token_word);
+    const double asked = leonida::present_trace::now_ms();
+    const HRESULT hr = proxy_wait_frame_event_x_impl(self, event, timeout_ms, flags, token_word);
+    const auto* token = reinterpret_cast<const std::uint64_t*>(token_word);
+    leonida::present_trace::rec(1, event, token ? *token : 0, static_cast<std::uint64_t>(asked * 1000.0),
+                                static_cast<std::uint64_t>(static_cast<std::uint32_t>(hr)));
+    return hr;
 }
 
 // Xbox device slot 73 (public HLE): CreateCommandListX(desc, allocator, initial_state, riid, out). The console call is

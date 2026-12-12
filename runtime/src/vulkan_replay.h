@@ -34,6 +34,7 @@
 // A list that needs a missing function fails with ReplayResult::unsupported before anything is written.
 
 #include "command_list.h"
+#include "present_trace.h"
 #include "indirect_draw_stats.h"
 #include "deferred_image_binding.h"
 #include "vulkan_device_fault.h"
@@ -3062,6 +3063,9 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         auto& a = p.colors[slot];
         a.binding = *binding;
         a.id = target.resource;
+        if (present_trace::enabled())
+            present_trace::note_draw(std::uint64_t(target.resource), reinterpret_cast<std::uint64_t>(binding->image),
+                                     binding->width, binding->height, int(binding->format));
         if (!a.binding.image || a.binding.aspects != VK_IMAGE_ASPECT_COLOR_BIT) return ReplayResult::invalid_clear;
         // D3D12 requires the PSO's SampleDesc on every bound target (a mismatch is undefined); Vulkan's dynamic
         // rendering requires the counts to agree, so the list fails here instead of in the driver.

@@ -893,3 +893,29 @@ Samples of the title thread in the first scene showed the heap step as the large
 - Cross-check (`LEONIDA_HEAP_CROSSCHECK`, every 16th submission, the old per-slot compare run first): 1,945 runs in bis109, 11,928 slots seen, 0 missed, 12 written back in between.
 - Also tried: a cache for the per-view readability check (`LEONIDA_ACCESSIBLE_CACHE=1`, off by default): 99% hits, no speed gain, and the one run with it ended on a game breakpoint at a site not seen before; not shown to be the cause.
 - The game world is still limited by the GPU, not by this.
+
+## 2026-12-11: the repeated picture, and what is left (bis110 to bis117)
+
+A whole 1904x1041 frame sometimes equals one 2 to 3 captures back and not the one before it (about 10% of frames in a
+stretch on a loading screen with animated stars, bis112 and bis113; the owner sees it as a fast back-and-forth jitter
+in the 3D scene after the intro). It is present with the title's own upscaler on and off and since before the fast
+heap compare, so those are not the cause. **Not found; parked by the owner.**
+
+- Local diagnostics now in the tree, all off by default: `LEONIDA_CAPTURE_REPEAT` (detector), `LEONIDA_PRESENT_TRACE`
+  (in-memory ring dumped at a repeat), `LEONIDA_WRITE_VIEW_LOG` (see the runtime README).
+- Not the present path: the copy has an ALL_COMMANDS to TRANSFER barrier on the same queue, waits the acquire
+  semaphore at the transfer stage and signals one semaphore per swapchain image. The capture reads the swapchain image
+  after the copy, so a captured repeat is a repeat of what was put into the swapchain.
+- Not the frame-event signals in the stretches traced: the title calls the frame event twice a frame (the token goes up
+  by 2 a present), the calls return at once, and the presents were 24 to 33 ms apart around a repeat.
+- Not a label wait: 2,850 waits, 2,849 met at submission, none held.
+- Synchronization validation (the Khronos layer, `LEONIDA_VK_VALIDATION=1`, 600 s): 10 WRITE-AFTER-PRESENT reports in
+  one burst at start-up, nothing else. Likely the start-up splash path, which writes the same swapchain image in a
+  second submission with no wait of its own; not yet changed. The layer cannot see our copies of the title's pages
+  arriving late.
+- Only 1 repeat in each traced run since bis113's 44, the one in bis117 on a flat-colour frame: the detector should
+  skip frames with no detail. Open candidates: stale per-frame data the title keeps 3 sets of, a shadow refresh that
+  lands a write one submission late, the title drawing an older state.
+- Next, GPU side: the constants heap's write views (the ledger above, then skip refreshing the pages a write view
+  covers), then the translator's register pressure (raw-pointer loads kept per lane; the per-access descriptor lookup
+  in unoptimised builds), then the fog's 180 to 300 ms swing.

@@ -30,6 +30,7 @@
 #include "fsdraw_probe.h"  // LOCAL DIAGNOSTIC
 #include "local_diagnostics.h"
 #include "present_dump.h"
+#include "present_trace.h"
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -192,6 +193,10 @@ public:
             // LOCAL: LEONIDA_CAPTURE_RING=1 never stops at the limit: captures overwrite ring_000..ring_<limit-1>, so the
             // last frames of a run are on disk however long it ran (index.txt names the real frame).
             if (const char* ring = std::getenv("LEONIDA_CAPTURE_RING")) capture_ring_ = *ring && *ring != '0';
+            // LOCAL: LEONIDA_CAPTURE_REPEAT=1 hashes every captured frame and, when a frame is bit-identical to one 2 to 7
+            // captures back but not to the one just before it (a stale image shown between newer ones), logs it and keeps
+            // that frame, the one before it and the original as repeat_<n>_*.ppm (the first 8 such events).
+            if (const char* repeat = std::getenv("LEONIDA_CAPTURE_REPEAT")) capture_repeat_ = *repeat && *repeat != '0';
             std::fprintf(stderr, "[rt] present: capture on: every %d presented frame(s), at most %d, into %s\n",
                          capture_every_, capture_limit_, capture_dir_.c_str());
             // LOCAL DIAGNOSTIC: LEONIDA_CAPTURE_SOURCE=1 also reads back the presented source texture itself.
@@ -532,7 +537,12 @@ private:
         if (const VkResult r = finish_pending_capture(); r != VK_SUCCESS) return stop(r);
 
         std::uint32_t image = 0;
+        const double trace_acquire_start = present_trace::enabled() ? present_trace::now_ms() : 0.0;
         VkResult acquired = acquire(frame.acquired, &image);
+        if (present_trace::enabled())
+            present_trace::rec(6, presented_ + 1, image,
+                               std::uint64_t(double(submit_phases::now_ns() - wait_start) / 1000.0),
+                               std::uint64_t((present_trace::now_ms() - trace_acquire_start) * 1000.0));
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
             if (!recreate_for_present(vsync, swapchain_srgb_, swapchain_hdr_req_)) return acquired;
             if (!swapchain_) {  // minimised since the last present: skipped, as above
@@ -566,6 +576,9 @@ private:
         bool rollback_source = false;
         VkImageLayout prev_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         std::array<RollbackPlane, 2> plane_rollbacks{};  // present_planes(): the same, per plane
+        std::uint64_t trace_image = 0, trace_id = 0;  // LEONIDA_PRESENT_TRACE: what this present copies
+        std::uint32_t trace_width = 0, trace_height = 0;
+        int trace_format = 0;
         if (planes) {
             std::array<ResourceBinding, 2> current{};
             bool found_all = true;
@@ -587,6 +600,11 @@ private:
                     }
                     recorded = record_planes(frame, std::uint32_t(frame_index_ % frames_.size()), current, *planes,
                                              image, copy_frame);
+                    trace_image = reinterpret_cast<std::uint64_t>(current[0].image);
+                    trace_id = std::uint64_t(planes->plane[0].source);
+                    trace_width = current[0].width;
+                    trace_height = current[0].height;
+                    trace_format = int(current[0].format);
                 }
             }
         } else if (binding) {
@@ -601,6 +619,11 @@ private:
                 if (rollback_source) prev_layout = context_.tracker_.layout(source, 0);
                 record(frame.commands, *current, source, image, source_rect, copy_frame);
                 recorded = true;
+                trace_image = reinterpret_cast<std::uint64_t>(current->image);
+                trace_id = std::uint64_t(source);
+                trace_width = current->width;
+                trace_height = current->height;
+                trace_format = int(current->format);
             }
         } else {
             record_blank(frame.commands, image, copy_frame);
@@ -616,6 +639,8 @@ private:
                                               plane_rollbacks[i].layout);
         };
         if (!recorded) return give_back(frame, VK_ERROR_UNKNOWN);  // released by another thread since presentable()
+        if (present_trace::enabled())
+            present_trace::note_present(presented_, trace_id, trace_image, trace_width, trace_height, trace_format);
         if (const VkResult reset = context_.observe_result(vkResetFences_(device, 1, &frame.done),
                                                           "vkResetFences (present)"); reset != VK_SUCCESS) {
             rollback();
@@ -655,6 +680,7 @@ private:
             if (!tracker_lock.owns_lock()) tracker_lock.lock();
         }
         VkResult submitted, result = VK_SUCCESS;
+        const double trace_submit_start = present_trace::enabled() ? present_trace::now_ms() : 0.0;
         {
             std::lock_guard lock(context_.submit_mutex());
             // One turn of the compile gate for the submit and the present after it: no pipeline create enters the
@@ -673,6 +699,9 @@ private:
             if (submitted == VK_SUCCESS)
                 result = context_.observe_result(vkQueuePresentKHR_(queue_, &present), "vkQueuePresentKHR");
         }
+        if (present_trace::enabled())
+            present_trace::rec(7, presented_ + 1, image, std::uint64_t((present_trace::now_ms() - trace_submit_start) * 1000.0),
+                               std::uint64_t(std::int64_t(result)));
         if (show_title && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
             splash_owner_.reset();
             if (splash_capture_only_) {
@@ -706,6 +735,7 @@ private:
                 captured_ = true;
                 captured_extent_ = extent_;
                 captured_format_ = format_;
+                captured_trace_image_ = trace_image;
                 if (disk_sample) pending_capture_ = frame.done;
             }
         }
@@ -1455,6 +1485,58 @@ private:
         return waited;
     }
 
+    // LEONIDA_CAPTURE_REPEAT: see the setup. History slot = capture count % 8.
+    void note_capture_repeat(std::uint64_t number, VkExtent2D extent, std::vector<std::uint8_t>& rgb) {
+        std::uint64_t hash = 1469598103934665603ull;
+        const std::size_t words = rgb.size() / 8;
+        for (std::size_t i = 0; i < words; ++i) {
+            std::uint64_t w;
+            std::memcpy(&w, rgb.data() + i * 8, 8);
+            hash = (hash ^ w) * 1099511628211ull;
+            hash ^= hash >> 29;
+        }
+        const std::uint64_t n = capture_history_count_++;
+        const auto at = [&](std::uint64_t back) -> CaptureHistory& { return capture_history_[(n - back) % capture_history_.size()]; };
+        std::uint64_t same_as = 0;
+        if (n >= 8 && hash != at(1).hash)
+            for (std::uint64_t back = 2; back <= 7 && !same_as; ++back)
+                if (at(back).hash == hash && at(back).width == extent.width && at(back).height == extent.height) same_as = back;
+        if (same_as) {
+            ++capture_repeat_frames_;
+            if (capture_repeat_events_ < 8) {
+                const std::uint64_t event = capture_repeat_events_++;
+                const auto save = [&](const char* tag, std::uint64_t frame, const std::vector<std::uint8_t>& pixels) {
+                    char name[96];
+                    std::snprintf(name, sizeof name, "repeat_%02llu_%s_frame%llu.ppm", static_cast<unsigned long long>(event), tag,
+                                  static_cast<unsigned long long>(frame));
+                    std::string path = capture_dir_;
+                    if (path.back() != '/' && path.back() != '\\') path += '/';
+                    std::ofstream file(path + name, std::ios::binary | std::ios::trunc);
+                    if (!file) return;
+                    file << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
+                    file.write(reinterpret_cast<const char*>(pixels.data()), std::streamsize(pixels.size()));
+                };
+                save("shown", number, rgb);
+                save("before", at(1).frame, at(1).rgb);
+                save("original", at(same_as).frame, at(same_as).rgb);
+            }
+            if (capture_repeat_frames_ <= 60 || capture_repeat_frames_ % 100 == 0)
+                std::fprintf(stderr, "[rt] present: repeat: frame %llu (image 0x%llx) is the same picture as frame %llu (image 0x%llx, %llu captures back; the one before it was image 0x%llx), not as the one before it; %llu such frames so far\n",
+                             static_cast<unsigned long long>(number), static_cast<unsigned long long>(captured_trace_image_),
+                             static_cast<unsigned long long>(at(same_as).frame), static_cast<unsigned long long>(at(same_as).image),
+                             static_cast<unsigned long long>(same_as), static_cast<unsigned long long>(at(1).image),
+                             static_cast<unsigned long long>(capture_repeat_frames_));
+            present_trace::dump("repeat frame", 2500.0);
+        }
+        CaptureHistory& slot = capture_history_[n % capture_history_.size()];
+        slot.frame = number;
+        slot.hash = hash;
+        slot.image = captured_trace_image_;
+        slot.width = extent.width;
+        slot.height = extent.height;
+        slot.rgb = rgb;
+    }
+
     void write_capture() {
         const VkExtent2D extent = captured_extent_;
         const VkFormat format = captured_format_;
@@ -1512,6 +1594,7 @@ private:
         }
         default: return;  // not a format the capture can be written from (recreate() refused the others)
         }
+        if (capture_repeat_) note_capture_repeat(number, extent, rgb);
         char name[64];
         if (capture_ring_)
             std::snprintf(name, sizeof name, "ring_%03llu.ppm",
@@ -1868,6 +1951,7 @@ private:
     bool captured_ = false;
     VkExtent2D captured_extent_{};
     VkFormat captured_format_ = VK_FORMAT_UNDEFINED;
+    std::uint64_t captured_trace_image_ = 0;  // LEONIDA_PRESENT_TRACE: the image that capture copied
     // LEONIDA_CAPTURE: write the copies the staging buffer makes to <capture_dir_> (see finish_pending_capture()).
     bool capture_to_disk_ = false;
     std::string capture_dir_;
@@ -1875,6 +1959,14 @@ private:
     int capture_limit_ = 24;  // files at most
     int capture_after_ = 0;   // the first presented frame that may be captured
     bool capture_ring_ = false;  // LEONIDA_CAPTURE_RING: overwrite capture_limit_ files in turn
+    bool capture_repeat_ = false;  // LEONIDA_CAPTURE_REPEAT
+    struct CaptureHistory {
+        std::uint64_t frame = 0, hash = 0, image = 0;
+        std::vector<std::uint8_t> rgb;
+        std::uint32_t width = 0, height = 0;
+    };
+    std::array<CaptureHistory, 8> capture_history_{};
+    std::uint64_t capture_history_count_ = 0, capture_repeat_events_ = 0, capture_repeat_frames_ = 0;
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
 

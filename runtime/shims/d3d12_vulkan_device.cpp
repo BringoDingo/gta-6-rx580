@@ -79,6 +79,7 @@
 #include "../src/console_heap_answer_cache.h"
 #include "../src/console_heap_slot_records.h"
 #include "../src/title_window_plan.h"
+#include "../src/present_trace.h"
 #include "../src/vulkan_present.h"
 #include "../src/vulkan_device_filter.h"
 #include "../src/host_image_copy_policy.h"
@@ -697,6 +698,12 @@ public:
     }
 
     // The ranges the last refresh() zeroed in the copies (pages no longer committed or readable), likewise.
+    // The last refresh()'s copies as (the title's address, bytes, why), for the page trace.
+    template <class F>
+    void for_each_job(F&& f) const {
+        for (const Job& job : jobs_) f(begin_ + job.offset, job.bytes, job.why);
+    }
+
     template <class F>
     void for_each_zeroed(F&& f) const {
         for (const Job& job : zeroed_) f(job.offset, job.bytes);
@@ -1531,6 +1538,7 @@ private:
         std::size_t offset, bytes;  // from begin_
         bool streaming;
         bool aliased;  // copied because xmem maps the pages elsewhere too (Copy::aliased)
+        Copy why = Copy::guarded;  // for the page trace: why these bytes were copied
     };
     struct Target {
         std::uintptr_t begin, end;  // the title's bytes
@@ -1562,11 +1570,11 @@ private:
         copy_bytes_[unsigned(why)] += bytes;
         const bool aliased = why == Copy::aliased;
         if (!jobs_.empty() && jobs_.back().streaming == streaming && jobs_.back().aliased == aliased &&
-            jobs_.back().offset + jobs_.back().bytes == offset) {
+            jobs_.back().why == why && jobs_.back().offset + jobs_.back().bytes == offset) {
             jobs_.back().bytes += bytes;
             return;
         }
-        jobs_.push_back({offset, bytes, streaming, aliased});
+        jobs_.push_back({offset, bytes, streaming, aliased, why});
     }
 
     // LEONIDA_SHADOW_KEEP (on; 0: every job copied whole, as before): a job's bytes reach the copies only where they
@@ -3522,6 +3530,80 @@ struct DeviceState {
     double heap_ms = 0;                 // spent in refresh_console_heaps since the last log line
     std::uint64_t shadow_faults = 0;    // the write faults counted at the last log line
 
+    // LEONIDA_WRITE_VIEW_LOG=1 (off by default): every buffer view the GPU writes through (slot 71 and the console UAV
+    // paths), as the title's address range it names, merged into disjoint ranges. A range new to the set is logged (the
+    // first 40, then every 64th) with whether it lies in a shadowed copy and where; the 5-second shadow line reports
+    // how much of what the refresh copies lands on pages such a view covers (the pages a shader may write that a
+    // refresh then overwrites from the title's copy).
+    static bool write_view_log() {
+        static const bool on = [] {
+            char value[2] = {};
+            std::size_t length = 0;
+            return getenv_s(&length, value, sizeof(value), "LEONIDA_WRITE_VIEW_LOG") == 0 && length > 0 && value[0] != '0';
+        }();
+        return on;
+    }
+    std::mutex wv_mutex;
+    std::map<std::uintptr_t, std::uintptr_t> wv_ranges;  // begin -> end, disjoint
+    std::uint64_t wv_views = 0, wv_new_ranges = 0, wv_outside_shadows = 0;
+    std::uint64_t wv_copy_hit = 0, wv_copy_all = 0;  // bytes the refreshes copied, and of them on write-view ranges
+    std::array<std::uint64_t, unsigned(ShadowPages::Copy::count)> wv_hit_by_cause{};
+    void note_write_view(std::uint64_t va, std::uint64_t bytes, const char* what) {
+        if (!write_view_log() || !va || !bytes) return;
+        const std::uintptr_t begin = std::uintptr_t(va), end = begin + std::uintptr_t(bytes);
+        std::uint64_t views = 0, ranges = 0, total = 0;
+        {
+            std::lock_guard lock(wv_mutex);
+            ++wv_views;
+            auto it = wv_ranges.lower_bound(begin);
+            if (it != wv_ranges.begin() && std::prev(it)->second >= begin) --it;
+            if (it != wv_ranges.end() && it->first <= begin && it->second >= end) return;  // nothing new
+            std::uintptr_t lo = begin, hi = end;
+            while (it != wv_ranges.end() && it->first <= hi) {
+                lo = std::min(lo, it->first);
+                hi = std::max(hi, it->second);
+                it = wv_ranges.erase(it);
+            }
+            wv_ranges.emplace(lo, hi);
+            ++wv_new_ranges;
+            views = wv_views, ranges = wv_ranges.size();
+            for (const auto& [b, e] : wv_ranges) total += e - b;
+        }
+        std::string where = "not seen under a shadow tracker";
+        if (std::unique_lock lock(shadow_mutex, std::try_to_lock); lock.owns_lock()) {
+            where = "outside every shadowed copy";
+            for (const ShadowPagesPtr& s : shadows)
+                if (s->first() <= end && begin <= s->last()) {
+                    char text[96];
+                    std::snprintf(text, sizeof(text), "inside a shadowed copy, %llu KiB into it",
+                                  static_cast<unsigned long long>((begin > s->first() ? begin - s->first() : 0) / 1024));
+                    where = text;
+                    break;
+                }
+            if (where[0] == 'o') ++wv_outside_shadows;
+        }
+        static std::atomic<std::uint64_t> logged{0};
+        const std::uint64_t n = ++logged;
+        if (n <= 40 || !(n % 64))
+            std::fprintf(stderr,
+                         "[rt] d3d12: write-view: %s names 0x%llx + %llu bytes, %s (view %llu; %llu disjoint ranges, %llu KiB "
+                         "in all)\n",
+                         what, static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes), where.c_str(),
+                         static_cast<unsigned long long>(views), static_cast<unsigned long long>(ranges),
+                         static_cast<unsigned long long>(total / 1024));
+    }
+    // How many of a job's bytes lie on a write-view range.
+    std::uint64_t write_view_overlap(std::uintptr_t begin, std::size_t bytes) {
+        std::lock_guard lock(wv_mutex);
+        const std::uintptr_t end = begin + bytes;
+        auto it = wv_ranges.lower_bound(begin);
+        if (it != wv_ranges.begin() && std::prev(it)->second > begin) --it;
+        std::uint64_t hit = 0;
+        for (; it != wv_ranges.end() && it->first < end; ++it)
+            hit += std::min(end, it->second) - std::max(begin, it->first);
+        return hit;
+    }
+
     // A copy of the title's bytes [pages, pages + size) at `shadow`: filled now, then brought up to date before every
     // submission. Copies whose pages overlap or touch share one tracker (ShadowPages: a page has one owner that may
     // watch it), so a copy that reaches one or more trackers joins them into one.
@@ -3621,8 +3703,34 @@ struct DeviceState {
         const bool copy_aliased = alias_period.count() == 0 || start - shadow_alias_time >= alias_period;
         if (copy_aliased) shadow_alias_time = start;
         std::uint64_t copied = 0;
+        // LEONIDA_PRESENT_TRACE: this submission's copies by cause, and where the title's own writes (guard faults,
+        // write watch) were found, to line up with the presents and the repeat frames.
+        const bool page_trace = leonida::present_trace::enabled();
+        std::array<std::uint64_t, unsigned(ShadowPages::Copy::count)> trace_causes{};
+        struct TracePiece { std::uintptr_t address; std::size_t bytes; ShadowPages::Copy why; };
+        std::vector<TracePiece> trace_pieces;
+        std::size_t trace_written_pieces = 0;
+        const bool wv_on = write_view_log() && !wv_ranges.empty();
         for (const ShadowPagesPtr& s : shadows) {
             copied += s->refresh(copy_aliased);
+            if (wv_on)
+                s->for_each_job([&](std::uintptr_t address, std::size_t bytes, ShadowPages::Copy why) {
+                    wv_copy_all += bytes;
+                    if (const std::uint64_t hit = write_view_overlap(address, bytes)) {
+                        wv_copy_hit += hit;
+                        wv_hit_by_cause[unsigned(why)] += hit;
+                    }
+                });
+            if (page_trace) {
+                for (unsigned k = 0; k < trace_causes.size(); ++k) trace_causes[k] += s->copy_bytes()[k];
+                s->for_each_job([&](std::uintptr_t address, std::size_t bytes, ShadowPages::Copy why) {
+                    if (why != ShadowPages::Copy::guarded && why != ShadowPages::Copy::write_watched &&
+                        why != ShadowPages::Copy::unguarded)
+                        return;
+                    ++trace_written_pieces;
+                    if (trace_pieces.size() < 8) trace_pieces.push_back({address, bytes, why});
+                });
+            }
             shadow_queries += s->refresh_queries();
             shadow_protects += s->refresh_protects();
             shadow_walks += s->refresh_walked_all();
@@ -3638,6 +3746,15 @@ struct DeviceState {
             shadow_pieces.walk_ms += p.walk_ms;
             shadow_pieces.copy_ms += p.copy_ms;
         }
+        if (page_trace) {
+            std::uint64_t written = trace_causes[unsigned(ShadowPages::Copy::guarded)] +
+                                    trace_causes[unsigned(ShadowPages::Copy::unguarded)] +
+                                    trace_causes[unsigned(ShadowPages::Copy::write_watched)];
+            leonida::present_trace::rec(4, shadow_submissions + 1, written / 1024, trace_written_pieces, trace_heap_changed);
+            for (const TracePiece& p : trace_pieces)
+                leonida::present_trace::rec(5, p.address, p.bytes, unsigned(p.why), 0);
+        }
+        trace_heap_changed = 0;
         const auto now = clock::now();
         const double ms = std::chrono::duration<double, std::milli>(now - start).count();
         shadow_ms += ms;
@@ -3684,6 +3801,32 @@ struct DeviceState {
                      shadow_pieces.copy_ms / count);
         std::fprintf(stderr, "[rt] d3d12: shadow walk parts a submission (all trackers): %s\n",
                      walk_prof::report(count).c_str());
+        if (write_view_log()) {
+            std::uint64_t ranges = 0, bytes = 0, views = 0;
+            {
+                std::lock_guard wv_lock(wv_mutex);
+                ranges = wv_ranges.size(), views = wv_views;
+                for (const auto& [b, e] : wv_ranges) bytes += e - b;
+            }
+            std::fprintf(stderr,
+                         "[rt] d3d12: write views: %llu made, %llu disjoint ranges (%llu KiB), %llu ranges outside every shadowed "
+                         "copy; this period the refreshes copied %.1f KiB a submission, of it %.1f KiB on write-view "
+                         "ranges (guarded %.1f, unguarded %.1f, aliased %.1f, pinned %.1f, read-only %.1f, copy-on-write "
+                         "%.1f, write-watched %.1f)\n",
+                         static_cast<unsigned long long>(views), static_cast<unsigned long long>(ranges),
+                         static_cast<unsigned long long>(bytes / 1024),
+                         static_cast<unsigned long long>(wv_outside_shadows), double(wv_copy_all) / 1024.0 / count,
+                         double(wv_copy_hit) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::guarded)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::unguarded)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::aliased)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::pinned)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::read_only)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::copy_on_write)]) / 1024.0 / count,
+                         double(wv_hit_by_cause[unsigned(ShadowPages::Copy::write_watched)]) / 1024.0 / count);
+            wv_copy_all = wv_copy_hit = 0;
+            wv_hit_by_cause = {};
+        }
         shadow_pieces = {};
         shadow_copy_bytes = {};
         shadow_logged = shadow_submissions;
@@ -6770,6 +6913,7 @@ struct DeviceState {
     std::chrono::steady_clock::time_point gpu_backed_at{};
     std::vector<std::uint32_t> gpu_queue_scratch;
     std::vector<HeapCompareSegment> compare_segments;  // console_heap_mutex held
+    std::uint64_t trace_heap_changed = 0;  // descriptor slots found changed since the last page-trace line
     std::vector<std::uint32_t> compare_found;
     std::vector<std::uint8_t> compare_taken;
     bool gpu_rescan = false, gpu_rescan_after_resolve = false;
@@ -7335,6 +7479,7 @@ struct DeviceState {
                 heap.loop_slots += (seg.end - seg.begin) / kDescriptorSize;
                 heap.compare_faults += seg.faulted;
                 heap.loop_differ += seg.count;
+                trace_heap_changed += seg.count;
                 for (std::size_t k = 0; k < seg.count; ++k) changed(std::size_t(seg.out[k]) * kDescriptorSize);
             }
             if (cross) {
@@ -21078,6 +21223,8 @@ public:
         buffer.oob_select = typed ? g::OobSelect::structured
                                   : structured ? g::OobSelect::structured_with_offset : g::OobSelect::raw;
         const std::uint64_t target = buffer.address;
+        state_.note_write_view(target, std::uint64_t(buffer.num_records) * (buffer.stride ? buffer.stride : 1), "UAV");
+        if (counter_va) state_.note_write_view(counter_va, 4, "UAV counter");
         const leonida::TitleVaAliases::WritingView writing;  // the view and its counter
         buffer.address = state_.vsharp_address(buffer.address,
                                         std::uint64_t(buffer.num_records) * (buffer.stride ? buffer.stride : 1));
