@@ -44,6 +44,7 @@
 #include "shims.h"
 #include "startup_trace.h"
 #include "io_trace.h"  // LEONIDA_IO_TRACE
+#include "read_stats.h"  // LEONIDA_READ_STATS
 #include "../src/title_page_watch.h"
 
 namespace rt::fs {
@@ -1731,7 +1732,10 @@ using namespace rt::fs;
 // native Windows). Touching the pages from user mode commits them; the read is then retried once.
 BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPOVERLAPPED overlapped) {
     rt::io_trace::note_read_file(file, bytes, overlapped);
-    if (leonida::kernel_writes::read_file(file, buffer, bytes, read, overlapped)) return TRUE;
+    const auto started = std::chrono::steady_clock::now();
+    const BOOL done = leonida::kernel_writes::read_file(file, buffer, bytes, read, overlapped);
+    if (rt::read_stats::enabled()) rt::read_stats::record(rt::read_stats::read_file, bytes, started);
+    if (done) return TRUE;
     if (GetLastError() != ERROR_NOACCESS || !buffer || !bytes) return FALSE;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))

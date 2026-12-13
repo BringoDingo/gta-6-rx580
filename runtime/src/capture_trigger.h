@@ -15,6 +15,12 @@ inline std::atomic<std::int64_t> g_burst_until_ms{0};  // steady-clock milliseco
 // (lvl<thousandths>_NNN.ppm: every 6th presented frame, at most 120 files, never the ring).
 inline std::atomic<int> g_level_milli{0};
 
+// A pair of captures around a change of the stand-in pass's settings, the same view with the old and with the new: the
+// pass asks for one frame (1), the presenter writes pair_<serial>_a_<settings>.ppm and sets 2, the pass applies the
+// change and asks again (3), the presenter writes pair_<serial>_b_<settings>.ppm and sets 0.
+inline std::atomic<int> g_pair_request{0};
+inline std::atomic<int> g_pair_serial{0};
+
 inline std::int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();

@@ -40,6 +40,7 @@
 #include "../src/guarded_copy.h"
 #include "../src/shader_directory.h"
 #include "io_trace.h"  // LEONIDA_IO_TRACE
+#include "read_stats.h"  // LEONIDA_READ_STATS
 #include "../src/dstorage_swizzle.h"
 #include "../src/dstorage_trace.h"
 #include "../src/dstorage_hold.h"
@@ -512,7 +513,14 @@ const leonida::bcpack::Calibration* bcpack_history() {
 // title's own reads: the destination is title memory, which a kernel write cannot fault in (pages the D3D12 layer
 // keeps read-only, xmem pages that wait for their first touch), title_page_watch.h.
 enum class ReadTarget { Title, Staging };
+static HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size, ReadTarget target);
 HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size, ReadTarget target) {
+    const auto started = std::chrono::steady_clock::now();
+    const HRESULT hr = read_file_range_untimed(handle, offset, destination, size, target);
+    if (rt::read_stats::enabled()) rt::read_stats::record(rt::read_stats::direct_storage, size, started);
+    return hr;
+}
+static HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size, ReadTarget target) {
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
     const uint64_t file_size = static_cast<uint64_t>(length.QuadPart);

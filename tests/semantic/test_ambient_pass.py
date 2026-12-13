@@ -292,6 +292,12 @@ class CreaseArithmetic(unittest.TestCase):
         text = ap.listing(0x80, 0x10, 0xa0, 0xc0, depth=True)
         self.assertIn("s_load_dwordx8 s[56:63], s[22:23], 0x0", text)
         self.assertNotIn("s_load_dwordx8 s[56:63], s[22:23], 0x0", ap.listing(0x80, 0x10, 0xa0, 0xc0))
+        # the stencil-plane T# becomes the depth plane's: format field (word 1 bits 28:20) = 22
+        self.assertIn("s_and_b32 s57, s57, 0xe00fffff", text)
+        self.assertIn("s_or_b32 s57, s57, 0x1600000", text)
+        self.assertLess(text.index("s_or_b32 s57"), text.index("image_load"))
+        word1 = 0x01000207 | (5 << 20)
+        self.assertEqual(((word1 & 0xe00fffff) | (22 << 20)) >> 20 & 0x1ff, 22)
         self.assertIn("v_mul_f32_e32 v26, s29, v88", text)
         self.assertIn("v_max_f32_e32 v20, v26, v17", text)
         self.assertEqual(text.count("image_store"), 1)

@@ -365,7 +365,8 @@ def crease_lines() -> list[str]:
     return out
 
 
-def listing(cb_desc: int, cb_dims: int, packed_desc: int, mask_desc: int, depth: bool = False) -> str:
+def listing(cb_desc: int, cb_dims: int, packed_desc: int, mask_desc: int, depth: bool = False,
+            depth_format: int = 22) -> str:
     """The instruction lines of the pass: every in-bounds pixel of the image is raised to at least the level.
 
     The program follows the title's: the second descriptor table is user dword 5 (s5), the workgroup ids are s6 and
@@ -380,7 +381,10 @@ def listing(cb_desc: int, cb_dims: int, packed_desc: int, mask_desc: int, depth:
 
     With `depth` the level is multiplied per pixel by how open the pixel is (crease_lines): corners and the feet of
     walls get less of it. The depth image's descriptor is read at the address in user SGPR s22 (s23 is 0): the runtime
-    finds which descriptor of the title's tables is the depth image, so the listing names no offset of it."""
+    finds which descriptor of the title's tables is the depth image, so the listing names no offset of it. The title
+    reads a depth-stencil image through a T# of its stencil plane (format 5); the listing changes that T#'s format
+    field (word 1, bits 28:20) to `depth_format` (22: 32_FLOAT, 7: 16_UNORM), the depth plane, whose view the runtime
+    makes for the same image."""
     lines = [
         "s_mov_b32 s8, s5",
         "s_mov_b32 s9, 0",
@@ -390,6 +394,7 @@ def listing(cb_desc: int, cb_dims: int, packed_desc: int, mask_desc: int, depth:
         "s_mov_b32 s21, 0",
     ] + (["s_load_dwordx8 s[56:63], s[22:23], 0x0"] if depth else []) + [
         "s_waitcnt lgkmcnt(0)",
+    ] + (["s_and_b32 s57, s57, 0xe00fffff", f"s_or_b32 s57, s57, {depth_format << 20:#x}"] if depth else []) + [
         f"s_buffer_load_dwordx4 s[16:19], s[12:15], {cb_dims:#x}",
         "v_lshl_add_u32 v2, s6, 3, v0",
         "v_lshl_add_u32 v3, s7, 2, v1",
@@ -426,11 +431,12 @@ def main(argv=None) -> int:
     for name in ("cb-desc", "cb-dims", "packed", "mask"):
         ap.add_argument("--" + name, type=lambda s: int(s, 0), required=True)
     ap.add_argument("--depth", action="store_true", help="read the depth image too: the creases")
+    ap.add_argument("--depth-format", type=int, default=22, help="GFX10 format of its depth plane (22: 32_FLOAT)")
     ap.add_argument("--name", default="ambient_pass")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"; {a.name}  full-image stand-in pass\n" + listing(a.cb_desc, a.cb_dims, a.packed, a.mask, a.depth))
+        f.write(f"; {a.name}  full-image stand-in pass\n" + listing(a.cb_desc, a.cb_dims, a.packed, a.mask, a.depth, a.depth_format))
     print(f"{a.out}: written (the level comes from user SGPRs s29..s31)")
     return 0
 

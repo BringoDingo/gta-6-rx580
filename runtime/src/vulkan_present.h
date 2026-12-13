@@ -571,9 +571,11 @@ private:
         // LOCAL: a burst a shim asked for (capture_trigger.h): every 10th frame, at most 24 files, never the ring.
         const bool burst_sample = capture_to_disk_ && capture_burst_written_ < 24 && presented_ % 10 == 0 &&
                                   rt::capture_trigger::burst_active();
+        const int pair_request = rt::capture_trigger::g_pair_request.load();
+        const bool pair_sample = capture_to_disk_ && (pair_request == 1 || pair_request == 3) && capture_pair_written_ < 80;
         const int level_milli = rt::capture_trigger::g_level_milli.load();
         const bool level_sample = capture_to_disk_ && level_milli > 0 && capture_level_written_ < 120 && presented_ % 6 == 0;
-        const bool disk_sample = burst_sample || level_sample || (capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
+        const bool disk_sample = pair_sample || burst_sample || level_sample || (capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
                                  presented_ >= std::uint64_t(capture_after_) &&
                                  (capture_after_s_ == 0 ||
                                   std::chrono::steady_clock::now() - capture_t0_ >= std::chrono::seconds(capture_after_s_)) &&
@@ -751,7 +753,8 @@ private:
                 if (disk_sample) {
                     pending_capture_ = frame.done;
                     pending_burst_ = burst_sample;
-                    pending_level_milli_ = level_sample && !burst_sample ? level_milli : 0;
+                    pending_pair_ = pair_sample ? pair_request : 0;
+                    pending_level_milli_ = (level_sample || pair_sample) && !burst_sample ? level_milli : 0;
                 }
             }
         }
@@ -1612,7 +1615,10 @@ private:
         }
         if (capture_repeat_) note_capture_repeat(number, extent, rgb);
         char name[64];
-        if (pending_level_milli_)
+        if (pending_pair_)
+            std::snprintf(name, sizeof name, "pair%03d_%c_%05d.ppm", rt::capture_trigger::g_pair_serial.load(),
+                          pending_pair_ == 1 ? 'a' : 'b', pending_level_milli_);
+        else if (pending_level_milli_)
             std::snprintf(name, sizeof name, "lvl%05d_%03llu.ppm", pending_level_milli_,
                           static_cast<unsigned long long>(capture_level_written_));
         else if (pending_burst_)
@@ -1642,7 +1648,10 @@ private:
             index << "frame " << number << " format " << int(format) << " (" << capture_format_name(format)
                   << ") extent " << extent.width << 'x' << extent.height << " mean rgb " << std::fixed
                   << std::setprecision(2) << mean[0] << ' ' << mean[1] << ' ' << mean[2] << '\n';
-        if (pending_level_milli_) ++capture_level_written_;
+        if (pending_pair_) {
+            ++capture_pair_written_;
+            rt::capture_trigger::g_pair_request.store(pending_pair_ == 1 ? 2 : 0);
+        } else if (pending_level_milli_) ++capture_level_written_;
         else if (pending_burst_) ++capture_burst_written_;
         else ++capture_written_;
         std::fprintf(stderr, "[rt] present: capture %s (%ux%u, mean rgb %.2f %.2f %.2f, %.1f ms)\n", name, extent.width,
@@ -1995,6 +2004,8 @@ private:
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
     std::uint64_t capture_burst_written_ = 0;  // LOCAL: picker_NNN.ppm files (capture_trigger.h)
+    std::uint64_t capture_pair_written_ = 0;   // LOCAL: pairNNN_a/b_SSSSS.ppm (capture_trigger.h)
+    int pending_pair_ = 0;                     // the pending capture is the a (1) or b (3) of a pair
     std::uint64_t capture_level_written_ = 0;  // LOCAL: lvlNNNNN_NNN.ppm files (capture_trigger.h)
     int pending_level_milli_ = 0;              // the pending capture is one of them: the level in thousandths
     bool pending_burst_ = false;               // the pending capture is one of them

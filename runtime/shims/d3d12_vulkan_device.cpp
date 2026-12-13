@@ -11398,6 +11398,14 @@ public:
     }
     // Some view still waits, or would wait, for mips not filled yet.
     bool deferred_stream() const { return deferred_stream_; }
+    // A texture the title placed (slot 133): its views wait for the first fill like a streamed texture's, and are made
+    // over the mips filled so far (LEONIDA_TITLE_MIP_CLAMP). Before any view is made.
+    void begin_clamp_stream() {
+        if (deferred_stream_ || !image_) return;
+        std::lock_guard lock(device_.descriptor_mutex);
+        deferred_stream_ = true;
+        device_.pending_image_keys.try_emplace(image_);
+    }
 
     VkDeviceSize unbound_bytes() const { return image_backing_bytes() ? 0 : deferred_bytes_; }
 
@@ -16128,10 +16136,46 @@ private:
         }
         return pass->offsets().empty() ? roots[5] : std::uint32_t(std::uint64_t(roots[5]) + pass->offsets().back());
     }
+    // The depth plane's T# of the image behind a depth-stencil T# (the title reads it through its stencil plane, format
+    // 5): the same words with the format field (word 1, bits 28:20) of the depth plane, bound to a depth view of the
+    // image, so a program that patches that field (tools/ambient_pass.py --depth) finds it.
+    void ambient_bind_depth_plane(std::uint64_t at) {
+        const char* how = "";
+        const std::uint8_t* host = ambient_host_words(at, how);
+        if (!host) return;
+        std::uint32_t w[8];
+        std::memcpy(w, host, sizeof w);
+        namespace g = leonida::gfx10;
+        g::ImageWords words{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+        g::Image img{};
+        if (!g::is_image(words) || !g::decode(words, img)) return;
+        std::unique_lock lock(device_.descriptor_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        auto found = device_.images_by_address.find(img.address);
+        if (found == device_.images_by_address.end())
+            if (const std::uint64_t other = leonida::title_gpu_views::other_view(img.address))
+                found = device_.images_by_address.find(other);
+        if (found == device_.images_by_address.end()) return;
+        const Resource* r = static_cast<const Resource*>(found->second);
+        const VkFormat f = r->format();
+        const std::uint32_t depth_format = (f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT) ? 7u : 22u;
+        g::ImageWords patched = words;
+        patched[1] = (w[1] & 0xE00FFFFFu) | (depth_format << 20);
+        g::Image depth_image{};
+        if (!g::decode(patched, depth_image)) return;
+        lock.unlock();
+        device_.bind_image(patched, depth_image, r->descriptor_image(), f, r->aspects(), false);
+    }
+
     // Looks for the depth image among the probe's descriptors: a depth format, the light image's size.
     void ambient_find_depth(const std::array<std::uint32_t, 32>& roots) {
         AmbientPass* const pass = AmbientPass::get();
-        if (pass->depth_slot() >= 0 || pass->offsets().empty()) return;
+        if (pass->depth_slot() >= 0 && std::size_t(pass->depth_slot()) < pass->probe().size()) {  // keep its view made
+            const auto& [table, off] = pass->probe()[std::size_t(pass->depth_slot())];
+            ambient_bind_depth_plane(std::uint64_t(roots[table ? 5 : 4]) + off);
+            return;
+        }
+        if (pass->offsets().empty()) return;
         VkImage light{};
         VkFormat lf{};
         std::uint32_t lw = 0, lh = 0;
@@ -16146,6 +16190,7 @@ private:
                                format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D16_UNORM_S8_UINT ||
                                format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
             if (!depth || w != lw || h != lh) continue;
+            ambient_bind_depth_plane(std::uint64_t(roots[probe[i].first ? 5 : 4]) + probe[i].second);
             pass->set_depth_slot(int(i));
             std::fprintf(stderr, "[ambient] depth image: probe entry %zu (table %u, +0x%llx), VkFormat %d, %ux%u: creases on\n", i,
                          probe[i].first, static_cast<unsigned long long>(probe[i].second), int(format), w, h);
@@ -16855,6 +16900,9 @@ struct TitleTexture {
         device_local = (r->memory_flags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     }
     bool owned = false;                     // made here for slot-70 views (a reference is held); else slot 133's
+    // LEONIDA_TITLE_MIP_CLAMP: a slot-133 texture whose views wait (pending_image_keys) for the first fill, and are made
+    // over the mips filled so far, as for an owned one.
+    bool clamp_stream = false;
     bool attachment_4k = false;             // slot 133: 3840x2160 color or depth attachment
     bool gpu_written = false;               // render target, depth or unordered access: never filled
     bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
@@ -19026,6 +19074,21 @@ public:
                 std::memcpy(entry->desc.data(), &d, sizeof(d));
             }
         }
+        // Views of a texture the title maps wait for its first fill, over the mips filled so far, instead of showing
+        // an image whose larger mips are unreadable for minutes (LEONIDA_TITLE_MIP_CLAMP, with partial mips).
+        if (title_mip_clamp() && partial_mips()) {
+            // Counted for the texture memory wait line: why a placed texture's views do or do not wait for a fill.
+            ++clamp_seen_;
+            if (entry->gpu_written) ++clamp_skipped_[0];
+            else if (entry->attachment_4k || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                     desc.DepthOrArraySize != 1 || desc.MipLevels < 2 || desc.SampleDesc.Count != 1) ++clamp_skipped_[1];
+            else {
+                const bool already = texture->deferred_stream();  // a placed texture that waits for memory already does
+                texture->begin_clamp_stream();
+                entry->clamp_stream = texture->deferred_stream();
+                if (!entry->clamp_stream) ++clamp_skipped_[2]; else if (already) ++clamp_already_; else ++clamp_made_;
+            }
+        }
         texture->mark_title_texture();
         {
             std::lock_guard lock(state_.title_texture_mutex);
@@ -19887,7 +19950,7 @@ private:
     }
     // Only an image whose T#s are published with its fills (deferred_stream) may hold a part of its mips.
     static bool partial_texture(const TitleTexture& t) {
-        return partial_mips() && t.owned && t.resource && t.resource->deferred_stream() &&
+        return partial_mips() && (t.owned || t.clamp_stream) && t.resource && t.resource->deferred_stream() &&
                t.layout.layout.dimension == rt::xg_xs::kTexture2D && t.layout.array == 1;
     }
     // The largest first mip a fill may start at: what is filled already is never left half old.
@@ -19902,7 +19965,7 @@ private:
 
     // After an upload of the mips from `from` on, before ++t.fills.
     void note_filled_from(TitleTexture& t, unsigned from) {
-        if (t.owned && (!t.fills || from < t.filled_from)) t.resource->publish_streamed_texture(from);
+        if ((t.owned || t.clamp_stream) && (!t.fills || from < t.filled_from)) t.resource->publish_streamed_texture(from);
         title_stats_.partial_fills += from != 0;
         title_stats_.partial_textures += from && !t.fills;
         title_stats_.partial_upgrades += t.fills && from < t.filled_from;
@@ -20158,6 +20221,9 @@ private:
 
     // Textures that were found unreadable and later readable (probe_title_texture), since the start / the last line.
     std::uint64_t ready_total_ = 0, ready_logged_ = 0, ready_age_sum_ms_ = 0, ready_age_max_ms_ = 0;
+    // register_title_texture, LEONIDA_TITLE_MIP_CLAMP: textures seen, skipped (GPU-written, other shape, no image), made
+    // to wait for a fill, and those that already did.
+    std::uint64_t clamp_seen_ = 0, clamp_skipped_[3] = {}, clamp_made_ = 0, clamp_already_ = 0;
     void log_stale_textures() {
         const unsigned want = stale_log_count();
         if (!want) return;
@@ -20184,6 +20250,13 @@ private:
                          double(ready_age_max_ms_) / 1000.0, static_cast<unsigned long long>(ready_total_), waiting,
                          over10, over60, over300, double(oldest) / 1000.0);
             ready_logged_ = ready_total_;
+            if (clamp_seen_)
+                std::fprintf(stderr,
+                             "[rt] placed textures for the mip clamp: %llu seen, %llu GPU-written, %llu other shape, %llu without an "
+                             "image, %llu made to wait for a fill, %llu already waiting\n",
+                             static_cast<unsigned long long>(clamp_seen_), static_cast<unsigned long long>(clamp_skipped_[0]),
+                             static_cast<unsigned long long>(clamp_skipped_[1]), static_cast<unsigned long long>(clamp_skipped_[2]),
+                             static_cast<unsigned long long>(clamp_made_), static_cast<unsigned long long>(clamp_already_));
         }
         struct Row { std::uint64_t since, address; const TitleTexture* t; };
         std::vector<Row> rows;

@@ -83,13 +83,51 @@ public:
         if (level_file_.empty()) return;
         const std::int64_t now = rt::capture_trigger::now_ms();
         std::int64_t due = next_poll_ms_.load(std::memory_order_relaxed);
-        if (now < due || !next_poll_ms_.compare_exchange_strong(due, now + 2000)) return;
+        if (now < due || !next_poll_ms_.compare_exchange_strong(due, now + (pair_state_ ? 100 : 2000))) return;
+        // A change is made between two captures of the same view (capture_trigger.h): ask for the frame, apply when it
+        // is written (or after 3 s), let the pipeline settle a moment, ask for the second.
+        if (pair_state_ == 1) {
+            if (rt::capture_trigger::g_pair_request.load() == 2 || now - pair_since_ > 3000) {
+                apply_change(pair_level_, pair_crease_);
+                pair_state_ = 2;
+                pair_since_ = now;
+            }
+            return;
+        }
+        if (pair_state_ == 2) {
+            if (now - pair_since_ > 400) {
+                rt::capture_trigger::g_pair_request.store(3);
+                pair_state_ = 3;
+                pair_since_ = now;
+            }
+            return;
+        }
+        if (pair_state_ == 3) {
+            if (rt::capture_trigger::g_pair_request.load() == 0 || now - pair_since_ > 3000) {
+                rt::capture_trigger::g_pair_request.store(0);
+                pair_state_ = 0;
+            }
+            return;
+        }
         std::ifstream in(level_file_);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         double level = level_, crease = crease_mult_;
         if (!in || !rt::ambient::parse_level_file(text, level, crease) ||
             (file_seen_ && level == level_ && crease == crease_mult_)) return;
+        if (file_seen_ && rt::capture_trigger::g_level_milli.load() > 0) {  // after the first: between two captures
+            pair_level_ = level;
+            pair_crease_ = crease;
+            pair_state_ = 1;
+            pair_since_ = now;
+            rt::capture_trigger::g_pair_serial.fetch_add(1);
+            rt::capture_trigger::g_pair_request.store(1);
+            return;
+        }
         file_seen_ = true;
+        apply_change(level, crease);
+    }
+
+    void apply_change(double level, double crease) {
         level_ = level;
         crease_mult_ = crease;
         apply();
@@ -220,7 +258,10 @@ private:
     // view the depth is read in, the strength, and the radius in metres. LEONIDA_AMBIENT_PASS_CREASE=<strength>,<radius>
     // (0 strength: none), _NEAR, _TAN_Y.
     std::atomic<int> depth_slot_{-1};
-    double crease_mult_ = 1.0;  // the level file's second number
+    double crease_mult_ = 1.0;
+    int pair_state_ = 0;  // 0 idle, 1 waiting for the first capture, 2 settling, 3 waiting for the second
+    std::int64_t pair_since_ = 0;
+    double pair_level_ = 0, pair_crease_ = 0;  // the level file's second number
     double near_ = 0.1, tan_y_ = 0.45, strength_ = 1.0, radius_ = 0.6;
     double ceiling_ = 1000.0;
     std::uint64_t mask_offset_ = ~0ull;
