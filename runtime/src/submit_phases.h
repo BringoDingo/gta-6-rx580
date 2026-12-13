@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace leonida::submit_phases {
 
@@ -175,6 +176,24 @@ inline Running running() {
     return r;
 }
 
+// LEONIDA_FRAME_TIMES=<path> (benchmark): the time of every presented frame, in milliseconds since the process started,
+// one per line, flushed with each phase line. The frame time of a window is the difference of neighbours.
+inline std::FILE* frame_times_file() {
+    static std::FILE* file = [] {
+        char path[MAX_PATH];
+        const DWORD n = GetEnvironmentVariableA("LEONIDA_FRAME_TIMES", path, MAX_PATH);
+        return n && n < MAX_PATH ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
+}
+inline void note_frame() {
+    static std::mutex mutex;
+    if (std::FILE* f = frame_times_file()) {
+        std::lock_guard lock(mutex);
+        std::fprintf(f, "%.1f\n", process_age() * 1000.0);
+    }
+}
+
 // After each submission: counts it, and prints the line when the period has passed. One thread wins the line.
 inline void submitted() {
     Totals& t = totals();
@@ -195,6 +214,7 @@ inline void submitted() {
     const double seconds = double(now - last) * 1e-9;
     const std::uint64_t n = t.submissions.exchange(0, std::memory_order_relaxed);
     const std::uint64_t frames = t.presents.exchange(0, std::memory_order_relaxed);
+    if (std::FILE* f = frame_times_file()) std::fflush(f);
     double ms[kCount], max_ms[kCount], all = 0;
     for (unsigned p = 0; p < kCount; ++p) {
         const double total = double(t.ns[p].exchange(0, std::memory_order_relaxed)) * 1e-6;
