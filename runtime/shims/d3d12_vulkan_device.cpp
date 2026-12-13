@@ -116,6 +116,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include "../src/ambient_level.h"
+#include "../src/capture_trigger.h"
 #include <new>
 #include <optional>
 #include <set>
@@ -13124,6 +13126,7 @@ private:
 };
 
 #include "d3d12_diff_exec.h"  // DiffExec (LOCAL DIAGNOSTIC): after DeviceState, before PipelineState
+#include "d3d12_ambient_pass.h"  // AmbientPass (LOCAL): after DeviceState, before PipelineState
 
 // What one compute pipeline build did (build_compute_pipeline).
 struct ComputeBuild {
@@ -14933,6 +14936,15 @@ public:
                 else pipeline_.diff = &PipelineState::diff_thunk;
                 pipeline_.diff_context = this;
             }
+        // LOCAL (AmbientPass): the stand-in pass follows this program's dispatches.
+        if (!pipeline_.skipped)
+            if (AmbientPass* ambient = AmbientPass::get(); ambient && ambient->wants(entry->name)) {
+                ambient_ = std::make_shared<AmbientPass::State>();
+                pipeline_.after = &PipelineState::ambient_thunk;
+                pipeline_.after_context = this;
+                pipeline_.after_word = AmbientPass::get()->word_source();
+                std::fprintf(stderr, "[ambient] the pass follows %s\n", entry->name.c_str());
+            }
         if (!pipeline_.skipped) order_install(pipeline_.requested, pipeline_.request_context, 'c', entry->name);
         device_.context->add_pipeline(id(), pipeline_,
                                       device_.info.device_fault_diagnostics ? entry->name.c_str() : nullptr);
@@ -15630,6 +15642,271 @@ private:
         std::atomic<unsigned> seen{0}, jobs{0}, next_due{0};
     };
     std::shared_ptr<DiffAlt> diff_alt_;
+    std::shared_ptr<AmbientPass::State> ambient_;  // LOCAL (AmbientPass)
+
+    static void ambient_thunk(void* self, VkCommandBuffer cb, const leonida::ReplayFunctions& vk,
+                              const std::function<void(VkPipeline, std::uint32_t, std::uint32_t, std::uint32_t)>& run,
+                              const std::array<std::uint32_t, 32>& roots) {
+        static_cast<PipelineState*>(self)->ambient_after(cb, vk, run, roots);
+    }
+
+    // After a dispatch of the program: the stand-in pass over the whole image. The pass is built on a background thread
+    // at the first dispatch (no pass until then); each run is fenced with a memory barrier before (the program's
+    // writes) and after (everything that reads the image later).
+    void ambient_after(VkCommandBuffer cb, const leonida::ReplayFunctions& vk,
+                       const std::function<void(VkPipeline, std::uint32_t, std::uint32_t, std::uint32_t)>& run,
+                       const std::array<std::uint32_t, 32>& roots) {
+        AmbientPass* const pass = AmbientPass::get();
+        const std::shared_ptr<AmbientPass::State> st = ambient_;
+        if (!pass || !st || !compute_entry_ || !vk.pipeline_barrier) return;
+        int state = st->state.load();
+        if (state == 0) {
+            if (st->state.compare_exchange_strong(state, 1)) {
+                DeviceState* const device = &device_;
+                const VkPipelineLayout layout = pipeline_.layout;
+                const leonida::ShaderEntry entry = *compute_entry_;
+                std::thread([device, layout, entry, st, pass]() {
+                    try {
+                        ComputeBuildOptions options;
+                        options.trigger = "ambient";
+                        options.use_helper = false;
+                        options.words_override = &pass->words();
+                        const auto subgroup = leonida::decide_subgroup_size(entry, device->info.subgroup);
+                        const ComputeBuild built = build_compute_pipeline(*device, entry, layout, subgroup, options);
+                        if (built.result == VK_SUCCESS && built.pipeline) {
+                            st->pipeline = built.pipeline;
+                            st->state = 2;
+                            std::fprintf(stderr, "[ambient] pass for %s built (%llu ms)\n", entry.name.c_str(),
+                                         static_cast<unsigned long long>(built.ms));
+                        } else {
+                            st->state = 3;
+                            std::fprintf(stderr, "[ambient] pass for %s: build failed (VkResult %d)\n", entry.name.c_str(),
+                                         int(built.result));
+                        }
+                    } catch (...) {
+                        st->state = 3;
+                    }
+                }).detach();
+            }
+            return;
+        }
+        if (state != 2) return;
+        pass->poll();
+        const std::uint64_t n = st->runs.fetch_add(1);
+        if (n < 4 && !pass->offsets().empty()) ambient_log_descriptors(roots, n);
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0,
+                            nullptr);
+        if (st->want_next.exchange(false)) ambient_record_readback(cb, vk, roots, st, n, 1);
+        run(st->pipeline.load(), pass->groups_x(), pass->groups_y(), 1);
+        VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0,
+                            nullptr, 0, nullptr);
+        if (n < 2 || (n % 400 == 0 && st->readback_count < 20)) ambient_record_readback(cb, vk, roots, st, n, 0);
+    }
+
+    // The table words at `at` (a console VA a shader reads): from the console heap's mirror, else the arena, else the
+    // title's own memory through the alias table. Null with how = "" when no route reaches 32 readable bytes.
+    const std::uint8_t* ambient_host_words(std::uint64_t at, const char*& how) {
+        const std::uint8_t* host = nullptr;
+        how = "";
+        std::uint64_t title = 0, available = 0;
+        {
+            std::unique_lock heaps_lock(device_.console_heap_mutex, std::try_to_lock);  // a log line never waits
+            for (const auto& heap : device_.console_heaps) {
+                if (!heaps_lock.owns_lock()) break;
+                if (at < heap->shader_va || at + 32 > heap->shader_va + heap->bytes) continue;
+                const std::uint64_t in_heap = at - heap->shader_va;
+                if (heap->copy) {
+                    host = heap->copy + in_heap;
+                    how = "the heap's GPU mirror";
+                } else if (heap->input) {
+                    host = heap->input + in_heap;
+                    how = "the heap's input copy";
+                }
+                break;
+            }
+        }
+        if (host) return host;
+        if (device_.arena.mapped && at + 32 <= device_.arena.size) {
+            how = "arena";
+            return device_.arena.mapped + at;
+        }
+        if (leonida::title_va_aliases().source_of_vsharp(at, title, available) && available >= 32) {
+            host = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(title));
+            how = "title memory through the alias table";
+            MEMORY_BASIC_INFORMATION mbi{};
+            const auto where = reinterpret_cast<std::uintptr_t>(host);
+            if (VirtualQuery(host, &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT ||
+                (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || where + 32 > std::uintptr_t(mbi.BaseAddress) + mbi.RegionSize) {
+                how = "";
+                return nullptr;
+            }
+            return host;
+        }
+        return nullptr;
+    }
+
+    // 16 single texels, a 4x4 grid across the image the pass writes (the image of the descriptor at the LAST of the
+    // LEONIDA_AMBIENT_PASS_OFFSETS list), copied into slot `slot` of the host-visible buffer. LOCAL DIAGNOSTIC: assumes
+    // the image is in GENERAL layout and may be read by a copy. A thread logs the grid once the submission that holds
+    // the copy (and every one submitted before it, whichever queue it went to) has completed.
+    void ambient_record_readback(VkCommandBuffer cb, const leonida::ReplayFunctions& vk,
+                                 const std::array<std::uint32_t, 32>& roots, const std::shared_ptr<AmbientPass::State>& stp,
+                                 std::uint64_t run, unsigned slot) {
+        AmbientPass* const pass = AmbientPass::get();
+        AmbientPass::State& st = *stp;
+        if (st.readback_failed || st.readback_busy[slot] || pass->offsets().empty() || !vk.copy_image_to_buffer) return;
+        const char* how = "";
+        const std::uint64_t offset = pass->offsets().back();
+        const std::uint8_t* host = ambient_host_words(std::uint64_t(roots[5]) + offset, how);
+        if (!host) return;
+        std::uint32_t w[8];
+        std::memcpy(w, host, sizeof w);
+        namespace g = leonida::gfx10;
+        const g::ImageWords words{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+        g::Image image{};
+        if (!g::is_image(words) || !g::decode(words, image) || image.width < 4 || image.height < 4) return;
+        VkImage vk_image = VK_NULL_HANDLE;
+        VkFormat vk_format = VK_FORMAT_UNDEFINED;
+        {
+            std::unique_lock lock(device_.descriptor_mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            auto found = device_.images_by_address.find(image.address);
+            if (found == device_.images_by_address.end())
+                if (const std::uint64_t other = leonida::title_gpu_views::other_view(image.address))
+                    found = device_.images_by_address.find(other);
+            if (found == device_.images_by_address.end()) {
+                std::fprintf(stderr, "[ambient] run %llu: read-back: no texture at 0x%llx\n",
+                             static_cast<unsigned long long>(run), static_cast<unsigned long long>(image.address));
+                return;
+            }
+            const Resource* r = static_cast<const Resource*>(found->second);
+            vk_image = r->descriptor_image();
+            vk_format = r->format();
+        }
+        if (!vk_image) return;
+        auto& dvk = device_.context->vk;
+        if (!st.readback) {
+            VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            create.size = 512;
+            create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkMemoryRequirements requirements{};
+            void* mapped = nullptr;
+            if (dvk.vkCreateBuffer(device_.info.device, &create, nullptr, &st.readback) != VK_SUCCESS) st.readback_failed = true;
+            else {
+                dvk.vkGetBufferMemoryRequirements(device_.info.device, st.readback, &requirements);
+                st.readback_memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, nullptr, false);
+                if (!st.readback_memory || dvk.vkBindBufferMemory(device_.info.device, st.readback, st.readback_memory, 0) != VK_SUCCESS ||
+                    dvk.vkMapMemory(device_.info.device, st.readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+                    st.readback_failed = true;
+                else {
+                    st.readback_map = static_cast<std::uint8_t*>(mapped);
+                    std::memset(st.readback_map, 0, 512);
+                }
+            }
+            if (st.readback_failed) {
+                std::fprintf(stderr, "[ambient] read-back buffer could not be made\n");
+                return;
+            }
+        }
+        // Sentinel (not zero) so a copy that never ran shows as such.
+        std::memset(st.readback_map + slot * 256, 0xEE, 256);
+        VkBufferImageCopy regions[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned gx = i % 4, gy = i / 4;
+            VkBufferImageCopy& c = regions[i];
+            c = {};
+            c.bufferOffset = slot * 256 + i * 16;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.imageOffset = {std::int32_t(image.width * (2 * gx + 1) / 8), std::int32_t(image.height * (2 * gy + 1) / 8), 0};
+            c.imageExtent = {1, 1, 1};
+        }
+        vk.copy_image_to_buffer(cb, vk_image, VK_IMAGE_LAYOUT_GENERAL, st.readback, 16, regions);
+        VkMemoryBarrier host_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_read, 0, nullptr, 0,
+                            nullptr);
+        st.readback_busy[slot] = true;
+        ++st.readback_count;
+        // The commands being recorded go out in the next submission: the next ticket (as write_back_titles reckons).
+        const std::uint64_t ticket = device_.context->submitted_retire_ticket() + 1;
+        DeviceState* const device = &device_;
+        const std::shared_ptr<AmbientPass::State> keep = stp;
+        const std::uint32_t fmt = std::uint32_t(vk_format), width = image.width, height = image.height;
+        const std::uint32_t at = std::uint32_t(offset);
+        std::thread([device, keep, ticket, slot, run, fmt, width, height, at]() {
+            auto& ctx = *device->context;
+            // Our submission, then everything submitted up to the moment it is seen done (the ticket count may have
+            // moved on between recording and submitting).
+            std::uint64_t want = ticket;
+            bool reached = false;
+            for (int i = 0; i < 1200; ++i) {  // up to about 60 s
+                const std::uint64_t done = ctx.completed_retire_ticket();
+                if (done >= want) {
+                    const std::uint64_t now_submitted = ctx.submitted_retire_ticket();
+                    if (done >= now_submitted) { reached = true; break; }
+                    want = now_submitted;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            const std::uint8_t* base = keep->readback_map + slot * 256;
+            std::fprintf(stderr, "[ambient] run %llu read-back %s%s (image at +0x%x, %ux%u, VkFormat %u): 4x4 grid, texel "
+                         "words, E5\n", static_cast<unsigned long long>(run),
+                         slot ? "at the start of the next dispatch (after the title's program wrote again)" : "right after the pass",
+                         reached ? "" : " [ticket never completed: unreliable]", at, width, height, fmt);
+            for (unsigned i = 0; i < 16; ++i) {
+                std::uint32_t t[4];
+                std::memcpy(t, base + i * 16, sizeof t);
+                const double scale = std::ldexp(1.0, int(t[0] >> 27) - 24);
+                std::fprintf(stderr, "[ambient]   (%u,%u) %08x %08x %08x %08x | E5 %.3f %.3f %.3f\n", i % 4, i / 4, t[0], t[1],
+                             t[2], t[3], (t[0] & 511) * scale, ((t[0] >> 9) & 511) * scale, ((t[0] >> 18) & 511) * scale);
+            }
+            if (!slot) keep->want_next = true;
+            keep->readback_busy[slot] = false;
+        }).detach();
+    }
+
+    // The words of the descriptors at the logged offsets of the table user dword 5 points to. That value is the
+    // address a shader reads the table at: a range of the GPU address arena, or the copy the layer made of the title's
+    // descriptor heap (an import outside the arena). The alias table turns the second into the title's own address,
+    // where the CPU keeps the words; an arena address is read through the arena's host mapping.
+    void ambient_log_descriptors(const std::array<std::uint32_t, 32>& roots, std::uint64_t run_number) {
+        AmbientPass* const pass = AmbientPass::get();
+        for (const std::uint64_t off : pass->offsets()) {
+            const std::uint64_t at = std::uint64_t(roots[5]) + off;
+            const char* how = "";
+            const std::uint8_t* host = ambient_host_words(at, how);
+            if (!host) {
+                std::fprintf(stderr, "[ambient] run %llu: s5=0x%x +0x%llx: no host address (not in the arena, nor in an aliased "
+                             "range of title memory)\n", static_cast<unsigned long long>(run_number), roots[5],
+                             static_cast<unsigned long long>(off));
+                continue;
+            }
+            std::uint32_t w[8];
+            std::memcpy(w, host, sizeof w);
+            namespace g = leonida::gfx10;
+            const g::ImageWords words{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+            g::Image image{};
+            const bool ok = g::is_image(words) && g::decode(words, image);
+            std::fprintf(stderr,
+                         "[ambient] run %llu: s5=0x%x +0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x | format field %u "
+                         "word7 %08x [%s]%s",
+                         static_cast<unsigned long long>(run_number), roots[5], static_cast<unsigned long long>(off), w[0],
+                         w[1], w[2], w[3], w[4], w[5], w[6], w[7], (w[1] >> 20) & 0x1FFu, w[7], how,
+                         ok ? " (a valid T#" : " (not a T#");
+            if (ok) std::fprintf(stderr, ", %ux%u, GFX10 format %u", image.width, image.height, image.format);
+            std::fprintf(stderr, ")\n");
+        }
+    }
 
     static bool diff_thunk(void* self, VkCommandBuffer cb, const leonida::ReplayFunctions& vk, VkPipeline normal,
                            const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {

@@ -926,6 +926,14 @@ struct ComputePipeline {
     // LOCAL DIAGNOSTIC (LEONIDA_DIFF_SWAP): asked, with diff_context, at every dispatch that names this pipeline, direct
     // or indirect: a pipeline to run the dispatch with in its place (same layout, push constants and sets), or null.
     VkPipeline (*alternate)(void* context) = nullptr;
+    // LOCAL (LEONIDA_AMBIENT_PASS, docs/rx580/AMBIENT_PASS.md): called right after a direct dispatch of this pipeline was
+    // recorded, with the dispatch's user data. `run(pipeline, x, y, z)` records a dispatch of another pipeline that
+    // shares this one's layout, sets and push constants, with its own group counts. Null: nothing follows.
+    void (*after)(void* context, VkCommandBuffer command_buffer, const ReplayFunctions& vk,
+                  const std::function<void(VkPipeline, std::uint32_t, std::uint32_t, std::uint32_t)>& run,
+                  const std::array<std::uint32_t, 32>& user_data) = nullptr;
+    void* after_context = nullptr;
+    const std::atomic<std::uint32_t>* after_word = nullptr;  // pushed as user SGPR 31 for the after hook's dispatch
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -5985,7 +5993,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = p.pipeline.code_base;
-            const auto record = [&](VkPipeline pipeline) {
+            const auto record_groups = [&](VkPipeline pipeline, std::uint32_t gx, std::uint32_t gy, std::uint32_t gz) {
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
                 if (p.pipeline.bindless_set) {
                     const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
@@ -5997,7 +6005,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                             &p.pipeline.tail_set, 0, nullptr);
                 vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                   p.pipeline.push_bytes ? p.pipeline.push_bytes : sizeof(data), &data);
-                vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+                vk.dispatch(command_buffer, gx, gy, gz);
+            };
+            const auto record = [&](VkPipeline pipeline) {
+                record_groups(pipeline, dispatch->x, dispatch->y, dispatch->z);
             };
             const VkPipeline other =
                 p.pipeline.alternate ? p.pipeline.alternate(p.pipeline.diff_context) : VK_NULL_HANDLE;
@@ -6007,6 +6018,13 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                        p.pipeline.diff(p.pipeline.diff_context, command_buffer, vk, p.pipeline.pipeline, record,
                                        dispatch->x, dispatch->y, dispatch->z)))
                 record(p.pipeline.pipeline);
+            if (p.pipeline.after) {
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::ambient);
+                // The pass's own constant: user SGPR 31, which the program just recorded did not see (it is already
+                // recorded) and the pass reads.
+                if (p.pipeline.after_word) data.s[31] = p.pipeline.after_word->load(std::memory_order_relaxed);
+                p.pipeline.after(p.pipeline.after_context, command_buffer, vk, record_groups, dispatch->user_data);
+            }
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);
         } else if (raster.state) {
             const Draw* draw = raster.state;

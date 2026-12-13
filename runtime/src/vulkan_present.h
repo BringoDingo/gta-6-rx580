@@ -31,6 +31,7 @@
 #include "local_diagnostics.h"
 #include "present_dump.h"
 #include "present_trace.h"
+#include "capture_trigger.h"  // LOCAL DIAGNOSTIC
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -567,11 +568,16 @@ private:
 
         // The ordinal counts accepted presents, not submissions or deferred requests. Decide after
         // draining the previous disk sample and any acquire/recreate retry; an unshown attempt consumes no slot.
-        const bool disk_sample = capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
+        // LOCAL: a burst a shim asked for (capture_trigger.h): every 10th frame, at most 24 files, never the ring.
+        const bool burst_sample = capture_to_disk_ && capture_burst_written_ < 24 && presented_ % 10 == 0 &&
+                                  rt::capture_trigger::burst_active();
+        const int level_milli = rt::capture_trigger::g_level_milli.load();
+        const bool level_sample = capture_to_disk_ && level_milli > 0 && capture_level_written_ < 120 && presented_ % 6 == 0;
+        const bool disk_sample = burst_sample || level_sample || (capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
                                  presented_ >= std::uint64_t(capture_after_) &&
                                  (capture_after_s_ == 0 ||
                                   std::chrono::steady_clock::now() - capture_t0_ >= std::chrono::seconds(capture_after_s_)) &&
-                                 presented_ % std::uint64_t(capture_every_) == 0;
+                                 presented_ % std::uint64_t(capture_every_) == 0);
         const bool inspect = splash_owner_ && capture_ptr_;
         // Merely allocating a temporary splash buffer does not require a copy. In particular, a minimized
         // initial splash can return before taking ownership; later ordinary frames must not become continuous.
@@ -742,7 +748,11 @@ private:
                 captured_extent_ = extent_;
                 captured_format_ = format_;
                 captured_trace_image_ = trace_image;
-                if (disk_sample) pending_capture_ = frame.done;
+                if (disk_sample) {
+                    pending_capture_ = frame.done;
+                    pending_burst_ = burst_sample;
+                    pending_level_milli_ = level_sample && !burst_sample ? level_milli : 0;
+                }
             }
         }
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
@@ -1602,7 +1612,12 @@ private:
         }
         if (capture_repeat_) note_capture_repeat(number, extent, rgb);
         char name[64];
-        if (capture_ring_)
+        if (pending_level_milli_)
+            std::snprintf(name, sizeof name, "lvl%05d_%03llu.ppm", pending_level_milli_,
+                          static_cast<unsigned long long>(capture_level_written_));
+        else if (pending_burst_)
+            std::snprintf(name, sizeof name, "picker_%03llu.ppm", static_cast<unsigned long long>(capture_burst_written_));
+        else if (capture_ring_)
             std::snprintf(name, sizeof name, "ring_%03llu.ppm",
                           static_cast<unsigned long long>(capture_written_ % std::uint64_t(capture_limit_)));
         else
@@ -1627,7 +1642,9 @@ private:
             index << "frame " << number << " format " << int(format) << " (" << capture_format_name(format)
                   << ") extent " << extent.width << 'x' << extent.height << " mean rgb " << std::fixed
                   << std::setprecision(2) << mean[0] << ' ' << mean[1] << ' ' << mean[2] << '\n';
-        ++capture_written_;
+        if (pending_level_milli_) ++capture_level_written_;
+        else if (pending_burst_) ++capture_burst_written_;
+        else ++capture_written_;
         std::fprintf(stderr, "[rt] present: capture %s (%ux%u, mean rgb %.2f %.2f %.2f, %.1f ms)\n", name, extent.width,
                      extent.height, mean[0], mean[1], mean[2],
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -1977,6 +1994,10 @@ private:
     std::uint64_t capture_history_count_ = 0, capture_repeat_events_ = 0, capture_repeat_frames_ = 0;
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
+    std::uint64_t capture_burst_written_ = 0;  // LOCAL: picker_NNN.ppm files (capture_trigger.h)
+    std::uint64_t capture_level_written_ = 0;  // LOCAL: lvlNNNNN_NNN.ppm files (capture_trigger.h)
+    int pending_level_milli_ = 0;              // the pending capture is one of them: the level in thousandths
+    bool pending_burst_ = false;               // the pending capture is one of them
 
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR_ = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR_ = nullptr;

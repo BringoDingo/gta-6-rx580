@@ -40,6 +40,7 @@
 #include "gameinput_no_sdl.h"
 #include "gameinput_script.h"
 #include "shims.h"
+#include "../src/capture_trigger.h"
 
 using namespace gi;
 namespace script = rt::gameinput::script;
@@ -566,6 +567,18 @@ void take_reading(double seconds, uint64_t timestamp) {
 void update(uint64_t now) {
     State& s = g();
     const double seconds = now > s.origin_us ? (now - s.origin_us) / 1e6 : 0.0;
+    static const bool on_picker = [] {
+        const char* v = std::getenv("LEONIDA_INPUT_ON_PICKER");
+        return v && v[0] == '1';
+    }();
+    static bool picker_pressed = false;
+    if (on_picker && !picker_pressed && script::g_account_picker_seen.load(std::memory_order_relaxed)) {
+        picker_pressed = true;
+        s.script.presses.push_back({script::kButtons[0].bit, 0, seconds, script::kHoldSeconds});
+        s.script.named |= script::kButtons[0].bit;
+        rt::capture_trigger::request_burst(30);  // keep what is on screen now (picker_NNN.ppm)
+        std::fprintf(stderr, "[rt] gameinput: player-select prompt seen (first XUserGetGamertag): A at %.1f s\n", seconds);
+    }
     if (seconds > s.updated_s) {
         std::vector<double> edges;
         for (const script::Press& p : s.script.presses)

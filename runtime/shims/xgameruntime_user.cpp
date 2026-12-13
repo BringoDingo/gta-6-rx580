@@ -31,6 +31,8 @@
 #include <set>
 #include <unordered_set>
 
+#include "gameinput_script.h"
+
 #include <XAsync.h>
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
@@ -460,6 +462,7 @@ bool STDMETHODCALLTYPE user_is_store_user(void*, XUserHandle user) {
 // component is logged with its answer.
 HRESULT STDMETHODCALLTYPE user_get_gamertag(void*, XUserHandle user, XUserGamertagComponent component, size_t size,
                                             char* out, size_t* used) {
+    rt::gameinput::script::g_account_picker_seen.store(true, std::memory_order_relaxed);
     if (used) *used = 0;
     const char* text = nullptr;
     switch (component) {

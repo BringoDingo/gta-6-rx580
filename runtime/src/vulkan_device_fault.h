@@ -12,6 +12,7 @@
 
 #include "compile_gate_policy.h"
 #include "geometry_census.h"  // LOCAL DIAGNOSTIC: LEONIDA_GEOMETRY_CENSUS
+#include "gfx10_descriptors.h"  // LOCAL DIAGNOSTIC: LEONIDA_DESC_LOG
 #include "gpu_profile.h"  // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE
 #include "vulkan_device_markers.h"
 
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <cstring>
 #include <mutex>
@@ -258,6 +260,83 @@ struct CheckpointRecorder {
         set(buffer, reinterpret_cast<const void*>(marker));
     }
 
+    // LOCAL DIAGNOSTIC: LEONIDA_DESC_LOG_PROGRAM=<part>[,<part>...] with LEONIDA_DESC_LOG_OFFSETS=<byte>[,<byte>...]:
+    // for the first 8 dispatches of each shader whose name holds a part, the 8 dwords at (user dword 5) + each offset,
+    // which is where a translated shader's s_load of its second descriptor table reads (table 1 = s5), with the T#'s
+    // FORMAT field (word 1, bits 28:20) and word 7. The names and offsets are the title's: they stay in the
+    // environment, not in the repository. Read-only; an unreadable address is reported, not touched.
+    static void desc_log(const char* shader, const std::array<std::uint32_t, 32>& roots,
+                         const std::array<std::uint32_t, 3>& groups) {
+        static const std::vector<std::string> parts = [] {
+            std::vector<std::string> out;
+            const char* v = std::getenv("LEONIDA_DESC_LOG_PROGRAM");
+            for (std::string t = v ? v : ""; !t.empty();) {
+                const std::size_t c = t.find(',');
+                if (c != 0) out.push_back(t.substr(0, c));
+                if (c == std::string::npos) break;
+                t.erase(0, c + 1);
+            }
+            return out;
+        }();
+        static const std::vector<std::uint64_t> offsets = [] {
+            std::vector<std::uint64_t> out;
+            const char* v = std::getenv("LEONIDA_DESC_LOG_OFFSETS");
+            for (std::string t = v ? v : ""; !t.empty();) {
+                const std::size_t c = t.find(',');
+                if (c != 0) out.push_back(std::strtoull(t.substr(0, c).c_str(), nullptr, 0));
+                if (c == std::string::npos) break;
+                t.erase(0, c + 1);
+            }
+            return out;
+        }();
+        if (parts.empty() || offsets.empty() || !shader) return;
+        bool match = false;
+        for (const std::string& p : parts) match = match || std::strstr(shader, p.c_str()) != nullptr;
+        if (!match) return;
+        static std::mutex mutex;
+        static std::unordered_map<std::string, int> seen;
+        std::lock_guard lock(mutex);
+        // Each distinct group count once (at most 16 a shader) and how often it ran: the thread groups a dispatch
+        // covers, to compare with the size of the image it writes.
+        static std::unordered_map<std::string, std::map<std::array<std::uint32_t, 3>, std::uint64_t>> sizes;
+        auto& by_size = sizes[shader];
+        const bool fresh = by_size.find(groups) == by_size.end();
+        if (fresh && by_size.size() < 16)
+            std::fprintf(stderr, "[rt] dispatch-log: %s new group count %u x %u x %u\n", shader, groups[0], groups[1],
+                         groups[2]);
+        ++by_size[groups];
+        static std::uint64_t counted = 0;
+        if (++counted % 2000 == 0) {
+            for (const auto& [name, m] : sizes)
+                for (const auto& [g, n] : m)
+                    std::fprintf(stderr, "[rt] dispatch-log: %s %u x %u x %u ran %llu times so far\n", name.c_str(), g[0],
+                                 g[1], g[2], static_cast<unsigned long long>(n));
+        }
+        if (seen[shader]++ >= 2) return;
+        for (const std::uint64_t off : offsets) {
+            const std::uintptr_t at = std::uintptr_t(roots[5]) + std::uintptr_t(off);
+            MEMORY_BASIC_INFORMATION mbi{};
+            const bool readable = VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof mbi) == sizeof mbi &&
+                                  mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                                  at + 32 <= std::uintptr_t(mbi.BaseAddress) + mbi.RegionSize;
+            if (!readable) {
+                std::fprintf(stderr, "[rt] desc-log: %s s5=0x%x +0x%llx unreadable\n", shader, roots[5],
+                             static_cast<unsigned long long>(off));
+                continue;
+            }
+            std::uint32_t w[8];
+            std::memcpy(w, reinterpret_cast<const void*>(at), sizeof w);
+            gfx10::Image image{};
+            const bool image_ok = gfx10::is_image(gfx10::ImageWords{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]}) &&
+                                  gfx10::decode(gfx10::ImageWords{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]}, image);
+            std::fprintf(stderr,
+                         "[rt] desc-log: %s s5=0x%x +0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x | format field %u "
+                         "word7 %08x%s\n",
+                         shader, roots[5], static_cast<unsigned long long>(off), w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+                         w[7], (w[1] >> 20) & 0x1FFu, w[7], image_ok ? " (a valid T#)" : " (not a valid T#)");
+        }
+    }
+
     void dispatch(VkCommandBuffer buffer, std::size_t command, VkPipeline pipeline, std::uintptr_t id,
                   const std::array<std::uint32_t, 32>& roots, std::array<std::uint32_t, 3> groups,
                   bool indirect = false, std::uintptr_t args = 0, std::uint64_t offset = 0,
@@ -265,6 +344,7 @@ struct CheckpointRecorder {
                   std::uint32_t max_count = 0, std::uint32_t stride = 0) const {
         const auto names = pipeline_names.find(id);
         const char* shader = names != pipeline_names.end() ? names->second[0] : nullptr;
+        desc_log(shader, roots, groups);
         const std::uint64_t seq =
             submission.dispatch_seq ? submission.dispatch_seq->fetch_add(1, std::memory_order_relaxed) + 1 : 0;
         submission.append_dispatch({submission.execute_call, submission.queue, submission.queue_kind, list, command,

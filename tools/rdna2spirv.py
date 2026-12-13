@@ -72,6 +72,49 @@ DESCRIPTOR_HASH = "fnv1a"
 # the old modules' code byte for byte (docs/design.md, "Images and samplers (T# dimension)").
 DESCRIPTOR_TABLES = ("plain", "tagged")
 DESCRIPTOR_TABLE = "tagged"
+# LOCAL EXPERIMENT (LEONIDA_XLAT_UNIFORM_SLOAD=1): the address words of s_load/s_buffer_load are SGPRs, so the same in
+# every lane; OpGroupNonUniformBroadcastFirst makes that explicit so the driver can keep the 64-bit address and the
+# load in scalar registers instead of per-lane ones. Not part of the module's meta: compare VGPR counts before using.
+UNIFORM_SLOAD = os.environ.get("LEONIDA_XLAT_UNIFORM_SLOAD") == "1"
+
+
+def _ambient_config():
+    """LEONIDA_XLAT_AMBIENT=<level>, with LEONIDA_XLAT_AMBIENT_PROGRAM=<part of a container name> and
+    LEONIDA_XLAT_AMBIENT_SLOT=<byte offset>: a stand-in for the indirect light the title traces rays for. In a program
+    whose container holds that name, the image stores whose descriptor an s_load of the offset (from a descriptor
+    table pointer) put in its SGPRs are raised to a constant level: see Gen.ambient_raise. Off unless all three are
+    given and the level is above 0. The name and the offset are the title's: they belong in the local patch list,
+    not in the repository."""
+    try:
+        level = float(os.environ.get("LEONIDA_XLAT_AMBIENT") or 0)
+        slot = int(os.environ.get("LEONIDA_XLAT_AMBIENT_SLOT") or "0", 0)
+    except ValueError:
+        return None
+    part = (os.environ.get("LEONIDA_XLAT_AMBIENT_PROGRAM") or "").encode()
+    if not (level > 0 and math.isfinite(level) and part and slot > 0):
+        return None
+    return level, part, slot
+
+
+AMBIENT = _ambient_config()
+AMBIENT_MAX = 65408.0       # the largest value an R9G9B9E5 texel holds
+AMBIENT_TINT = (1.0, 0.98, 0.94)
+def _ambient_most():
+    """LEONIDA_XLAT_AMBIENT_MOST=<n>: what the title's own light may be, as a multiple of the stand-in (default 4).
+    0 puts no bound on it: the output is the larger of the title's value and the level, with bad values cleaned."""
+    try:
+        v = float(os.environ.get("LEONIDA_XLAT_AMBIENT_MOST") or 4.0)
+    except ValueError:
+        return 4.0
+    return v if v >= 0 and math.isfinite(v) else 4.0
+
+
+# LEONIDA_XLAT_AMBIENT_TAG=1: a diagnostic. The float store at the offset writes a pure green (0, 30, 0) and the packed
+# store at offset + 0x20 a pure blue (an R9G9B9E5 word, 30 in blue), so one run shows which path feeds which surface.
+AMBIENT_TAG = os.environ.get("LEONIDA_XLAT_AMBIENT_TAG") == "1"
+AMBIENT_TAG_FLOAT = (0.0, 30.0, 0.0)
+AMBIENT_TAG_PACKED = 0xA7800000     # R9G9B9E5: exponent 20 (bias 15), blue mantissa 480 -> 480 / 512 * 2^5 = 30
+AMBIENT_MOST = _ambient_most()   # what the title's own light may be, as a multiple of the stand-in; 0: unbounded
 # The kind word's bit positions, shared with runtime/src/descriptor_table.h.
 DESC_SAMPLED_BIT = 0     # bit i: the index is bound in dimension i's sampled array
 DESC_STORAGE_BIT = 8     # bit 8 + i: ... in its storage arrays (dimensions 0..4 have them)
@@ -481,6 +524,10 @@ class Unsupported(Exception):
 
 
 class Gen:
+    ambient = None        # (level, container part, table offset) in a program the stand-in raises (_ambient_config)
+    ambient_regs = None   # SGPR -> True: the first of 8 holds the descriptor the stand-in raises stores to
+    ambient_stores = 0    # image stores that carry the stand-in
+
     def __init__(self, stage, hoist_reg_ptrs=False, cache_active=False):
         self.stage = stage
         self.descriptor_hash = DESCRIPTOR_HASH
@@ -701,6 +748,9 @@ class Gen:
     def store_reg(self, kind, r, val):
         if kind == "sgpr":
             self.sgpr_imm.pop(r, None)
+            if self.ambient_regs:        # an SGPR block the stand-in marks is no longer that descriptor
+                for k in [k for k in self.ambient_regs if k <= r < k + 8]:
+                    del self.ambient_regs[k]
             self.x_tok[("sgpr", r)] = val
             if self.desc_cache:          # every write to the %sgpr array comes through here (see desc_lookup_sgpr)
                 self.desc_cache = {k: v for k, v in self.desc_cache.items() if not (k[0] <= r < k[0] + k[1])}
@@ -13302,6 +13352,13 @@ class Gen:
                 raise Unsupported("s_load without 64-bit pointer")
         lo, hi = load_slot(base_slots[0]), load_slot(base_slots[1])
         word1 = hi
+        if UNIFORM_SLOAD and not self.emulate and not self.wave32_half and base.get("t") != "vcc":
+            word1 = self.tmp()
+            self.emit(f"{word1} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {hi}")
+            b_lo = self.tmp()
+            self.emit(f"{b_lo} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {lo}")
+            self.uses_bcast_first = True
+            lo, hi = b_lo, word1
         if sbuf:
             m = self.tmp()
             self.emit(f"{m} = OpBitwiseAnd %uint {hi} {self.cu(0xFFFF)}")
@@ -13442,6 +13499,46 @@ class Gen:
                 store_slot(d["r"][i], v)
             else:
                 self.store_reg("sgpr", d["r"] + i, v)
+        if (self.ambient and not sbuf and n in (8, 16) and d["k"] == "sgpr" and reg is None and
+                (imm == self.ambient[2] or (AMBIENT_TAG and imm == self.ambient[2] + 0x20))):
+            # The descriptor the stand-in raises: the first 8 dwords of this load (an x16 holds a second one after).
+            # "a": the float store's; "b" (tag mode only): the packed alias's.
+            if self.ambient_regs is None:
+                self.ambient_regs = {}
+            self.ambient_regs[d["r"]] = "a" if imm == self.ambient[2] else "b"
+
+    def ambient_raise(self, fv):
+        """The stand-in's light at one store of the light image: the title's own value (a NaN, an infinity or a
+        negative counts as 0, a magenta probe as 0, and the rest is held to AMBIENT_MOST times the level) raised to
+        the level. Every operation is finite on every input, so no NaN is ever written. fv: four %float ids."""
+        level = self.ambient[0]
+        found = [level * t for t in AMBIENT_TINT]
+        top = max(sum(f * w for f, w in zip(found, (0.2126, 0.7152, 0.0722))) * AMBIENT_MOST, 1e-6)
+
+        def ext(name, *xs):
+            t = self.tmp()
+            self.emit(f"{t} = OpExtInst %float %glsl {name} {' '.join(xs)}")
+            return t
+
+        def op(name, ty, *xs):
+            t = self.tmp()
+            self.emit(f"{t} = {name} {ty} {' '.join(xs)}")
+            return t
+
+        zero, cap = self.fconst(0.0), self.fconst(AMBIENT_MAX)
+        r, g, b = (ext("NMin", ext("NMax", fv[c], zero), cap) for c in range(3))   # NaN -> 0
+        lo, hi = ext("FMin", r, b), ext("FMax", r, b)
+        magenta = op("OpLogicalAnd", "%bool", op("OpFOrdLessThan", "%bool", g, op("OpFMul", "%float", self.fconst(0.5), lo)),
+                     op("OpFOrdGreaterThan", "%bool", hi, self.fconst(0.02)))
+        r, g, b = (op("OpSelect", "%float", magenta, zero, c) for c in (r, g, b))
+        has = op("OpFAdd", "%float", op("OpFAdd", "%float", op("OpFMul", "%float", self.fconst(0.2126), r),
+                                       op("OpFMul", "%float", self.fconst(0.7152), g)),
+                 op("OpFMul", "%float", self.fconst(0.0722), b))
+        if AMBIENT_MOST > 0:
+            scale = ext("FMin", self.fconst(1.0), op("OpFDiv", "%float", self.fconst(top), ext("FMax", has, self.fconst(1e-6))))
+            r, g, b = (op("OpFMul", "%float", c, scale) for c in (r, g, b))
+        out = [ext("FMax", c, self.fconst(f)) for c, f in zip((r, g, b), found)]
+        return out + list(fv[3:])
 
     # ---- images: T#/S# -> bindless index through a runtime-filled hash table ----
     # Table layout (storage buffer, set 0 binding 2): uint mask; then entries of 10 uints:
@@ -15130,6 +15227,13 @@ class Gen:
             uv = vals
             sv = [self.as_int(v) for v in vals]
         coords = [self.as_int(c) for c in raw[:nc]]
+        which = self.ambient_regs.get(a[2]["r"]) if self.ambient and self.ambient_regs and a[2]["k"] == "sgpr" else None
+        if which == "a" and di == 0 and (dmask & 7) == 7:
+            fv = ([self.fconst(c) for c in AMBIENT_TAG_FLOAT] + list(fv[3:])) if AMBIENT_TAG else self.ambient_raise(fv)
+            self.ambient_stores += 1
+        elif which == "b" and di == 0 and dmask == 0xF:
+            uv = [self.cu(AMBIENT_TAG_PACKED)] + list(uv[1:])
+            self.ambient_stores += 1
         idx, kind = self.desc_lookup_sgpr(a[2], 8)
         idx = self.desc_storage_index(idx, kind, view_dim)
         t1 = self.sgpr_word(a[2], 1)
@@ -19413,6 +19517,12 @@ def _translate(path):
         check_printed_encodings(path, info)
     insns = lower_final_halts(insns)
     g = Gen(stage, hoist_reg_ptrs=True, cache_active=True)
+    if AMBIENT and stage == "cs":
+        try:
+            if AMBIENT[1] in shader_container(path, info["name"]):
+                g.ambient = AMBIENT
+        except Unsupported:
+            pass
     g.vcc_scalar_pointer = any(i["op"].startswith("s_load_dword") and len(i["args"]) >= 2 and
                                i["args"][1].get("t") == "vcc" for i in insns)
     g.exec_static_true = not any(writes_exec(i) for i in insns)
@@ -20660,6 +20770,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         if g.uses_pc_tail:
             m["pc_tail"] = {"set": PC_TAIL_SET, "binding": PC_TAIL_BINDING,
                             "bytes": 24 if getattr(g, "msc_layout", None) else 16}
+    if g.ambient_stores:
+        m["ambient_raise"] = {"level": g.ambient[0], "stores": g.ambient_stores}
     if g.ms:
         m["local_size"] = list(g.ms["size"])
         if g.ms_serial:     # the program's thread count stays in local_size; the module declares 64 invocations

@@ -893,6 +893,13 @@ int main(int argc, char** argv) {
         if (!info) {
             std::fprintf(stderr, "no vkGetShaderInfoAMD on this device\n");
         } else {
+            // The driver's register use of the fragment stage, one line a run (stderr): "vgprs=N sgprs=N scratch=N".
+            VkShaderStatisticsInfoAMD stats{};
+            std::size_t stats_size = sizeof(stats);
+            if (info(dev, pipe, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &stats_size, &stats) == VK_SUCCESS)
+                std::fprintf(stderr, "shader-stats: vgprs=%u sgprs=%u scratch=%u lds=%u\n", stats.resourceUsage.numUsedVgprs,
+                             stats.resourceUsage.numUsedSgprs, unsigned(stats.resourceUsage.scratchMemUsageInBytes),
+                             unsigned(stats.resourceUsage.ldsUsageSizeInBytes));
             std::size_t n = 0;
             if (info(dev, pipe, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &n, nullptr) != VK_SUCCESS || !n) {
                 std::fprintf(stderr, "vkGetShaderInfoAMD: no disassembly\n");

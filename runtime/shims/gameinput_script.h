@@ -14,6 +14,7 @@
 // kMaxHoldSeconds) are counted as rejected.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,11 @@
 namespace rt::gameinput::script {
 
 constexpr double kHoldSeconds = 0.3;
+
+// LEONIDA_INPUT_ON_PICKER=1: press A once, at once, when the title's player-select prompt appears, instead of at a
+// fixed time. The prompt shows "<gamertag> (A)", so xgameruntime_user.cpp sets this on the title's first
+// XUserGetGamertag call. Read by the pad of a build without SDL3 (gameinput_no_sdl.cpp).
+inline std::atomic<bool> g_account_picker_seen{false};
 constexpr double kMaxHoldSeconds = 600;  // a typo such as b@10:1100 should not hold B for the whole run
 
 // One scriptable button: its name in the script and the press log, its GameInput gamepad bit, and its SDL3

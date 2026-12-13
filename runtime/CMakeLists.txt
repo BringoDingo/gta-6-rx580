@@ -2200,6 +2200,9 @@ if(TARGET Vulkan::Headers)
   add_executable(gpu_profile_idle_test test/gpu_profile_idle_test.cpp)
   target_link_libraries(gpu_profile_idle_test PRIVATE Vulkan::Headers)
   add_test(NAME gpu_profile_idle COMMAND gpu_profile_idle_test)
+  # The indirect-light stand-in pass's host packing and level file parse (src/ambient_level.h).
+  add_executable(ambient_level_test test/ambient_level_test.cpp)
+  add_test(NAME ambient_level COMMAND ambient_level_test)
   # The compute input probe's settings: slots, pointer hops, heap record specs, sampling (shims/compute_probe_specs.h).
   add_executable(compute_probe_specs_test test/compute_probe_specs_test.cpp)
   add_test(NAME compute_probe_specs COMMAND compute_probe_specs_test)
