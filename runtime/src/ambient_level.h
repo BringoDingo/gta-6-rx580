@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace rt::ambient {
@@ -28,6 +29,13 @@ inline std::uint32_t e5_pack(double r, double g, double b) {
     }
     const auto m = [&](double c) { return std::uint32_t(std::min(int(c * scale + 0.5), 511)); };
     return m(r) | (m(g) << 9) | (m(b) << 18) | (std::uint32_t(e) << 27);
+}
+
+// The bits of a float32: the level times the tint is pushed to the pass as three of these.
+inline std::uint32_t float_bits(float x) {
+    std::uint32_t b;
+    std::memcpy(&b, &x, sizeof b);
+    return b;
 }
 
 // A level from the text of a level file: one number, in (0, kMaxLevel], surrounded by white space. False for anything

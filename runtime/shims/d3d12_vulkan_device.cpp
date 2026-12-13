@@ -14942,7 +14942,7 @@ public:
                 ambient_ = std::make_shared<AmbientPass::State>();
                 pipeline_.after = &PipelineState::ambient_thunk;
                 pipeline_.after_context = this;
-                pipeline_.after_word = AmbientPass::get()->word_source();
+                pipeline_.after_words = AmbientPass::get()->words_source();
                 std::fprintf(stderr, "[ambient] the pass follows %s\n", entry->name.c_str());
             }
         if (!pipeline_.skipped) order_install(pipeline_.requested, pipeline_.request_context, 'c', entry->name);
@@ -15701,12 +15701,14 @@ private:
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0,
                             nullptr);
         if (st->want_next.exchange(false)) ambient_record_readback(cb, vk, roots, st, n, 1);
+        ambient_census(cb, vk, roots, st, n, false);
         run(st->pipeline.load(), pass->groups_x(), pass->groups_y(), 1);
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0,
                             nullptr, 0, nullptr);
+        ambient_census(cb, vk, roots, st, n, true);
         if (n < 2 || (n % 400 == 0 && st->readback_count < 20)) ambient_record_readback(cb, vk, roots, st, n, 0);
     }
 
@@ -15750,6 +15752,183 @@ private:
             return host;
         }
         return nullptr;
+    }
+
+    // The Vulkan image a console address of a T# names, with its format and size; false when none is found.
+    bool ambient_find_image(std::uint64_t at, VkImage& image, VkFormat& format, std::uint32_t& w, std::uint32_t& h) {
+        const char* how = "";
+        const std::uint8_t* host = ambient_host_words(at, how);
+        if (!host) return false;
+        std::uint32_t t[8];
+        std::memcpy(t, host, sizeof t);
+        namespace g = leonida::gfx10;
+        const g::ImageWords words{t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]};
+        g::Image img{};
+        if (!g::is_image(words) || !g::decode(words, img)) return false;
+        std::unique_lock lock(device_.descriptor_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        auto found = device_.images_by_address.find(img.address);
+        if (found == device_.images_by_address.end())
+            if (const std::uint64_t other = leonida::title_gpu_views::other_view(img.address))
+                found = device_.images_by_address.find(other);
+        if (found == device_.images_by_address.end()) return false;
+        const Resource* r = static_cast<const Resource*>(found->second);
+        image = r->descriptor_image();
+        format = r->format();
+        w = img.width;
+        h = img.height;
+        return image != VK_NULL_HANDLE;
+    }
+
+    static constexpr unsigned kCensusX = 48, kCensusY = 27, kCensusN = kCensusX * kCensusY;
+
+    // LOCAL DIAGNOSTIC: counts what the pass does, from a dense grid (48x27) of sample points of the light image read
+    // right before the pass (phase 0, with the title's mask image at the same points) and right after it (phase 1). The
+    // counts are logged once the submission holding the copies has completed. Sampled runs only (every 150th, 40 times).
+    void ambient_census(VkCommandBuffer cb, const leonida::ReplayFunctions& vk, const std::array<std::uint32_t, 32>& roots,
+                        const std::shared_ptr<AmbientPass::State>& stp, std::uint64_t run, bool post) {
+        AmbientPass* const pass = AmbientPass::get();
+        AmbientPass::State& st = *stp;
+        if (st.census_failed || pass->mask_offset() == ~0ull || pass->offsets().empty() || !vk.copy_image_to_buffer) return;
+        auto& dvk = device_.context->vk;
+        constexpr VkDeviceSize section = VkDeviceSize(kCensusN) * 16;
+        const auto regions = [&](unsigned slot, std::uint32_t w, std::uint32_t h) {
+            std::vector<VkBufferImageCopy> r(kCensusN);
+            for (unsigned i = 0; i < kCensusN; ++i) {
+                VkBufferImageCopy& c = r[i];
+                c = {};
+                c.bufferOffset = slot * section + VkDeviceSize(i) * 16;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageOffset = {std::int32_t(w * (2 * (i % kCensusX) + 1) / (2 * kCensusX)),
+                                 std::int32_t(h * (2 * (i / kCensusX) + 1) / (2 * kCensusY)), 0};
+                c.imageExtent = {1, 1, 1};
+            }
+            return r;
+        };
+        if (!post) {
+            st.census_armed = false;
+            if (st.census_busy || run % 150 != 0 || st.census_count >= 40) return;
+            VkImage light = VK_NULL_HANDLE, mask = VK_NULL_HANDLE;
+            VkFormat lf = VK_FORMAT_UNDEFINED, mf = VK_FORMAT_UNDEFINED;
+            std::uint32_t lw = 0, lh = 0, mw = 0, mh = 0;
+            if (!ambient_find_image(std::uint64_t(roots[5]) + pass->offsets().back(), light, lf, lw, lh) ||
+                !ambient_find_image(std::uint64_t(roots[4]) + pass->mask_offset(), mask, mf, mw, mh) || mw < lw || mh < lh)
+                return;
+            if (!st.census) {
+                VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                create.size = 3 * section;
+                create.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                VkMemoryRequirements requirements{};
+                void* mapped = nullptr;
+                if (dvk.vkCreateBuffer(device_.info.device, &create, nullptr, &st.census) != VK_SUCCESS) st.census_failed = true;
+                else {
+                    dvk.vkGetBufferMemoryRequirements(device_.info.device, st.census, &requirements);
+                    st.census_memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, nullptr, false);
+                    if (!st.census_memory || dvk.vkBindBufferMemory(device_.info.device, st.census, st.census_memory, 0) != VK_SUCCESS ||
+                        dvk.vkMapMemory(device_.info.device, st.census_memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+                        st.census_failed = true;
+                    else st.census_map = static_cast<std::uint8_t*>(mapped);
+                }
+                if (st.census_failed) {
+                    std::fprintf(stderr, "[ambient] census buffer could not be made\n");
+                    return;
+                }
+            }
+            std::memset(st.census_map, 0, 3 * section);
+            const auto pre = regions(0, lw, lh);
+            vk.copy_image_to_buffer(cb, light, VK_IMAGE_LAYOUT_GENERAL, st.census, std::uint32_t(pre.size()), pre.data());
+            const auto msk = regions(2, lw, lh);
+            vk.copy_image_to_buffer(cb, mask, VK_IMAGE_LAYOUT_GENERAL, st.census, std::uint32_t(msk.size()), msk.data());
+            st.census_light = light;
+            st.census_w = lw;
+            st.census_h = lh;
+            st.census_armed = true;
+            return;
+        }
+        if (!st.census_armed) return;
+        st.census_armed = false;
+        const auto after = regions(1, st.census_w, st.census_h);
+        vk.copy_image_to_buffer(cb, st.census_light, VK_IMAGE_LAYOUT_GENERAL, st.census, std::uint32_t(after.size()),
+                                after.data());
+        VkMemoryBarrier host_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk.pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_read, 0, nullptr, 0,
+                            nullptr);
+        st.census_busy = true;
+        ++st.census_count;
+        const std::uint64_t ticket = device_.context->submitted_retire_ticket() + 1;
+        DeviceState* const device = &device_;
+        const std::shared_ptr<AmbientPass::State> keep = stp;
+        float level[3];
+        pass->level_floats(level);
+        const double ceiling = pass->ceiling();
+        std::thread([device, keep, ticket, run, level, ceiling]() {
+            auto& ctx = *device->context;
+            std::uint64_t want = ticket;
+            bool reached = false;
+            for (int i = 0; i < 1200; ++i) {
+                const std::uint64_t done = ctx.completed_retire_ticket();
+                if (done >= want) {
+                    const std::uint64_t now_submitted = ctx.submitted_retire_ticket();
+                    if (done >= now_submitted) { reached = true; break; }
+                    want = now_submitted;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            const std::uint8_t* base = keep->census_map;
+            constexpr std::size_t sec = std::size_t(kCensusN) * 16;
+            unsigned filled = 0, filled_ok = 0, caught = 0, raised = 0, kept_n = 0, junk_resolved = 0, junk_skipped = 0, wrong = 0;
+            const std::uint32_t level_word = rt::ambient::e5_pack(level[0], level[1], level[2]);
+            for (unsigned i = 0; i < kCensusN; ++i) {
+                std::uint32_t pre, post;
+                std::memcpy(&pre, base + i * 16, 4);
+                std::memcpy(&post, base + sec + i * 16, 4);
+                bool resolved = false;
+                for (unsigned b = 0; b < 16; ++b) resolved |= base[2 * sec + i * 16 + b] != 0;
+                const double scale = std::ldexp(1.0, int(pre >> 27) - 24);
+                const double c[3] = {(pre & 511) * scale, ((pre >> 9) & 511) * scale, ((pre >> 18) & 511) * scale};
+                if (!resolved) {
+                    ++filled;
+                    if ((pre >> 27) == 31) ++junk_skipped;
+                    const double ps = std::ldexp(1.0, int(post >> 27) - 24);
+                    const double got[3] = {(post & 511) * ps, ((post >> 9) & 511) * ps, ((post >> 18) & 511) * ps};
+                    bool ok = true;
+                    for (int k = 0; k < 3; ++k) ok = ok && std::fabs(got[k] - level[k]) <= level[k] * 0.004 + 1e-6;
+                    if (ok) ++filled_ok; else ++wrong;
+                    continue;
+                }
+                if ((pre >> 27) == 31) ++junk_resolved;
+                const bool over = c[0] > ceiling || c[1] > ceiling || c[2] > ceiling;
+                double expected[3];
+                if (over) {
+                    ++caught;
+                    for (int k = 0; k < 3; ++k) expected[k] = level[k];
+                } else {
+                    if (c[0] < level[0] || c[1] < level[1] || c[2] < level[2]) ++raised; else ++kept_n;
+                    for (int k = 0; k < 3; ++k) expected[k] = std::max(c[k], double(level[k]));
+                }
+                // By value, not bits: R9G9B9E5 can hold one colour in more than one word.
+                const double ps = std::ldexp(1.0, int(post >> 27) - 24);
+                const double got[3] = {(post & 511) * ps, ((post >> 9) & 511) * ps, ((post >> 18) & 511) * ps};
+                for (int k = 0; k < 3; ++k)
+                    if (std::fabs(got[k] - expected[k]) > expected[k] * 0.004 + 1e-6) {
+                        ++wrong;
+                        break;
+                    }
+            }
+            const unsigned resolved_n = kCensusN - filled;
+            std::fprintf(stderr,
+                         "[ambient] run %llu census of %u points%s: skipped by the title (mask 0) and filled %u (%.1f%%; %u of "
+                         "them hold exponent 31), over the ceiling %u, raised to the floor %u, kept %u of %u resolved "
+                         "(%u of those hold exponent 31); the pass's result differs from the expected value (compared by value) at %u points\n",
+                         static_cast<unsigned long long>(run), kCensusN, reached ? "" : " [ticket never completed: unreliable]",
+                         filled, 100.0 * filled / kCensusN, junk_skipped, caught, raised, kept_n, resolved_n, junk_resolved, wrong);
+            (void)filled_ok;
+            keep->census_busy = false;
+        }).detach();
     }
 
     // 16 single texels, a 4x4 grid across the image the pass writes (the image of the descriptor at the LAST of the

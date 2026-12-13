@@ -933,7 +933,7 @@ struct ComputePipeline {
                   const std::function<void(VkPipeline, std::uint32_t, std::uint32_t, std::uint32_t)>& run,
                   const std::array<std::uint32_t, 32>& user_data) = nullptr;
     void* after_context = nullptr;
-    const std::atomic<std::uint32_t>* after_word = nullptr;  // pushed as user SGPR 31 for the after hook's dispatch
+    const std::atomic<std::uint32_t>* after_words = nullptr;  // four words pushed as user SGPRs 28..31 for the after hook's dispatch
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -6020,9 +6020,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 record(p.pipeline.pipeline);
             if (p.pipeline.after) {
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::ambient);
-                // The pass's own constant: user SGPR 31, which the program just recorded did not see (it is already
-                // recorded) and the pass reads.
-                if (p.pipeline.after_word) data.s[31] = p.pipeline.after_word->load(std::memory_order_relaxed);
+                // The pass's own constants: user SGPRs 28..31, which the program just recorded did not see (it is
+                // already recorded) and the pass reads.
+                if (p.pipeline.after_words)
+                    for (unsigned i = 0; i < 4; ++i)
+                        data.s[28 + i] = p.pipeline.after_words[i].load(std::memory_order_relaxed);
                 p.pipeline.after(p.pipeline.after_context, command_buffer, vk, record_groups, dispatch->user_data);
             }
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);

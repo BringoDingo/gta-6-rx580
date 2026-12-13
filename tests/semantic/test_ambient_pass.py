@@ -75,7 +75,7 @@ class Packing(unittest.TestCase):
 
 class Listing(unittest.TestCase):
     LEVEL = 0.3
-    ARGS = dict(cb_desc=0x380, cb_dims=0x10, packed_desc=0x2E0)
+    ARGS = dict(cb_desc=0x380, cb_dims=0x10, packed_desc=0x2E0, mask_desc=0xAC0)
 
     def fssm(self):
         buf = bytearray(0x160)
@@ -104,29 +104,183 @@ class Listing(unittest.TestCase):
             subprocess.run([spirv_as, "--target-env", "vulkan1.2", asm, "-o", binary], check=True)
             subprocess.run([spirv_val, "--target-env", "vulkan1.2", binary], check=True)
 
-    def test_translates_with_one_store(self):
+    def test_translates_with_one_store_view_set(self):
         spv = self.translate()
         # One store (the packed image's), written through the float, uint and sint view the descriptor's format picks
         # at run time.
         self.assertEqual(spv.count("OpImageWrite"), 3)
 
-    def test_the_texel_word_is_the_pushed_user_sgpr_not_a_constant(self):
+    def test_reads_the_image_then_writes_it_with_the_level_as_a_floor(self):
         text = ap.listing(**self.ARGS)
-        self.assertIn("v_mov_b32_e32 v12, s31", text)
+        self.assertIn("image_load v16, v[2:3], s[40:47] dmask:0x1", text)
+        self.assertEqual(text.count("image_store"), 1)
+        self.assertLess(text.index("image_load"), text.index("image_store"))
         self.assertIn("s_load_dwordx8 s[40:47], s[8:9], 0x2e0", text)
         self.assertNotIn("s_cmp", text)  # no branch on a flag: one packed store
-        self.assertEqual(text.count("image_store"), 1)
+        # the level is the three SGPRs the runtime pushes
+        for r in ("s29", "s30", "s31"):
+            self.assertIn(r + ",", text)
 
-    def test_word_is_pushed_in_user_sgpr_31_by_the_translator(self):
-        # The translator loads s31 from push dword 31 at entry (every stage but a mesh shader's), and the program
-        # never writes it: the runtime's constant reaches the store.
+    def test_translates_with_a_load_and_a_store(self):
         spv = self.translate()
-        self.assertIn("OpImageWrite", spv)
+        self.assertIn("OpImageFetch", spv)  # a load of the image, the title's way
+        self.assertEqual(spv.count("OpImageWrite"), 3)
 
     def test_offsets_are_arguments(self):
-        text = ap.listing(cb_desc=0x100, cb_dims=0x20, packed_desc=0xA0)
+        text = ap.listing(cb_desc=0x100, cb_dims=0x20, packed_desc=0xA0, mask_desc=0x40)
         self.assertNotIn("0x2e0", text)
         self.assertIn("s_load_dwordx8 s[40:47], s[8:9], 0xa0", text)
+
+
+class FloorArithmetic(unittest.TestCase):
+    """The per-pixel arithmetic of the listing (ambient_pass.floor_lines), run by a small interpreter of the few
+    instructions it uses, against e5_unpack / e5_pack: max(texel, level) per channel, packed again."""
+
+    @staticmethod
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    def run_lines(self, word, level, ceiling=1.0e9, resolved=True):
+        import re
+        reg = {"vcc_lo": 0}
+        reg["s28"] = ap.f32_bits(ceiling)
+        reg["s22"] = 1 if resolved else 0
+        for i, v in enumerate(level):
+            reg[f"s{29 + i}"] = ap.f32_bits(v)
+        reg["v16"] = word   # the image is R32_UINT: the load returns the raw word
+
+        def val(tok):
+            if tok in reg:
+                return reg[tok]
+            if tok == "0.5":
+                return ap.f32_bits(0.5)
+            return int(tok, 0) & 0xFFFFFFFF
+
+        fl = lambda b: struct.unpack("<f", struct.pack("<I", b & 0xFFFFFFFF))[0]
+        sg = lambda b: b - (1 << 32) if b & 0x80000000 else b
+        for line in ap.floor_lines():
+            op, args = line.split(None, 1)
+            a = [x.strip() for x in args.split(",")]
+            op = op.replace("_e32", "").replace("_e64", "")
+            d, s = a[0], [val(x) for x in a[1:]]
+            if op == "v_and_b32": r = s[0] & s[1]
+            elif op == "v_bfe_u32": r = (s[0] >> s[1]) & ((1 << s[2]) - 1)
+            elif op == "v_lshrrev_b32": r = s[1] >> s[0]
+            elif op == "v_lshlrev_b32": r = (s[1] << s[0]) & 0xFFFFFFFF
+            elif op == "v_add_nc_u32": r = (s[0] + s[1]) & 0xFFFFFFFF
+            elif op == "v_sub_nc_u32": r = (s[0] - s[1]) & 0xFFFFFFFF
+            elif op == "v_cvt_f32_u32": r = ap.f32_bits(float(s[0]))
+            elif op == "v_cvt_u32_f32": r = int(fl(s[0])) & 0xFFFFFFFF
+            elif op == "v_mul_f32": r = ap.f32_bits(self.f32(fl(s[0]) * fl(s[1])))
+            elif op == "v_add_f32": r = ap.f32_bits(self.f32(fl(s[0]) + fl(s[1])))
+            elif op == "v_max_f32": r = ap.f32_bits(max(fl(s[0]), fl(s[1])))
+            elif op == "v_min_f32": r = ap.f32_bits(min(fl(s[0]), fl(s[1])))
+            elif op == "v_max_i32": r = max(sg(s[0]), sg(s[1])) & 0xFFFFFFFF
+            elif op == "v_min_i32": r = min(sg(s[0]), sg(s[1])) & 0xFFFFFFFF
+            elif op == "v_min_u32": r = min(s[0], s[1])
+            elif op == "v_or_b32": r = s[0] | s[1]
+            elif op == "v_mov_b32": r = s[0]
+            elif op == "v_cmp_lt_f32":
+                reg["vcc_lo"] = 1 if fl(s[0]) < fl(s[1]) else 0
+                continue
+            elif op == "v_cmp_le_f32":
+                reg["vcc_lo"] = 1 if fl(s[0]) <= fl(s[1]) else 0
+                continue
+            elif op == "v_cndmask_b32":
+                r = s[1] if (reg[a[3]] if len(a) > 3 else reg["vcc_lo"]) else s[0]
+            else:
+                self.fail("the interpreter does not know " + op)
+            reg[d] = r & 0xFFFFFFFF
+        return reg["v12"]
+
+    def expect(self, word, level, ceiling=1.0e9, resolved=True):
+        got = self.run_lines(word, level, ceiling, resolved)
+        if not resolved:
+            want = ap.e5_pack(*(self.f32(l) for l in level))
+            self.assertEqual(got, want)
+            return got
+        old = ap.e5_unpack(word)
+        want = ap.e5_pack(*((self.f32(l) if o > ceiling else max(o, self.f32(l))) for o, l in zip(old, level)))
+        self.assertEqual(got, want, f"word {word:#010x} level {level}: {got:#010x} != {want:#010x}")
+        return got
+
+    def test_dark_texels_are_lifted_to_the_level(self):
+        level = (0.3, 0.294, 0.282)
+        for word in (0, 0x00000001, 0x08020100, 0x0c000000):
+            got = self.expect(word, level)
+            for g, l in zip(ap.e5_unpack(got), level):
+                self.assertAlmostEqual(g, l, delta=l * 0.01)
+
+    def test_bright_texels_keep_their_light(self):
+        level = (0.3, 0.294, 0.282)
+        word = ap.e5_pack(5.0, 3.0, 1.0)
+        self.assertEqual(self.run_lines(word, level), word)
+        word = ap.e5_pack(200.0, 100.0, 50.0)
+        self.assertEqual(self.run_lines(word, level), word)
+
+    def test_a_mixed_texel_raises_only_the_dark_channels(self):
+        level = (1.0, 1.0, 1.0)
+        got = ap.e5_unpack(self.expect(ap.e5_pack(4.0, 0.1, 2.0), level))
+        self.assertAlmostEqual(got[0], 4.0, delta=0.05)
+        self.assertAlmostEqual(got[1], 1.0, delta=0.01)
+        self.assertAlmostEqual(got[2], 2.0, delta=0.02)
+
+    def test_many_words_and_levels(self):
+        import random
+        rng = random.Random(7)
+        levels = [(0.1, 0.098, 0.094), (0.3, 0.294, 0.282), (1.0, 0.98, 0.94), (3.0, 2.94, 2.82), (30.0, 30.0, 30.0)]
+        words = [0, 0xFFFFFFFF, 0x7FFFFFFF, 0xF8000000, 0x07FFFFFF, 0x00000001, ap.e5_pack(65408, 65408, 65408)]
+        words += [rng.getrandbits(32) for _ in range(400)]
+        for w in words:
+            for lv in levels:
+                self.expect(w, lv)
+
+    def test_a_texel_above_the_ceiling_is_garbage_and_becomes_the_level(self):
+        level = (0.3, 0.294, 0.282)
+        got = ap.e5_unpack(self.expect(0xF80001FF, level, ceiling=1000.0))
+        for g, l in zip(got, level):
+            self.assertAlmostEqual(g, l, delta=l * 0.01)
+        # one channel over: the shared exponent leaves the others no precision (they decode as 0), so all three
+        # come out as the level
+        word = ap.e5_pack(50000.0, 2.0, 1.0)
+        got = ap.e5_unpack(self.expect(word, level, ceiling=1000.0))
+        self.assertAlmostEqual(got[0], 0.3, delta=0.01)
+        self.assertAlmostEqual(got[1], 0.294, delta=0.01)
+        # at or below the ceiling it stays
+        self.assertEqual(self.run_lines(ap.e5_pack(900.0, 900.0, 900.0), level, 1000.0), ap.e5_pack(900.0, 900.0, 900.0))
+
+    def test_a_skipped_pixel_gets_the_level_whatever_it_holds(self):
+        level = (0.3, 0.294, 0.282)
+        want = ap.e5_pack(*level)
+        for word in (0, 0xF80001FF, 0xFFFFFFFF, ap.e5_pack(5.0, 3.0, 1.0), 0x12345678):
+            self.assertEqual(self.expect(word, level, ceiling=1000.0, resolved=False), want)
+
+    def test_a_resolved_pixel_keeps_its_light(self):
+        level = (0.3, 0.294, 0.282)
+        word = ap.e5_pack(5.0, 3.0, 1.0)
+        self.assertEqual(self.run_lines(word, level, 1000.0, resolved=True), word)
+
+    def test_the_largest_texel_stays_valid(self):
+        got = self.run_lines(0xFFFFFFFF, (1000.0, 1000.0, 1000.0), 1.0e9)
+        self.assertLessEqual(got >> 27, 31)
+        self.assertEqual(got, 0xFFFFFFFF)  # already at the format's largest value
+
+    def test_a_resolved_texel_above_the_level_is_kept_value_for_value(self):
+        # The census's check: the decoded value of the result equals the decoded value of the title's word wherever the
+        # word is above the level (compared by value: a word may be packed with a different, non-canonical exponent).
+        level = (0.15, 0.147, 0.141)
+        for word in (ap.e5_pack(2.0, 1.5, 1.0), ap.e5_pack(0.5, 0.4, 0.3), 0x04000000 | (300 << 18) | (300 << 9) | 300,
+                     0x78000000 | 0x1FF):
+            got = ap.e5_unpack(self.run_lines(word, level, 1000.0))
+            old = ap.e5_unpack(word)
+            for g, o, l in zip(got, old, level):
+                if o > l and o <= 1000.0:
+                    self.assertAlmostEqual(g, o, delta=o * 0.004 + 1e-9)
+
+    def test_is_listed_in_the_pass(self):
+        text = ap.listing(cb_desc=0x380, cb_dims=0x10, packed_desc=0x2E0, mask_desc=0xAC0)
+        for line in ap.floor_lines():
+            self.assertIn(line, text)
 
 
 if __name__ == "__main__":

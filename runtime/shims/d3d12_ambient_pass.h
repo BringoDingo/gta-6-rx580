@@ -15,10 +15,14 @@
 //                                           helper bounds its writes by the image size, so a larger grid is only waste
 //   LEONIDA_AMBIENT_PASS_OFFSETS=<bytes>    table offsets of descriptors to log; the LAST one is the image the pass writes,
 //                                           read back (a 4x4 grid) after the first runs
-//   LEONIDA_AMBIENT_PASS_LEVEL=<x>          the level (default 0.3); the pass writes the texel word of this level, made on
-//                                           the host and pushed as user SGPR s31, so a new level needs no rebuild
+//   LEONIDA_AMBIENT_PASS_LEVEL=<x>          the level (default 0.15): the floor the pass raises the light image to, per
+//                                           channel (its own light stays where it is above). The level times the tint is
+//                                           pushed as floats in user SGPRs s29..s31 (the ceiling in s28), so a new level needs no rebuild
 //   LEONIDA_AMBIENT_PASS_LEVEL_FILE=<file>  re-read about every 2 s: one number, the new level (a bad file keeps the
 //                                           old one); with it, captures are also written as lvl<thousandths>_NNN.ppm
+//   LEONIDA_AMBIENT_PASS_MASK_OFFSET=<b>   offset in the title's first table of its mask image (the pass reads it itself;
+//                                           the host reads it for the census of what the pass did)
+//   LEONIDA_AMBIENT_PASS_CEILING=<x>        a texel above this is garbage, not light, and becomes the level (default 1000)
 //   LEONIDA_AMBIENT_PASS_TINT=<r,g,b>       the level's tint (default 1,0.98,0.94)
 class AmbientPass {
 public:
@@ -46,10 +50,23 @@ public:
     std::uint32_t groups_x() const { return gx_; }
     std::uint32_t groups_y() const { return gy_; }
     const std::vector<std::uint64_t>& offsets() const { return offsets_; }
+    // The offset in the title's FIRST table (user dword 4) of its mask image: where it is zero the title skips the pixel.
+    // LEONIDA_AMBIENT_PASS_MASK_OFFSET; ~0: not named (no census).
+    std::uint64_t mask_offset() const { return mask_offset_; }
+    double ceiling() const { return ceiling_; }
+    void level_floats(float out[3]) const {
+        for (int i = 0; i < 3; ++i) {
+            const std::uint32_t b = level_bits_[1 + i].load(std::memory_order_relaxed);
+            std::memcpy(&out[i], &b, 4);
+        }
+    }
 
-    // The texel word of the current level: pushed to the helper as s31 with each dispatch.
-    std::uint32_t word() const { return word_.load(std::memory_order_relaxed); }
-    const std::atomic<std::uint32_t>* word_source() const { return &word_; }
+    // The current level times the tint, as three floats (their bits): pushed to the helper as s29..s31 with each
+    // dispatch. The pass raises the texels of the light image to at least this.
+    const std::atomic<std::uint32_t>* words_source() const { return level_bits_; }  // [0] ceiling, [1..3] level
+    std::uint32_t word() const {  // the packed texel of the level, for the log
+        return rt::ambient::e5_pack(level_ * tint_[0], level_ * tint_[1], level_ * tint_[2]);
+    }
     // Re-reads the level file when about 2 s have passed (any thread; one reads).
     void poll() {
         if (level_file_.empty()) return;
@@ -82,7 +99,18 @@ public:
         bool readback_failed = false;
         std::atomic<bool> readback_busy[2] = {false, false};
         std::atomic<std::uint32_t> readback_count{0};
-        std::atomic<bool> want_next{false};  // a slot-0 copy was taken: take slot 1 at the next dispatch
+        std::atomic<bool> want_next{false};
+        // The census: a dense grid of sample points read back before and after the pass (and the title's mask there), to
+        // count what the pass did (see ambient_record_census).
+        VkBuffer census = VK_NULL_HANDLE;
+        VkDeviceMemory census_memory = VK_NULL_HANDLE;
+        std::uint8_t* census_map = nullptr;
+        bool census_failed = false;
+        std::atomic<bool> census_busy{false};
+        bool census_armed = false;  // the pre-pass copy of this run was recorded: record the post-pass one
+        std::atomic<std::uint32_t> census_count{0};
+        VkImage census_light = VK_NULL_HANDLE;
+        std::uint32_t census_w = 0, census_h = 0;  // a slot-0 copy was taken: take slot 1 at the next dispatch
     };
 
 private:
@@ -119,6 +147,9 @@ private:
         if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_LEVEL"))
             if (!rt::ambient::parse_level(v, level_)) std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_LEVEL=%s is not a level: %g\n", v, level_);
         if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_LEVEL_FILE")) level_file_ = v;
+        if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_MASK_OFFSET")) mask_offset_ = std::strtoull(v, nullptr, 0);
+        if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_CEILING"))
+            if (!rt::ambient::parse_level(v, ceiling_)) std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_CEILING=%s is not a number: %g\n", v, ceiling_);
         apply();
         std::ifstream in(file, std::ios::binary);
         if (!in) {
@@ -142,13 +173,17 @@ private:
     }
 
     void apply() {
-        word_.store(rt::ambient::e5_pack(level_ * tint_[0], level_ * tint_[1], level_ * tint_[2]), std::memory_order_relaxed);
+        level_bits_[0].store(rt::ambient::float_bits(float(ceiling_)), std::memory_order_relaxed);
+        for (int i = 0; i < 3; ++i)
+            level_bits_[1 + i].store(rt::ambient::float_bits(float(level_ * tint_[i])), std::memory_order_relaxed);
     }
 
-    double level_ = 0.3, tint_[3] = {1.0, 0.98, 0.94};
+    double level_ = 0.15, tint_[3] = {1.0, 0.98, 0.94};
     std::string level_file_;
     bool file_seen_ = false;
-    std::atomic<std::uint32_t> word_{0};
+    std::atomic<std::uint32_t> level_bits_[4] = {};
+    double ceiling_ = 1000.0;
+    std::uint64_t mask_offset_ = ~0ull;
     std::atomic<std::int64_t> next_poll_ms_{0};
     std::vector<std::string> parts_;
     std::vector<std::uint64_t> offsets_;

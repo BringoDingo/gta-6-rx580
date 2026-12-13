@@ -27,6 +27,7 @@ int main() {
     CHECK(e5_pack(nan, nan, nan) == 0u);
     CHECK(e5_pack(-1, -5, -0.0) == 0u);
     CHECK(e5_pack(1e-30, 1e-30, 1e-30) >> 27 == 0u);  // tiny: the exponent floor, no underflow into garbage
+    CHECK(float_bits(1.0f) == 0x3f800000u && float_bits(0.5f) == 0x3f000000u && float_bits(0.0f) == 0u);
     // level files
     double level = 0.5;
     CHECK(parse_level("0.3\n", level) && level == 0.3);
