@@ -68,6 +68,7 @@
 #include "../src/shadow_keep.h"
 #include "../src/dstorage_trace.h"
 #include "../src/title_page_watch.h"
+#include "xmem.h"  // LEONIDA_MEM_TRACE: describe_pages
 #include "../src/guarded_copy.h"
 #include "../src/title_geometry_watch.h"
 #include "../src/title_texture_memory.h"
@@ -20312,6 +20313,18 @@ private:
                          t.memory.pending() ? "waits for readable memory" : "memory readable",
                          static_cast<unsigned long long>(t.fills), t.filled_from, t.readable_from, t.view_mip,
                          t.resource->shader_views());
+            if (leonida::mem_trace::enabled() && t.cpu) {
+                // The mips it still waits for sit at the end of its memory (the chain is stored smallest first).
+                const std::uint64_t base = std::uint64_t(std::uintptr_t(t.cpu)), size = t.layout.layout.size;
+                const bool whole = !t.readable_from || t.readable_from >= t.layout.layout.mips;
+                const std::uint64_t lo = whole ? base : base + rt::xg_xs::mip_chain_bytes(t.layout, t.readable_from);
+                std::fprintf(stderr, "[rt] mem trace 0x%llx: waits on mips 0 to %u at 0x%llx..0x%llx (%llu KiB): %s; %s\n",
+                             static_cast<unsigned long long>(rows[i].address), whole ? t.layout.layout.mips - 1 : t.readable_from - 1,
+                             static_cast<unsigned long long>(lo), static_cast<unsigned long long>(base + size),
+                             static_cast<unsigned long long>((base + size - lo) >> 10),
+                             rt::xmem::describe_pages(std::uintptr_t(lo), std::uintptr_t(base + size)).c_str(),
+                             leonida::mem_trace::describe(lo, base + size).c_str());
+            }
         }
     }
 

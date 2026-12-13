@@ -49,6 +49,7 @@
 #include <windows.h>
 
 #include "guarded_copy.h"
+#include "mem_trace.h"  // LEONIDA_MEM_TRACE
 
 #include <algorithm>
 #include <atomic>
@@ -139,8 +140,9 @@ inline Journal& journal() {
 inline std::uint64_t generation() { return map_generation.load(std::memory_order_acquire); }
 
 // [from, to) changed. No allocation and no title memory touched: the write-fault handler calls it.
-inline void changed(std::uintptr_t from, std::uintptr_t to) {
+inline void changed(std::uintptr_t from, std::uintptr_t to, int line = __builtin_LINE()) {
     if (from >= to) return;
+    leonida::mem_trace::note(leonida::mem_trace::change, from, to, std::uint32_t(line));  // LEONIDA_MEM_TRACE
     from &= ~std::uintptr_t(0xfff);  // whole host pages, as the kernel changes them
     to = to > UINTPTR_MAX - 0xfff ? UINTPTR_MAX : (to + 0xfff) & ~std::uintptr_t(0xfff);
     Journal& j = journal();
@@ -150,11 +152,11 @@ inline void changed(std::uintptr_t from, std::uintptr_t to) {
     map_generation.store(next, std::memory_order_release);
     ReleaseSRWLockExclusive(&j.lock);
 }
-inline void changed(const void* at, std::size_t bytes) {
+inline void changed(const void* at, std::size_t bytes, int line = __builtin_LINE()) {
     const auto from = reinterpret_cast<std::uintptr_t>(at);
-    changed(from, bytes > UINTPTR_MAX - from ? UINTPTR_MAX : from + bytes);
+    changed(from, bytes > UINTPTR_MAX - from ? UINTPTR_MAX : from + bytes, line);
 }
-inline void changed() { changed(std::uintptr_t(0), std::uintptr_t(UINTPTR_MAX)); }
+inline void changed(int line = __builtin_LINE()) { changed(std::uintptr_t(0), std::uintptr_t(UINTPTR_MAX), line); }
 
 // The changes after generation `since` that overlap [from, to): f(begin, end) for each, clipped to [from, to), with
 // `now` set to the generation they go up to. False, with nothing called, when the journal no longer holds them all

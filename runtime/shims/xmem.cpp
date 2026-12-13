@@ -2377,6 +2377,41 @@ bool host_page(std::uintptr_t address, HostPage& out) {
 
 namespace rt::xmem {
 
+// LEONIDA_MEM_TRACE: the 64 KiB pages of [lo, hi): how many are mapped to a physical page, and how many of those a
+// DirectStorage request wrote (src/mem_trace.h), with the write counts and when the latest was.
+std::string describe_pages(uintptr_t lo, uintptr_t hi) {
+    if (lo >= hi) return "no range";
+    const uintptr_t first = lo & ~(kPhysicalPageSize - 1), last = (hi + kPhysicalPageSize - 1) & ~(kPhysicalPageSize - 1);
+    std::uint64_t pages = 0, mapped = 0, written = 0, writes = 0, newest = 0, oldest = ~0ull;
+    const std::uint64_t now = GetTickCount64();
+    {
+        const std::lock_guard lock(g_phys_mutex);
+        for (uintptr_t at = first; at < last; at += kPhysicalPageSize) {
+            ++pages;
+            const auto it = g_mapped.find(at);
+            if (it == g_mapped.end()) continue;
+            ++mapped;
+            leonida::mem_trace::PageWrite w;
+            if (!leonida::mem_trace::page_write(it->second, w)) continue;
+            ++written;
+            writes += w.count;
+            newest = std::max(newest, w.last_ms);
+            oldest = std::min(oldest, w.first_ms);
+        }
+    }
+    char text[200];
+    std::snprintf(text, sizeof text, "%llu pages of 64 KiB: %llu unmapped, %llu mapped, %llu of those written by a DirectStorage request",
+                  static_cast<unsigned long long>(pages), static_cast<unsigned long long>(pages - mapped),
+                  static_cast<unsigned long long>(mapped), static_cast<unsigned long long>(written));
+    std::string out = text;
+    if (written) {
+        std::snprintf(text, sizeof text, " (%llu writes, first %.0f s ago, last %.0f s ago)", static_cast<unsigned long long>(writes),
+                      double(now - oldest) / 1000.0, double(now - newest) / 1000.0);
+        out += text;
+    }
+    return out;
+}
+
 void note_stream_reservation(uintptr_t base, size_t size, uintptr_t caller_rva) {
     if (caller_rva != 0x1e1d00f && caller_rva != 0x1e1d03e) return;
     const std::lock_guard physical(g_phys_mutex);

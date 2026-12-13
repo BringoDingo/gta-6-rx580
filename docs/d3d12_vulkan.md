@@ -3671,6 +3671,7 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   `clamp_view_to_filled` (`mip_clamp_test`).
 - `LEONIDA_TITLE_MIP_CLAMP_PLACED=1` (with the clamp) extends it to textures the title places itself. Off by default: it can show leftover memory on some of them.
 - `LEONIDA_READ_STATS=<seconds>` writes, per window, the count, megabytes, median, 95th percentile and slowest time of DirectStorage requests and ReadFile calls, and one state line per DirectStorage queue (waiting, in flight, oldest age, totals) and for the video memory the title is told.
+- `LEONIDA_MEM_TRACE=1` (with `LEONIDA_TEXTURE_STALE_LOG`) adds a `mem trace` line per listed texture: for the mips it still waits for (the end of its memory, since the chain is stored smallest first), how many 64 KiB pages are unmapped, mapped, and written by a DirectStorage request (destinations given as page lists are joined to the pages mapped at the address), plus the map changes and address-range reads that overlapped, with times and the source lines of the callers.
 - `LEONIDA_TEXTURE_STALE_LOG` also prints a `texture memory wait` line: how many textures that were found unreadable
   became readable since the last line (and how long they waited), and how many still wait, by age (over 10, 60 and
   300 s). That tells a game that never makes the pages readable from a runtime that misses the moment they are.

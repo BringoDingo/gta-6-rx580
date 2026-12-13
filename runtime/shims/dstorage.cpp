@@ -1274,7 +1274,12 @@ private:
     // A request that wrote its destination tells the D3D12 layer, whose images of textures in that memory are filled
     // from it (title_texel_writes).
     static HRESULT written(const DSTORAGE_REQUEST& r, HRESULT hr) {
-        if (SUCCEEDED(hr)) leonida::title_texel_writes::note(cpu_destination(r), r.DestinationSize);
+        if (SUCCEEDED(hr)) {
+            leonida::title_texel_writes::note(cpu_destination(r), r.DestinationSize);
+            if (leonida::mem_trace::enabled())
+                leonida::mem_trace::note(leonida::mem_trace::ds_range, reinterpret_cast<uintptr_t>(cpu_destination(r)),
+                                         reinterpret_cast<uintptr_t>(cpu_destination(r)) + r.DestinationSize);
+        }
         return hr;
     }
 
@@ -1287,6 +1292,7 @@ private:
             return E_DSTORAGE_ACCESS_VIOLATION;
         // Page 0 is never a title page: a destination list that names it was not filled when its request ran, and
         // the request fails below. Counted, since each one is data the title asked for and did not get.
+        if (write) leonida::mem_trace::note_page_writes(numbers.data(), numbers.size());  // LEONIDA_MEM_TRACE
         if (write && std::find(numbers.begin(), numbers.end(), uint64_t{0}) != numbers.end())
             log_hold("page0", ++leonida::dstorage::hold_stats().page0_entries, 0, 0);
         if (rt::xmem::transfer_physical(numbers, offset, buffer, write)) return S_OK;

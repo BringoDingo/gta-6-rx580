@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "../src/gpu_label_memory.h"  // leonida::label::Target: the console's value writes (list slots 71 and 72)
@@ -30,6 +31,7 @@ bool copy_page_mappings(std::uint32_t count, const PageBatch* batches, std::uint
 
 void geometry_aliases(std::uintptr_t va, std::vector<std::uintptr_t>& addresses);
 bool commit_physical_range(const void* address, std::size_t size);
+std::string describe_pages(std::uintptr_t lo, std::uintptr_t hi);  // LEONIDA_MEM_TRACE
 // A lifetime-pinned alias of a contiguous range of the title's writable mapped physical pages.
 std::shared_ptr<std::uint8_t> pin_mapped_data(const void* address, std::size_t size);
 // Test seam: section pages the zero-page pool has handed out. A replaced plant returns its page, so a
