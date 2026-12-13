@@ -12,7 +12,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -38,6 +41,27 @@ inline unsigned seconds() {
 inline Window& window() {
     static Window* w = new Window;  // never destroyed: the reporter thread outlives static destruction
     return *w;
+}
+
+// Lines of state written with each window (the DirectStorage queues' backlog, the memory the title is told): a source
+// adds a function that returns its line, and removes it with the number it got.
+struct Gauges {
+    std::mutex mutex;
+    std::map<int, std::function<std::string()>> sources;
+    int next = 1;
+};
+inline Gauges& gauges() {
+    static Gauges* g = new Gauges;
+    return *g;
+}
+inline int add_gauge(std::function<std::string()> source) {
+    std::lock_guard lock(gauges().mutex);
+    gauges().sources[gauges().next] = std::move(source);
+    return gauges().next++;
+}
+inline void remove_gauge(int id) {
+    std::lock_guard lock(gauges().mutex);
+    gauges().sources.erase(id);
 }
 
 inline void report(unsigned period) {
@@ -69,6 +93,12 @@ inline void report(unsigned period) {
                              std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - begin).count()),
                          period, names[k], v.size(), double(bytes[k]) / 1048576.0, at(0.5), at(0.95), at(1.0));
         }
+        std::vector<std::string> lines;
+        {
+            std::lock_guard lock(gauges().mutex);
+            for (auto& [id, source] : gauges().sources) lines.push_back(source());
+        }
+        for (const std::string& line : lines) std::fprintf(stderr, "[rt] state %02u:%02u:%02u %s\n", now.wHour, now.wMinute, now.wSecond, line.c_str());
         (void)n;
     }
 }

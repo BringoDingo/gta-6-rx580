@@ -3120,6 +3120,15 @@ struct DeviceState;
 
 // LEONIDA_TITLE_MIP_CLAMP=1 (with LEONIDA_TITLE_PARTIAL_MIPS=1): a view of a slot-70 texture that starts above the first
 // mip filled so far samples from that mip on (blurrier), instead of the zero image, until the larger mips are filled.
+// LEONIDA_TITLE_MIP_CLAMP_PLACED=1 (with the clamp): the clamp also covers textures the title places. Off by default: it
+// shows leftover memory on some of them (a mip counted as filled before its copy ran).
+inline bool title_mip_clamp_placed() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("LEONIDA_TITLE_MIP_CLAMP_PLACED");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
 inline bool title_mip_clamp() {
     static const bool enabled = [] {
         const char* v = std::getenv("LEONIDA_TITLE_MIP_CLAMP");
@@ -19076,7 +19085,7 @@ public:
         }
         // Views of a texture the title maps wait for its first fill, over the mips filled so far, instead of showing
         // an image whose larger mips are unreadable for minutes (LEONIDA_TITLE_MIP_CLAMP, with partial mips).
-        if (title_mip_clamp() && partial_mips()) {
+        if (title_mip_clamp() && title_mip_clamp_placed() && partial_mips()) {
             // Counted for the texture memory wait line: why a placed texture's views do or do not wait for a fill.
             ++clamp_seen_;
             if (entry->gpu_written) ++clamp_skipped_[0];

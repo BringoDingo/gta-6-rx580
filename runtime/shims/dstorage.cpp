@@ -626,6 +626,7 @@ struct Entry {
     ID3D12Fence* fence = nullptr;  // a reference
     uint64_t value = 0;
     HANDLE event = nullptr;  // a duplicate the entry owns
+    std::chrono::steady_clock::time_point queued{};  // LEONIDA_READ_STATS: when it was enqueued
 };
 
 class Queue final : public IDStorageQueueX2 {
@@ -636,6 +637,7 @@ public:
           hold_release_ms_(environment_number(L"LEONIDA_DSTORAGE_HOLD_MS", kDefaultHoldMs)) {
         error_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         clear_record_locked();
+        if (rt::read_stats::enabled()) gauge_ = rt::read_stats::add_gauge([this] { return gauge_line(); });
         std::lock_guard lock(stats().mutex);
         auto& p = priority_stats(stats().s, desc_.Priority);
         ++p.CurrentQueueCount;
@@ -657,7 +659,31 @@ public:
         }
         return true;
     }
+    // LEONIDA_READ_STATS: the backlog of this queue, for the window line: waiting (of them submitted), in flight and its
+    // age, the oldest waiting age, the totals, whether a hold or a close is on. A queue busy under its lock is reported so.
+    std::string gauge_line() {
+        char text[320];
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        const auto now = std::chrono::steady_clock::now();
+        if (!lock.owns_lock()) {
+            std::snprintf(text, sizeof text, "DirectStorage queue %p: locked, enqueued %llu, finished %llu", static_cast<void*>(this),
+                          static_cast<unsigned long long>(enqueued_total_.load()), static_cast<unsigned long long>(finished_total_.load()));
+            return text;
+        }
+        const auto age = [&](std::chrono::steady_clock::time_point t) {
+            return t == std::chrono::steady_clock::time_point{} ? 0.0 : std::chrono::duration<double>(now - t).count();
+        };
+        std::snprintf(text, sizeof text,
+                      "DirectStorage queue %p: %zu waiting (%zu submitted, the oldest %.1f s), %zu in flight (%.1f s), enqueued %llu, "
+                      "finished %llu%s%s",
+                      static_cast<void*>(this), entries_.size(), submitted_, entries_.empty() ? 0.0 : age(entries_.front().queued),
+                      in_flight_, in_flight_ ? age(in_flight_since_) : 0.0, static_cast<unsigned long long>(enqueued_total_.load()),
+                      static_cast<unsigned long long>(finished_total_.load()), holding_ ? ", holding for Submit" : "",
+                      closing_ ? ", closing" : "");
+        return text;
+    }
     ~Queue() {
+        if (gauge_) rt::read_stats::remove_gauge(gauge_);
         Close();
         if (preparation_work_) CloseThreadpoolWork(preparation_work_);
         if (error_event_) CloseHandle(error_event_);
@@ -903,6 +929,8 @@ private:
                 return false;
             });
             if (!closing_) {
+                e.queued = std::chrono::steady_clock::now();
+                enqueued_total_.fetch_add(1, std::memory_order_relaxed);
                 entries_.push_back(std::move(e));
                 if (holding_) {
                     // Behind a held read: it waits with it, whatever it is. No second self-submit until the hold ends.
@@ -1042,6 +1070,7 @@ private:
                     SubmitThreadpoolWork(preparation_work_);
                 }
                 in_flight_ = paired ? 2 : 1;
+                in_flight_since_ = std::chrono::steady_clock::now();
             }
             process(head, nullptr, paired);
             release_references(head);
@@ -1053,6 +1082,7 @@ private:
             }
             {
                 std::lock_guard lock(mutex_);
+                finished_total_.fetch_add(paired ? 2 : 1, std::memory_order_relaxed);
                 in_flight_ = 0;
                 space_.notify_all();
                 if (entries_.empty()) idle_.notify_all();
@@ -1511,6 +1541,9 @@ private:
     bool hold_warned_ = false;        // under mutex_: this hold's five-second line was written
     std::chrono::steady_clock::time_point held_since_{};  // under mutex_
     size_t in_flight_ = 0;
+    std::chrono::steady_clock::time_point in_flight_since_{};  // under mutex_
+    std::atomic<unsigned long long> enqueued_total_{0}, finished_total_{0};
+    int gauge_ = 0;  // LEONIDA_READ_STATS: this queue's state line
     bool closing_ = false;
     bool closed_ = false;
     std::thread worker_;

@@ -1,5 +1,6 @@
 #include "dxgi_com.h"
 #include "d3d12_stubs.h"
+#include "read_stats.h"  // LEONIDA_READ_STATS
 
 #include <winternl.h>  // NTSTATUS, which d3dkmthk.h needs and WIN32_LEAN_AND_MEAN leaves out
 #include <d3dkmthk.h>
@@ -1145,6 +1146,40 @@ LARGE_INTEGER umd_driver_version(LUID luid) {
     return version;
 }
 
+// LEONIDA_READ_STATS: what the title is told about video memory (QueryVideoMemoryInfo), for the window line: how often it
+// asks and the last budget and usage per segment group, to see whether it is told it is at its limit.
+namespace {
+struct MemoryTold {
+    std::atomic<unsigned long long> asked[2]{}, budget[2]{}, usage[2]{}, peak_usage[2]{}, over_90[2]{};
+};
+MemoryTold& memory_told_state() {
+    static MemoryTold* t = new MemoryTold;
+    return *t;
+}
+void memory_told(bool local, const DXGI_QUERY_VIDEO_MEMORY_INFO& info) {
+    static const int gauge = rt::read_stats::add_gauge([] {
+        auto& t = memory_told_state();
+        char text[360];
+        std::snprintf(text, sizeof text,
+                      "told about video memory: local asked %llu, last budget %.2f GB usage %.2f GB (peak %.2f, %llu answers over 90%%); "
+                      "non-local asked %llu, last budget %.2f GB usage %.2f GB (peak %.2f)",
+                      t.asked[0].load(), double(t.budget[0].load()) / 1073741824.0, double(t.usage[0].load()) / 1073741824.0,
+                      double(t.peak_usage[0].load()) / 1073741824.0, t.over_90[0].load(), t.asked[1].load(),
+                      double(t.budget[1].load()) / 1073741824.0, double(t.usage[1].load()) / 1073741824.0,
+                      double(t.peak_usage[1].load()) / 1073741824.0);
+        return std::string(text);
+    });
+    (void)gauge;
+    auto& t = memory_told_state();
+    const int i = local ? 0 : 1;
+    t.asked[i].fetch_add(1);
+    t.budget[i].store(info.Budget);
+    t.usage[i].store(info.CurrentUsage);
+    if (info.CurrentUsage > t.peak_usage[i].load()) t.peak_usage[i].store(info.CurrentUsage);
+    if (info.Budget && info.CurrentUsage * 10 > info.Budget * 9) t.over_90[i].fetch_add(1);
+}
+}  // namespace
+
 class Adapter final : public IDXGIAdapter4 {
 public:
     Adapter(IDXGIFactory4* parent, PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysicalDevice physical)
@@ -1291,6 +1326,7 @@ public:
         if (info->Budget == 0) {
             info->Budget = want_local ? desc_.DedicatedVideoMemory : desc_.SharedSystemMemory;
         }
+        if (rt::read_stats::enabled()) memory_told(want_local, *info);
         info->AvailableForReservation = info->Budget / 2;
         info->CurrentReservation = want_local ? reservations_->local.load(std::memory_order_relaxed)
                                               : reservations_->non_local.load(std::memory_order_relaxed);
