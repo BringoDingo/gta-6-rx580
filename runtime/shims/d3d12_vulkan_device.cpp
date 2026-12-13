@@ -8984,6 +8984,34 @@ struct DeviceState {
         std::map<leonida::DescriptorKey, leonida::gfx10::Image> keys;
     };
     std::unordered_map<VkImage, PendingImage> pending_image_keys;
+    // LEONIDA_MEM_TRACE: where the T#s that name an image start and end: the lowest and highest first mip and last mip of
+    // its views, how many T#s, and the largest minimum LOD, so the stale-texture list can say what the title asks the
+    // hardware to read (the descriptor's base level, last level and LOD clamp, as decoded).
+    struct ViewStart {
+        std::uint32_t lowest_first = 99, highest_first = 0, lowest_last = 99, highest_last = 0, views = 0;
+        float largest_min_lod = 0.0f;
+    };
+    std::mutex view_start_mutex;
+    std::unordered_map<VkImage, ViewStart> view_starts;
+    void note_view_start(VkImage vk_image, const leonida::gfx10::Image& image, const leonida::gfx10::ImageWords& words) {
+        if (!leonida::mem_trace::enabled()) return;
+        std::lock_guard lock(view_start_mutex);
+        ViewStart& v = view_starts[vk_image];
+        const std::uint32_t last = image.first_mip + image.mip_count - 1;
+        v.lowest_first = std::min(v.lowest_first, std::uint32_t(image.first_mip));
+        v.highest_first = std::max(v.highest_first, std::uint32_t(image.first_mip));
+        v.lowest_last = std::min(v.lowest_last, last);
+        v.highest_last = std::max(v.highest_last, last);
+        v.largest_min_lod = std::max(v.largest_min_lod, leonida::gfx10::image_min_lod(words));
+        ++v.views;
+    }
+    bool view_start_of(VkImage vk_image, ViewStart& out) {
+        std::lock_guard lock(view_start_mutex);
+        const auto it = view_starts.find(vk_image);
+        if (it == view_starts.end()) return false;
+        out = it->second;
+        return true;
+    }
     // The view `image` names starts above the mips filled so far (`filled_from`, the title's own levels)?
     static bool starts_above(const leonida::gfx10::Image& image, std::uint32_t filled_from) {
         return leonida::gfx10::view_starts_above(image, filled_from);
@@ -9115,6 +9143,7 @@ struct DeviceState {
                            const char** why = nullptr) {
         namespace g = leonida::gfx10;
         if (!bindless) return false;
+        note_view_start(vk_image, image, words);
         auto pending = pending_image_keys.find(vk_image);
         if (pending != pending_image_keys.end() && starts_above(image, pending->second.first_mip)) {
             pending->second.keys.try_emplace(words, image);
@@ -20314,6 +20343,16 @@ private:
                          static_cast<unsigned long long>(t.fills), t.filled_from, t.readable_from, t.view_mip,
                          t.resource->shader_views());
             if (leonida::mem_trace::enabled() && t.cpu) {
+                DeviceState::ViewStart vs;
+                if (state_.view_start_of(t.resource->image(), vs))
+                    std::fprintf(stderr,
+                                 "[rt] mem trace 0x%llx: T#s of its views: %u, first mip %u to %u, last mip %u to %u, largest min LOD %.2f "
+                                 "(texture has %u mips)\n",
+                                 static_cast<unsigned long long>(rows[i].address), vs.views, vs.lowest_first, vs.highest_first,
+                                 vs.lowest_last, vs.highest_last, double(vs.largest_min_lod), t.layout.layout.mips);
+                else
+                    std::fprintf(stderr, "[rt] mem trace 0x%llx: no T# has named its image\n",
+                                 static_cast<unsigned long long>(rows[i].address));
                 // The mips it still waits for sit at the end of its memory (the chain is stored smallest first).
                 const std::uint64_t base = std::uint64_t(std::uintptr_t(t.cpu)), size = t.layout.layout.size;
                 const bool whole = !t.readable_from || t.readable_from >= t.layout.layout.mips;
