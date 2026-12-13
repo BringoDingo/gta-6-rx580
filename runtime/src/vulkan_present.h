@@ -195,6 +195,9 @@ public:
             // made, for a run whose frame rate changes (loading screens run ten times faster than the world).
             if (const char* after_s = std::getenv("LEONIDA_CAPTURE_AFTER_S")) capture_after_s_ = std::max(0, std::atoi(after_s));
             capture_t0_ = std::chrono::steady_clock::now();
+            // LOCAL: LEONIDA_CAPTURE_TRIGGER=<path>: the next presented frame after that file appears is captured (once;
+            // the file is deleted), whatever the cadence. A benchmark asks for the frames at its window's two ends.
+            if (const char* trigger = std::getenv("LEONIDA_CAPTURE_TRIGGER")) capture_trigger_path_ = trigger;
             // LOCAL: LEONIDA_CAPTURE_RING=1 never stops at the limit: captures overwrite ring_000..ring_<limit-1>, so the
             // last frames of a run are on disk however long it ran (index.txt names the real frame).
             if (const char* ring = std::getenv("LEONIDA_CAPTURE_RING")) capture_ring_ = *ring && *ring != '0';
@@ -575,7 +578,12 @@ private:
         const bool pair_sample = capture_to_disk_ && (pair_request == 1 || pair_request == 3) && capture_pair_written_ < 80;
         const int level_milli = rt::capture_trigger::g_level_milli.load();
         const bool level_sample = capture_to_disk_ && level_milli > 0 && capture_level_written_ < 120 && presented_ % 6 == 0;
-        const bool disk_sample = pair_sample || burst_sample || level_sample || (capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
+        bool trigger_sample = false;
+        if (capture_to_disk_ && !capture_trigger_path_.empty() && presented_ % 8 == 0) {
+            std::error_code ec;
+            if (std::filesystem::remove(capture_trigger_path_, ec)) trigger_sample = true;
+        }
+        const bool disk_sample = trigger_sample || pair_sample || burst_sample || level_sample || (capture_to_disk_ && (capture_ring_ || capture_written_ < capture_limit_) &&
                                  presented_ >= std::uint64_t(capture_after_) &&
                                  (capture_after_s_ == 0 ||
                                   std::chrono::steady_clock::now() - capture_t0_ >= std::chrono::seconds(capture_after_s_)) &&
@@ -2005,6 +2013,7 @@ private:
     VkFence pending_capture_ = VK_NULL_HANDLE;  // owns the shared staging bytes until written
     std::uint64_t capture_written_ = 0;
     std::uint64_t capture_burst_written_ = 0;  // LOCAL: picker_NNN.ppm files (capture_trigger.h)
+    std::string capture_trigger_path_;         // LOCAL: LEONIDA_CAPTURE_TRIGGER
     std::uint64_t capture_pair_written_ = 0;   // LOCAL: pairNNN_a/b_SSSSS.ppm (capture_trigger.h)
     int pending_pair_ = 0;                     // the pending capture is the a (1) or b (3) of a pair
     std::uint64_t capture_level_written_ = 0;  // LOCAL: lvlNNNNN_NNN.ppm files (capture_trigger.h)
