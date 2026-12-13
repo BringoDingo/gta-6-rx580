@@ -1,0 +1,3 @@
+date,commit,pack,settings_hash,run,valid,world_report_s,frames,fps,median_ms,p90_ms,gpu_ms_frame,gpu_ms_frame_no_fog,fog_ms_frame,fog_level,fog_main_ms_run,mesh_calls_frame,card_mem_pct,note
+2026-12-13,adb612dd9,E,6dad2f9a3a1a,bench02,yes,811,211,1.758,500,697,380.2,379.9,0.3,none,0.0,611.5,92,
+2026-12-13,adb612dd9,E,6dad2f9a3a1a,bench03,yes,765,253,2.108,410,592,277.4,276.7,0.7,none,0.0,420.1,89,
