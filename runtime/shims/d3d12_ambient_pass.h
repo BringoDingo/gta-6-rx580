@@ -50,20 +50,31 @@ public:
     std::uint32_t groups_x() const { return gx_; }
     std::uint32_t groups_y() const { return gy_; }
     const std::vector<std::uint64_t>& offsets() const { return offsets_; }
+    // LEONIDA_AMBIENT_PASS_PROBE=<table>:<offset>,...: descriptors to describe in the log (table 0 or 1 of the title's
+    // two): their words, size and the format of the image behind them. To find which one is the depth image.
+    const std::vector<std::pair<unsigned, std::uint64_t>>& probe() const { return probe_; }
+    // The probe entry that holds the depth image (an index into probe(), -1: not found yet). Found by the host: the
+    // first of them whose image has a depth format and the light image's size. The creases need it: until then
+    // their strength is 0.
+    int depth_slot() const { return depth_slot_.load(std::memory_order_relaxed); }
+    void set_depth_slot(int slot) {
+        depth_slot_.store(slot, std::memory_order_relaxed);
+        apply();
+    }
     // The offset in the title's FIRST table (user dword 4) of its mask image: where it is zero the title skips the pixel.
     // LEONIDA_AMBIENT_PASS_MASK_OFFSET; ~0: not named (no census).
     std::uint64_t mask_offset() const { return mask_offset_; }
     double ceiling() const { return ceiling_; }
     void level_floats(float out[3]) const {
         for (int i = 0; i < 3; ++i) {
-            const std::uint32_t b = level_bits_[1 + i].load(std::memory_order_relaxed);
+            const std::uint32_t b = level_bits_[5 + i].load(std::memory_order_relaxed);
             std::memcpy(&out[i], &b, 4);
         }
     }
 
     // The current level times the tint, as three floats (their bits): pushed to the helper as s29..s31 with each
     // dispatch. The pass raises the texels of the light image to at least this.
-    const std::atomic<std::uint32_t>* words_source() const { return level_bits_; }  // [0] ceiling, [1..3] level
+    const std::atomic<std::uint32_t>* words_source() const { return level_bits_; }  // s24..s31: near, tan_y, crease strength, crease radius, ceiling, level r, g, b
     std::uint32_t word() const {  // the packed texel of the level, for the log
         return rt::ambient::e5_pack(level_ * tint_[0], level_ * tint_[1], level_ * tint_[2]);
     }
@@ -75,14 +86,17 @@ public:
         if (now < due || !next_poll_ms_.compare_exchange_strong(due, now + 2000)) return;
         std::ifstream in(level_file_);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        double level = level_;
-        if (!in || !rt::ambient::parse_level(text, level) || (file_seen_ && level == level_)) return;
+        double level = level_, crease = crease_mult_;
+        if (!in || !rt::ambient::parse_level_file(text, level, crease) ||
+            (file_seen_ && level == level_ && crease == crease_mult_)) return;
         file_seen_ = true;
         level_ = level;
+        crease_mult_ = crease;
         apply();
-        // From the first good read the captures carry the level in their names (capture_trigger.h).
-        rt::capture_trigger::g_level_milli.store(int(level_ * 1000.0 + 0.5));
-        std::fprintf(stderr, "[ambient] level is now %g (packed word %08x)\n", level_, word());
+        // From the first good read the captures carry the level in their names (capture_trigger.h): thousandths of
+        // it, plus 10000 while the creases are on.
+        rt::capture_trigger::g_level_milli.store(int(level_ * 1000.0 + 0.5) + (crease_mult_ > 0 ? 10000 : 0));
+        std::fprintf(stderr, "[ambient] level is now %g, creases x%g (packed word %08x)\n", level_, crease_mult_, word());
     }
 
     // Per program state: 0 not built, 1 building, 2 ready, 3 failed.
@@ -131,6 +145,11 @@ private:
             std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_PROGRAMS names no program: the pass is off\n");
             return false;
         }
+        for (const std::string& t : split(std::getenv("LEONIDA_AMBIENT_PASS_PROBE"))) {
+            const std::size_t colon = t.find(':');
+            if (colon == std::string::npos) continue;
+            probe_.emplace_back(unsigned(std::strtoul(t.c_str(), nullptr, 0) ? 1 : 0), std::strtoull(t.c_str() + colon + 1, nullptr, 0));
+        }
         for (const std::string& t : split(std::getenv("LEONIDA_AMBIENT_PASS_OFFSETS")))
             offsets_.push_back(std::strtoull(t.c_str(), nullptr, 0));
         if (const char* grid = std::getenv("LEONIDA_AMBIENT_PASS_GRID")) {
@@ -148,6 +167,18 @@ private:
             if (!rt::ambient::parse_level(v, level_)) std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_LEVEL=%s is not a level: %g\n", v, level_);
         if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_LEVEL_FILE")) level_file_ = v;
         if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_MASK_OFFSET")) mask_offset_ = std::strtoull(v, nullptr, 0);
+        if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_CREASE")) {
+            double s = strength_, r = radius_;
+            char comma = 0;
+            if (std::sscanf(v, "%lf%c%lf", &s, &comma, &r) >= 1 && std::isfinite(s) && s >= 0 && std::isfinite(r) && r > 0) {
+                strength_ = s;
+                radius_ = r;
+            } else {
+                std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_CREASE=%s is not <strength>,<radius>: %g,%g\n", v, strength_, radius_);
+            }
+        }
+        if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_NEAR")) near_ = std::strtod(v, nullptr) > 0 ? std::strtod(v, nullptr) : near_;
+        if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_TAN_Y")) tan_y_ = std::strtod(v, nullptr) > 0 ? std::strtod(v, nullptr) : tan_y_;
         if (const char* v = std::getenv("LEONIDA_AMBIENT_PASS_CEILING"))
             if (!rt::ambient::parse_level(v, ceiling_)) std::fprintf(stderr, "[ambient] LEONIDA_AMBIENT_PASS_CEILING=%s is not a number: %g\n", v, ceiling_);
         apply();
@@ -173,20 +204,30 @@ private:
     }
 
     void apply() {
-        level_bits_[0].store(rt::ambient::float_bits(float(ceiling_)), std::memory_order_relaxed);
+        const double crease[4] = {near_, tan_y_, depth_slot_.load(std::memory_order_relaxed) >= 0 ? strength_ * crease_mult_ : 0.0, radius_};
+        for (int i = 0; i < 4; ++i)
+            level_bits_[i].store(rt::ambient::float_bits(float(crease[i])), std::memory_order_relaxed);
+        level_bits_[4].store(rt::ambient::float_bits(float(ceiling_)), std::memory_order_relaxed);
         for (int i = 0; i < 3; ++i)
-            level_bits_[1 + i].store(rt::ambient::float_bits(float(level_ * tint_[i])), std::memory_order_relaxed);
+            level_bits_[5 + i].store(rt::ambient::float_bits(float(level_ * tint_[i])), std::memory_order_relaxed);
     }
 
     double level_ = 0.15, tint_[3] = {1.0, 0.98, 0.94};
     std::string level_file_;
     bool file_seen_ = false;
-    std::atomic<std::uint32_t> level_bits_[4] = {};
+    std::atomic<std::uint32_t> level_bits_[8] = {};
+    // The creases (a program made with a depth image reads them): the near plane and the tangent of half the field of
+    // view the depth is read in, the strength, and the radius in metres. LEONIDA_AMBIENT_PASS_CREASE=<strength>,<radius>
+    // (0 strength: none), _NEAR, _TAN_Y.
+    std::atomic<int> depth_slot_{-1};
+    double crease_mult_ = 1.0;  // the level file's second number
+    double near_ = 0.1, tan_y_ = 0.45, strength_ = 1.0, radius_ = 0.6;
     double ceiling_ = 1000.0;
     std::uint64_t mask_offset_ = ~0ull;
     std::atomic<std::int64_t> next_poll_ms_{0};
     std::vector<std::string> parts_;
     std::vector<std::uint64_t> offsets_;
+    std::vector<std::pair<unsigned, std::uint64_t>> probe_;
     std::vector<std::uint32_t> words_;
     std::uint32_t gx_ = 320, gy_ = 360;
 };

@@ -3664,6 +3664,14 @@ The console has two list topologies Vulkan lacks: rectangle list (`IASetPrimitiv
   The others stay on the fallback (`PendingImage::first_mip`) until a later fill has their mips. The image still has
   memory for every mip: `LEONIDA_TITLE_PARTIAL_MIPS_MB` (2048) limits the image memory of the textures filled in
   part. Arrays, cubes and volumes are filled whole or not at all.
+- With `LEONIDA_TITLE_MIP_CLAMP=1` as well, a first fill may start at any readable mip, and a view that starts above
+  the mips filled so far is made over the image's filled mips (its first mip moves down to the first filled one) instead
+  of reading the zero image: a blurrier texture while the larger mips are unreadable, never zeros. When a later fill adds
+  mips the clamped views are made again with the new range, and whole ones once mip 0 is in. Arithmetic:
+  `clamp_view_to_filled` (`mip_clamp_test`).
+- `LEONIDA_TEXTURE_STALE_LOG` also prints a `texture memory wait` line: how many textures that were found unreadable
+  became readable since the last line (and how long they waited), and how many still wait, by age (over 10, 60 and
+  300 s). That tells a game that never makes the pages readable from a runtime that misses the moment they are.
 - Small optimal Vulkan images synthesized for slot-70 texture views share memory pages. Each slice meets the
   image's size, alignment and memory type requirements. The GPU retirement queue destroys the image before its
   slice can be reused. Large images, dedicated-only images, and failed pool allocations use individual memory

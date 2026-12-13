@@ -3117,6 +3117,16 @@ bool console_heap_shadow_enabled() {
 // TitleImage is defined in d3d12_com.h.
 class Resource;
 struct DeviceState;
+
+// LEONIDA_TITLE_MIP_CLAMP=1 (with LEONIDA_TITLE_PARTIAL_MIPS=1): a view of a slot-70 texture that starts above the first
+// mip filled so far samples from that mip on (blurrier), instead of the zero image, until the larger mips are filled.
+inline bool title_mip_clamp() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("LEONIDA_TITLE_MIP_CLAMP");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
 // `why`, when given, says what refused a T#: the first refusals are logged with their words (scan_console_slots).
 TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWords& words, const char** why = nullptr);
 struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
@@ -8964,6 +8974,15 @@ struct DeviceState {
         std::map<leonida::DescriptorKey, leonida::gfx10::Image> keys;
     };
     std::unordered_map<VkImage, PendingImage> pending_image_keys;
+    // The view `image` names starts above the mips filled so far (`filled_from`, the title's own levels)?
+    static bool starts_above(const leonida::gfx10::Image& image, std::uint32_t filled_from) {
+        return leonida::gfx10::view_starts_above(image, filled_from);
+    }
+    // The same view limited to the mips filled: it starts at the first one (a view with none in its range keeps one).
+    // False when the clamp is off, or nothing was filled yet.
+    static bool clamp_to_filled(leonida::gfx10::Image& image, std::uint32_t filled_from) {
+        return title_mip_clamp() && leonida::gfx10::clamp_view_to_filled(image, filled_from);
+    }
     using ZeroShape = std::tuple<DXGI_FORMAT, UINT64, UINT, UINT16, UINT16>;
     std::mutex zero_image_mutex;
     std::map<ZeroShape, Resource*> zero_images;
@@ -9087,8 +9106,12 @@ struct DeviceState {
         namespace g = leonida::gfx10;
         if (!bindless) return false;
         auto pending = pending_image_keys.find(vk_image);
-        if (pending != pending_image_keys.end() && image.first_mip < pending->second.first_mip) {
+        if (pending != pending_image_keys.end() && starts_above(image, pending->second.first_mip)) {
             pending->second.keys.try_emplace(words, image);
+            leonida::gfx10::Image clamped = image;
+            if (clamp_to_filled(clamped, pending->second.first_mip))
+                return bind_image_locked(words, clamped, vk_image, image_format, aspects, storage, allow_channel_cast,
+                                         uint_backed, why);
             if (!pending->second.zero) return true;
             vk_image = pending->second.zero;
         }
@@ -9149,8 +9172,12 @@ struct DeviceState {
             return false;
         }
         if (const auto pending = pending_image_keys.find(vk_image);
-            pending != pending_image_keys.end() && image.first_mip < pending->second.first_mip) {
+            pending != pending_image_keys.end() && starts_above(image, pending->second.first_mip)) {
             pending->second.keys.try_emplace(words, image);
+            leonida::gfx10::Image clamped = image;
+            if (clamp_to_filled(clamped, pending->second.first_mip))
+                return bind_image_views_locked(words, clamped, vk_image, view_format, channels_format, storage_format,
+                                               aspects, sampled, storage, slices, sampled_only, why);
             if (!pending->second.zero) return true;
             vk_image = pending->second.zero;
         }
@@ -9390,6 +9417,21 @@ struct DeviceState {
         std::lock_guard lock(descriptor_mutex);
         images_by_address.erase(address);
         forget_image_views_locked(address);
+    }
+    // One view's entry, so the key can be made again (a clamped view, when more mips are filled).
+    void forget_view_key_locked(const leonida::gfx10::ImageWords& words) {
+        if (!bindless) return;
+        const auto entry = image_entries.find(words);
+        if (entry == image_entries.end()) return;
+        const auto [first, last] = image_keys.equal_range(entry->second.address);
+        for (auto it = first; it != last; ++it)
+            if (it->second == leonida::DescriptorKey(words)) {
+                image_keys.erase(it);
+                break;
+            }
+        bindless->erase_key(entry->first);
+        release(entry->second);
+        image_entries.erase(entry);
     }
     void forget_image_views_locked(std::uint64_t address) {
         if (!bindless) return;
@@ -11324,12 +11366,19 @@ public:
         if (!deferred_stream_) return;
         std::lock_guard lock(device_.descriptor_mutex);
         DeviceState::PendingImage ready;
+        std::map<leonida::DescriptorKey, leonida::gfx10::Image> still_above;  // clamp: bound again, from `from`
         if (const auto pending = device_.pending_image_keys.find(image_); pending != device_.pending_image_keys.end()) {
             ready = pending->second;
-            std::erase_if(ready.keys, [&](const auto& key) { return key.second.first_mip < from; });
+            std::erase_if(ready.keys, [&](const auto& key) { return DeviceState::starts_above(key.second, from); });
+            if (title_mip_clamp()) {  // views clamped to the mips filled before are made again for these
+                const auto owner = device_.images_by_address.find(image_address_);
+                if (owner != device_.images_by_address.end() && owner->second == this)
+                    for (const auto& key : pending->second.keys) device_.forget_view_key_locked(key.first);
+            }
             if (from) {
                 pending->second.first_mip = from;
-                std::erase_if(pending->second.keys, [&](const auto& key) { return key.second.first_mip >= from; });
+                std::erase_if(pending->second.keys, [&](const auto& key) { return !DeviceState::starts_above(key.second, from); });
+                still_above = pending->second.keys;
             } else {
                 device_.pending_image_keys.erase(pending);
             }
@@ -11340,6 +11389,10 @@ public:
             for (const auto& [words, image] : ready.keys)
                 device_.bind_image_locked(words, image, image_, format_, aspects_, false, has_view_format_list(),
                                           uint_backed_);
+            if (title_mip_clamp())
+                for (const auto& [words, image] : still_above)
+                    device_.bind_image_locked(words, image, image_, format_, aspects_, false, has_view_format_list(),
+                                              uint_backed_);
         }
         if (!from) deferred_stream_ = false;
     }
@@ -14943,6 +14996,7 @@ public:
                 pipeline_.after = &PipelineState::ambient_thunk;
                 pipeline_.after_context = this;
                 pipeline_.after_words = AmbientPass::get()->words_source();
+                pipeline_.after_address = &PipelineState::ambient_address_thunk;
                 std::fprintf(stderr, "[ambient] the pass follows %s\n", entry->name.c_str());
             }
         if (!pipeline_.skipped) order_install(pipeline_.requested, pipeline_.request_context, 'c', entry->name);
@@ -15694,6 +15748,8 @@ private:
         pass->poll();
         const std::uint64_t n = st->runs.fetch_add(1);
         if (n < 4 && !pass->offsets().empty()) ambient_log_descriptors(roots, n);
+        if ((n == 0 || n == 600) && !pass->probe().empty()) ambient_log_probe(roots, n);
+        if ((n % 50) == 0 && !pass->probe().empty()) ambient_find_depth(roots);
         VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -16058,6 +16114,73 @@ private:
     // address a shader reads the table at: a range of the GPU address arena, or the copy the layer made of the title's
     // descriptor heap (an import outside the arena). The alias table turns the second into the title's own address,
     // where the CPU keeps the words; an arena address is read through the arena's host mapping.
+    // The descriptor the creases read as the depth image: its address in the title's table, or (the depth image not
+    // found yet) the light image's, which only has to be a valid T# then, the strength being 0.
+    static std::uint32_t ambient_address_thunk(void* self, const std::array<std::uint32_t, 32>& roots) {
+        return static_cast<PipelineState*>(self)->ambient_address(roots);
+    }
+    std::uint32_t ambient_address(const std::array<std::uint32_t, 32>& roots) {
+        AmbientPass* const pass = AmbientPass::get();
+        const int slot = pass->depth_slot();
+        if (slot >= 0 && std::size_t(slot) < pass->probe().size()) {
+            const auto& [table, off] = pass->probe()[std::size_t(slot)];
+            return std::uint32_t(std::uint64_t(roots[table ? 5 : 4]) + off);
+        }
+        return pass->offsets().empty() ? roots[5] : std::uint32_t(std::uint64_t(roots[5]) + pass->offsets().back());
+    }
+    // Looks for the depth image among the probe's descriptors: a depth format, the light image's size.
+    void ambient_find_depth(const std::array<std::uint32_t, 32>& roots) {
+        AmbientPass* const pass = AmbientPass::get();
+        if (pass->depth_slot() >= 0 || pass->offsets().empty()) return;
+        VkImage light{};
+        VkFormat lf{};
+        std::uint32_t lw = 0, lh = 0;
+        if (!ambient_find_image(std::uint64_t(roots[5]) + pass->offsets().back(), light, lf, lw, lh)) return;
+        const auto& probe = pass->probe();
+        for (std::size_t i = 0; i < probe.size(); ++i) {
+            VkImage image{};
+            VkFormat format{};
+            std::uint32_t w = 0, h = 0;
+            if (!ambient_find_image(std::uint64_t(roots[probe[i].first ? 5 : 4]) + probe[i].second, image, format, w, h)) continue;
+            const bool depth = format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+                               format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D16_UNORM_S8_UINT ||
+                               format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            if (!depth || w != lw || h != lh) continue;
+            pass->set_depth_slot(int(i));
+            std::fprintf(stderr, "[ambient] depth image: probe entry %zu (table %u, +0x%llx), VkFormat %d, %ux%u: creases on\n", i,
+                         probe[i].first, static_cast<unsigned long long>(probe[i].second), int(format), w, h);
+            return;
+        }
+    }
+
+    // LEONIDA_AMBIENT_PASS_PROBE: each named descriptor of the title's two tables: its format, size and the Vulkan
+    // format of its image (a depth image is D32 or D24S8 there).
+    void ambient_log_probe(const std::array<std::uint32_t, 32>& roots, std::uint64_t run_number) {
+        for (const auto& [table, off] : AmbientPass::get()->probe()) {
+            const std::uint64_t at = std::uint64_t(roots[table ? 5 : 4]) + off;
+            const char* how = "";
+            const std::uint8_t* host = ambient_host_words(at, how);
+            if (!host) {
+                std::fprintf(stderr, "[ambient] probe %u:0x%llx: no host address\n", table, static_cast<unsigned long long>(off));
+                continue;
+            }
+            std::uint32_t w[8];
+            std::memcpy(w, host, sizeof w);
+            namespace g = leonida::gfx10;
+            g::Image image{};
+            const bool ok = g::is_image(g::ImageWords{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]}) &&
+                            g::decode(g::ImageWords{w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]}, image);
+            VkImage vk = VK_NULL_HANDLE;
+            VkFormat vf = VK_FORMAT_UNDEFINED;
+            std::uint32_t fw = 0, fh = 0;
+            const bool found = ok && ambient_find_image(at, vk, vf, fw, fh);
+            std::fprintf(stderr, "[ambient] probe run %llu %u:0x%llx: %s, GFX10 format field %u, %ux%u, image %s VkFormat %d\n",
+                         static_cast<unsigned long long>(run_number), table, static_cast<unsigned long long>(off),
+                         ok ? "a T#" : "not a T#", (w[1] >> 20) & 0x1FFu, ok ? image.width : 0u, ok ? image.height : 0u,
+                         found ? "found," : "not found,", int(vf));
+        }
+    }
+
     void ambient_log_descriptors(const std::array<std::uint32_t, 32>& roots, std::uint64_t run_number) {
         AmbientPass* const pass = AmbientPass::get();
         for (const std::uint64_t off : pass->offsets()) {
@@ -16752,6 +16875,7 @@ struct TitleTexture {
     // slice has other values than 0 and the mip count). memory.pending(): above fill_limit, no use yet.
     unsigned readable_from = 0;
     unsigned filled_from = 0;               // fills > 0: the image holds the mips from here on
+    std::uint64_t wait_since_ms = 0;        // diagnostic_ms of the first probe that found it unreadable (0: not waiting)
 };
 
 // The layout of a slot-133 texture as the title's own XG computer for its shape says (title_xg_layouts): how the title
@@ -19769,6 +19893,8 @@ private:
     // The largest first mip a fill may start at: what is filled already is never left half old.
     static unsigned fill_limit(const TitleTexture& t) {
         if (!partial_texture(t)) return 0;
+        // With the clamp a first fill may start at any mip that is readable: the views above it sample from there.
+        if (title_mip_clamp()) return t.fills ? t.filled_from : t.layout.layout.mips - 1;
         return t.fills ? t.filled_from : std::min(t.view_mip, t.layout.layout.mips - 1);
     }
     static unsigned fill_from(const TitleTexture& t) { return std::min(t.readable_from, fill_limit(t)); }
@@ -19815,6 +19941,17 @@ private:
         t.readable_from = rt::xg_xs::first_mip_within(
             t.layout, leonida::texture_memory_readable_bytes(std::uintptr_t(t.cpu), t.layout.layout.size, commit));
         const bool readable = t.readable_from <= fill_limit(t);
+        // Whether the pages come late (the game commits them some time after the descriptor) or never: how long the
+        // textures that did become readable waited, and (log_stale_textures) how many still wait, and since when.
+        if (!readable) {
+            if (!t.wait_since_ms) t.wait_since_ms = std::max<std::uint64_t>(1, leonida::diagnostic_ms());
+        } else if (t.wait_since_ms) {
+            const std::uint64_t age = leonida::diagnostic_ms() - t.wait_since_ms;
+            ++ready_total_;
+            ready_age_sum_ms_ += age;
+            ready_age_max_ms_ = std::max(ready_age_max_ms_, age);
+            t.wait_since_ms = 0;
+        }
         const std::size_t where = title_pass_ ? 0 : 1;
         TitleTextureStats& s = title_stats_;
         s.probe_ns[where] += std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -20019,10 +20156,35 @@ private:
         return n;
     }
 
+    // Textures that were found unreadable and later readable (probe_title_texture), since the start / the last line.
+    std::uint64_t ready_total_ = 0, ready_logged_ = 0, ready_age_sum_ms_ = 0, ready_age_max_ms_ = 0;
     void log_stale_textures() {
         const unsigned want = stale_log_count();
         if (!want) return;
         const std::uint64_t now = leonida::diagnostic_ms();
+        {   // every texture still waiting for readable memory, by how long (a count, not just the stalest few)
+            std::size_t waiting = 0, over10 = 0, over60 = 0, over300 = 0;
+            std::uint64_t oldest = 0;
+            for (const auto& [address, t] : state_.title_textures) {
+                if (!t->wait_since_ms) continue;
+                const std::uint64_t age = now - t->wait_since_ms;
+                ++waiting;
+                over10 += age > 10000;
+                over60 += age > 60000;
+                over300 += age > 300000;
+                oldest = std::max(oldest, age);
+            }
+            const std::uint64_t fresh = ready_total_ - ready_logged_;
+            std::fprintf(stderr,
+                         "[rt] texture memory wait t=%.1f s: %llu became readable since the last line (waited %.1f s "
+                         "on average, longest ever %.1f s; %llu in all), %zu still waiting: %zu over 10 s, %zu over 60 s, "
+                         "%zu over 300 s, the oldest %.1f s\n",
+                         double(now) / 1000.0, static_cast<unsigned long long>(fresh),
+                         fresh ? double(ready_age_sum_ms_) / double(ready_total_) / 1000.0 : 0.0,
+                         double(ready_age_max_ms_) / 1000.0, static_cast<unsigned long long>(ready_total_), waiting,
+                         over10, over60, over300, double(oldest) / 1000.0);
+            ready_logged_ = ready_total_;
+        }
         struct Row { std::uint64_t since, address; const TitleTexture* t; };
         std::vector<Row> rows;
         std::map<std::tuple<int, std::uint64_t, unsigned>, std::pair<std::size_t, std::size_t>> by_shape;  // count, waiting

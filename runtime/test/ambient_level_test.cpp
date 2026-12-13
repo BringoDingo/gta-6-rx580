@@ -14,7 +14,22 @@ static int failures = 0;
         }                                                                     \
     } while (0)
 
+static void level_file_cases() {
+    double level = 0.5, crease = 1.0;
+    CHECK(rt::ambient::parse_level_file("0.15 0\n", level, crease) && level == 0.15 && crease == 0.0);
+    CHECK(rt::ambient::parse_level_file("0.2\n", level, crease) && level == 0.2 && crease == 0.0);  // crease kept
+    CHECK(rt::ambient::parse_level_file(" 0.1   1 \r\n", level, crease) && level == 0.1 && crease == 1.0);
+    level = 0.3;
+    crease = 0.7;
+    CHECK(!rt::ambient::parse_level_file("0.15 x", level, crease) && level == 0.3 && crease == 0.7);
+    CHECK(!rt::ambient::parse_level_file("0.15 -1", level, crease));
+    CHECK(!rt::ambient::parse_level_file("0.15 1 2", level, crease));
+    CHECK(!rt::ambient::parse_level_file("", level, crease));
+    CHECK(!rt::ambient::parse_level_file("0 1", level, crease));
+}
+
 int main() {
+    level_file_cases();
     using namespace rt::ambient;
     const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
     // The same words tools/ambient_pass.py makes (e5_pack).

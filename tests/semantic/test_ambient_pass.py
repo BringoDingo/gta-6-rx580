@@ -132,6 +132,172 @@ class Listing(unittest.TestCase):
         self.assertIn("s_load_dwordx8 s[40:47], s[8:9], 0xa0", text)
 
 
+class Lane:
+    """One lane of a wave running a listing: the instructions the pass uses, in single precision. Registers are
+    32-bit words; `depth` answers image_load of the depth image."""
+
+    def __init__(self, depth, regs):
+        self.reg = {"vcc_lo": 0}
+        self.reg.update(regs)
+        self.depth = depth
+
+    @staticmethod
+    def f32(x):
+        try:
+            return struct.unpack("<f", struct.pack("<f", x))[0]
+        except OverflowError:
+            return math.copysign(math.inf, x)
+
+    def fl(self, bits):
+        return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+
+    def bits(self, x):
+        return struct.unpack("<I", struct.pack("<f", self.f32(x)))[0]
+
+    def val(self, tok, floaty):
+        tok = tok.strip()
+        if tok in self.reg:
+            return self.reg[tok]
+        if tok.lower().startswith(("0x", "-0x")):
+            return int(tok, 0) & 0xFFFFFFFF
+        if "." in tok or floaty:
+            return self.bits(float(tok)) if "." in tok or tok not in ("0",) else 0
+        return int(tok, 0) & 0xFFFFFFFF
+
+    def run(self, lines):
+        import re
+        sg = lambda b: b - (1 << 32) if b & 0x80000000 else b
+        fl, bits, f32, reg = self.fl, self.bits, self.f32, self.reg
+        for line in lines:
+            op, args = (line.split(None, 1) + [""])[:2]
+            op = op.replace("_e32", "").replace("_e64", "")
+            if op == "s_waitcnt":
+                continue
+            if op == "image_load":
+                m = re.match(r"(v\d+), v\[(\d+):(\d+)\]", args)
+                reg[m.group(1)] = bits(self.depth(sg(reg[f"v{m.group(2)}"]), sg(reg[f"v{m.group(3)}"])))
+                continue
+            a = [x.strip() for x in args.split(",")]
+            floaty = "f32" in op or op == "v_fma_f32"
+            d = a[0]
+            s = [self.val(x, floaty and not op.startswith("v_cvt_f32_i32") and not op.startswith("v_cvt_f32_u32"))
+                 for x in a[1:]]
+            if op == "v_mov_b32": r = s[0]
+            elif op == "v_and_b32": r = s[0] & s[1]
+            elif op == "v_add_nc_u32": r = (s[0] + s[1]) & 0xFFFFFFFF
+            elif op == "v_max_i32": r = max(sg(s[0]), sg(s[1])) & 0xFFFFFFFF
+            elif op == "v_min_i32": r = min(sg(s[0]), sg(s[1])) & 0xFFFFFFFF
+            elif op == "v_max_f32": r = bits(max(fl(s[0]), fl(s[1])))
+            elif op == "v_min_f32": r = bits(min(fl(s[0]), fl(s[1])))
+            elif op == "v_add_f32": r = bits(fl(s[0]) + fl(s[1]))
+            elif op == "v_sub_f32": r = bits(fl(s[0]) - fl(s[1]))
+            elif op == "v_mul_f32": r = bits(fl(s[0]) * fl(s[1]))
+            elif op == "v_fma_f32": r = bits(fl(s[0]) * fl(s[1]) + fl(s[2]))
+            elif op == "v_rcp_f32": r = bits(1.0 / fl(s[0]) if fl(s[0]) else math.inf)
+            elif op == "v_rsq_f32": r = bits(1.0 / math.sqrt(fl(s[0])) if fl(s[0]) > 0 else math.inf)
+            elif op == "v_sin_f32": r = bits(math.sin(2.0 * math.pi * fl(s[0])))
+            elif op == "v_cos_f32": r = bits(math.cos(2.0 * math.pi * fl(s[0])))
+            elif op == "v_fract_f32": r = bits(fl(s[0]) - math.floor(fl(s[0])))
+            elif op == "v_rndne_f32": r = bits(float(round(fl(s[0]))))
+            elif op == "v_cvt_f32_i32": r = bits(float(sg(s[0])))
+            elif op == "v_cvt_f32_u32": r = bits(float(s[0]))
+            elif op == "v_cvt_i32_f32": r = int(fl(s[0])) & 0xFFFFFFFF
+            elif op == "v_cvt_u32_f32": r = int(fl(s[0])) & 0xFFFFFFFF
+            elif op == "v_cmp_lt_f32": reg[d if d != "vcc_lo" else "vcc_lo"] = 1 if fl(s[0]) < fl(s[1]) else 0; continue
+            elif op == "v_cmp_le_f32": reg[d] = 1 if fl(s[0]) <= fl(s[1]) else 0; continue
+            elif op == "s_and_b32": r = s[0] & s[1]
+            elif op == "v_cndmask_b32":
+                r = s[1] if reg[a[3]] else s[0]
+            else:
+                raise AssertionError("the interpreter does not know " + op)
+            reg[d] = r & 0xFFFFFFFF
+        return reg
+
+
+class CreaseArithmetic(unittest.TestCase):
+    """crease_lines against crease_reference: the same 12-sample depth test, once in double precision, once as the
+    pass's single-precision instructions."""
+
+    W, H = 160, 90
+    NEAR, TAN_Y, STRENGTH, RADIUS = 0.1, 0.45, 1.0, 0.6
+
+    def scene(self, name):
+        # reversed depth (near / distance), as the title's: a back wall 3 m away, a side wall meeting it in a corner
+        # at x = 80, a floor falling away at the bottom of the picture
+        def depth(x, y):
+            if name == "flat":
+                return self.NEAR / 3.0
+            if name == "corner":
+                z = 3.0 if x < 80 else 3.0 - (x - 80) * 0.03
+                return self.NEAR / max(z, 0.2)
+            if name == "step":
+                return self.NEAR / (3.0 if x < 80 else 1.5)
+        return depth
+
+    def run_pixel(self, depth, x, y, strength=None):
+        regs = {"v2": x, "v3": y, "s16": ap.f32_bits(self.W), "s17": ap.f32_bits(self.H),
+                "s24": ap.f32_bits(self.NEAR), "s25": ap.f32_bits(self.TAN_Y),
+                "s26": ap.f32_bits(self.STRENGTH if strength is None else strength),
+                "s27": ap.f32_bits(self.RADIUS), "s29": ap.f32_bits(1.0), "s30": ap.f32_bits(1.0),
+                "s31": ap.f32_bits(1.0)}
+        lane = Lane(lambda px, py: depth(px, py), regs)
+        out = lane.run(ap.crease_lines())
+        return lane.fl(out["v26"])
+
+    def test_a_flat_wall_is_open(self):
+        depth = self.scene("flat")
+        for x, y in ((20, 20), (80, 45), (140, 70)):
+            self.assertAlmostEqual(self.run_pixel(depth, x, y), 1.0, delta=0.02)
+            self.assertAlmostEqual(ap.crease_reference(depth, x, y, self.W, self.H, self.NEAR, self.TAN_Y,
+                                                      self.STRENGTH, self.RADIUS), 1.0, delta=0.02)
+
+    def test_the_corner_is_darker_than_the_wall(self):
+        depth = self.scene("corner")
+        wall = self.run_pixel(depth, 20, 45)
+        corner = self.run_pixel(depth, 80, 45)
+        self.assertGreater(wall, 0.95)
+        self.assertLess(corner, wall - 0.05)
+
+    def test_the_listing_follows_the_reference(self):
+        depth = self.scene("corner")
+        worst = 0.0
+        total = 0.0
+        n = 0
+        for y in range(10, 80, 7):
+            for x in range(64, 100, 3):
+                got = self.run_pixel(depth, x, y)
+                want = ap.crease_reference(depth, x, y, self.W, self.H, self.NEAR, self.TAN_Y, self.STRENGTH,
+                                           self.RADIUS)
+                worst = max(worst, abs(got - want))
+                total += abs(got - want)
+                n += 1
+        # the samples sit on whole pixels: single against double precision can move one by a pixel
+        self.assertLess(total / n, 0.02)
+        self.assertLess(worst, 0.25)
+
+    def test_no_strength_is_no_darkening(self):
+        depth = self.scene("corner")
+        self.assertAlmostEqual(self.run_pixel(depth, 80, 45, strength=0.0), 1.0, delta=1e-6)
+
+    def test_the_result_stays_between_zero_and_the_level(self):
+        import random
+        rng = random.Random(3)
+        noise = [[rng.uniform(0.02, 0.5) for _ in range(self.W)] for _ in range(self.H)]
+        depth = lambda x, y: noise[min(max(y, 0), self.H - 1)][min(max(x, 0), self.W - 1)]
+        for _ in range(40):
+            v = self.run_pixel(depth, rng.randrange(self.W), rng.randrange(self.H))
+            self.assertTrue(0.0 <= v <= 1.0, v)
+
+    def test_a_listing_with_depth_translates_and_loads_the_depth(self):
+        text = ap.listing(0x80, 0x10, 0xa0, 0xc0, depth=True)
+        self.assertIn("s_load_dwordx8 s[56:63], s[22:23], 0x0", text)
+        self.assertNotIn("s_load_dwordx8 s[56:63], s[22:23], 0x0", ap.listing(0x80, 0x10, 0xa0, 0xc0))
+        self.assertIn("v_mul_f32_e32 v26, s29, v88", text)
+        self.assertIn("v_max_f32_e32 v20, v26, v17", text)
+        self.assertEqual(text.count("image_store"), 1)
+        self.assertNotIn("s_cmp", text)
+
+
 class FloorArithmetic(unittest.TestCase):
     """The per-pixel arithmetic of the listing (ambient_pass.floor_lines), run by a small interpreter of the few
     instructions it uses, against e5_unpack / e5_pack: max(texel, level) per channel, packed again."""

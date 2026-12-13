@@ -132,6 +132,24 @@ inline void apply_mip_drop(Image& image, std::uint32_t drop) {
     image.mip_drop = drop;
 }
 
+// A texture filled from mip `filled_from` on (the title's own levels): does the view start above that?
+inline bool view_starts_above(const Image& image, std::uint32_t filled_from) {
+    return image.first_mip + image.mip_drop < filled_from;
+}
+
+// The same view limited to the mips that hold data: it starts at the first one, and a view none of whose levels
+// does keeps one level (the smallest range that samples something). False, the view unchanged, when nothing is filled
+// (filled_from == UINT32_MAX) or that mip is not one of the image's.
+inline bool clamp_view_to_filled(Image& image, std::uint32_t filled_from) {
+    if (filled_from == UINT32_MAX) return false;
+    const std::uint32_t first = filled_from > image.mip_drop ? filled_from - image.mip_drop : 0;
+    const std::uint32_t last = image.first_mip + image.mip_count - 1;
+    if (first >= image.resource_mips) return false;
+    image.first_mip = first;
+    image.mip_count = last >= first ? last - first + 1 : 1;
+    return true;
+}
+
 // As ac_build_gfx10_texture_descriptor and ac_set_mutable_tex_desc_fields fill it:
 //   WORD0  BASE_ADDRESS = address >> 8
 //   WORD1  BASE_ADDRESS_HI [7:0] = address >> 40, MIN_LOD [19:8] (4.8 fixed), FORMAT [28:20], WIDTH_LO [31:30]

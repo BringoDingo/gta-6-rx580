@@ -933,7 +933,10 @@ struct ComputePipeline {
                   const std::function<void(VkPipeline, std::uint32_t, std::uint32_t, std::uint32_t)>& run,
                   const std::array<std::uint32_t, 32>& user_data) = nullptr;
     void* after_context = nullptr;
-    const std::atomic<std::uint32_t>* after_words = nullptr;  // four words pushed as user SGPRs 28..31 for the after hook's dispatch
+    // The address (a 32-bit console address) of a descriptor the pass reads at run time, pushed as user SGPR 22 with
+    // SGPR 23 zero, from the dispatch's user data; null: nothing is pushed there.
+    std::uint32_t (*after_address)(void* context, const std::array<std::uint32_t, 32>& user_data) = nullptr;
+    const std::atomic<std::uint32_t>* after_words = nullptr;  // eight words pushed as user SGPRs 24..31 for the after hook's dispatch
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -6020,11 +6023,15 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 record(p.pipeline.pipeline);
             if (p.pipeline.after) {
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::ambient);
-                // The pass's own constants: user SGPRs 28..31, which the program just recorded did not see (it is
+                // The pass's own constants: user SGPRs 24..31, which the program just recorded did not see (it is
                 // already recorded) and the pass reads.
                 if (p.pipeline.after_words)
-                    for (unsigned i = 0; i < 4; ++i)
-                        data.s[28 + i] = p.pipeline.after_words[i].load(std::memory_order_relaxed);
+                    for (unsigned i = 0; i < 8; ++i)
+                        data.s[24 + i] = p.pipeline.after_words[i].load(std::memory_order_relaxed);
+                if (p.pipeline.after_address) {
+                    data.s[22] = p.pipeline.after_address(p.pipeline.after_context, dispatch->user_data);
+                    data.s[23] = 0;
+                }
                 p.pipeline.after(p.pipeline.after_context, command_buffer, vk, record_groups, dispatch->user_data);
             }
             if constexpr (Checkpoints) checkpoints->dispatched(command_buffer);

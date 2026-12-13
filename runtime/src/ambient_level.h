@@ -51,6 +51,29 @@ inline bool parse_level(const std::string& text, double& level) {
     return true;
 }
 
+// A level file: the level, then optionally the crease switch, 0 (off) to 1 (the strength set) or more, as "0.15 1". With
+// no second number `crease` keeps its value. False for anything else, leaving both as they were.
+inline bool parse_level_file(const std::string& text, double& level, double& crease) {
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    const double l = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(l) || !(l > 0.0) || l > kMaxLevel) return false;
+    double c = crease;
+    const char* rest = end;
+    while (*rest == ' ' || *rest == '\t') ++rest;
+    if (*rest && *rest != '\r' && *rest != '\n') {
+        char* end2 = nullptr;
+        c = std::strtod(rest, &end2);
+        if (end2 == rest || !std::isfinite(c) || c < 0.0 || c > 10.0) return false;
+        end = end2;
+    }
+    for (; *end; ++end)
+        if (*end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') return false;
+    level = l;
+    crease = c;
+    return true;
+}
+
 // The tint as "r,g,b" (three finite numbers, none negative); false leaves `out` alone.
 inline bool parse_tint(const std::string& text, double out[3]) {
     double v[3];
