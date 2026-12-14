@@ -71,7 +71,7 @@ inline constexpr std::uint32_t indirect_clamp_draw_indexed = 1;
 inline constexpr std::uint32_t indirect_clamp_dispatch = 2;
 inline constexpr std::uint32_t indirect_clamp_mesh = 3;
 // A mesh dispatch the device runs as compute (no VK_EXT_mesh_shader): the same {x, 1, 1} records as kind 3, each followed by
-// the VkDrawIndirectCommand of the vertex draw that reads its slots, {x * vertices per group, 1, 0, 0} (7 words).
+// the VkDrawIndirectCommand of the vertex draw that reads its slots, {x * vertices per group, 1, 0, 0} (8 words: the eighth is 0, the firstInstance of a VkDrawIndexedIndirectCommand read from the same bytes).
 inline constexpr std::uint32_t indirect_clamp_mesh_compute = 4;
 
 // What the pass bounds, as indirect_clamp.comp states them.
@@ -169,7 +169,7 @@ inline void note_mesh_indirect(std::uint32_t records, std::uint32_t run) {
 // The record size of each kind, as Vulkan's indirect commands define it and D3D12's argument structs match.
 inline constexpr std::uint32_t indirect_clamp_record_size(std::uint32_t kind) {
     return kind == indirect_clamp_draw ? 4u * 4u : kind == indirect_clamp_draw_indexed ? 5u * 4u
-           : kind == indirect_clamp_mesh_compute ? 7u * 4u : 3u * 4u;
+           : kind == indirect_clamp_mesh_compute ? 8u * 4u : 3u * 4u;
 }
 
 // Where a clamped ExecuteIndirect call's arguments are, and what its clamp pass needs to record it.
@@ -446,7 +446,7 @@ inline constexpr std::uint32_t indirect_clamp_table_mode = 1u << 31u;
 inline IndirectClampPush indirect_clamp_push(const ClampedIndirect& job, std::uint32_t first, std::uint32_t records,
                                              const VkPhysicalDeviceLimits& limits) {
     const std::uint32_t tags = job.kind <= indirect_clamp_draw_indexed ? (job.kind == indirect_clamp_draw ? 4u : 5u)
-                               : job.kind == indirect_clamp_mesh_compute ? 7u : 3u;
+                               : job.kind == indirect_clamp_mesh_compute ? 8u : 3u;
     // Use local word offsets within each chunk. Only the count comparison needs the global record index.
     return {job.arguments + VkDeviceAddress(first) * job.stride_words * 4,
             job.count,
@@ -728,7 +728,7 @@ inline bool IndirectArgumentClamp::prepare(VkBuffer arguments, VkDeviceSize argu
                                            std::uint32_t max_count, Slot slot, ClampedIndirect& out) {
     out = {};
     const std::uint32_t record_size = indirect_clamp_record_size(kind);
-    // The D3D12 records are 12 bytes whatever the kind (a mesh dispatch run as compute writes 28 bytes of them out).
+    // The D3D12 records are 12 bytes whatever the kind (a mesh dispatch run as compute writes 32 bytes of them out).
     const std::uint32_t source_size = kind == indirect_clamp_mesh_compute ? 3u * 4u : record_size;
     if (kind > indirect_clamp_mesh_compute || !arguments || !max_count || stride < source_size || stride % 4 ||
         (argument_offset % 4) != 0 || (count && (count_offset % 4) != 0)) {

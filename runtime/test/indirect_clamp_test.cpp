@@ -356,20 +356,20 @@ int main() {
     //     {x * vertices per group, 1, 0, 0}; x is cut at the group cap (the mesh scratch's slots), and an unfilled record,
     //     or one past the count, is all zeros (no groups, no vertices).
     {
-        constexpr std::uint32_t kWords = 7, kPerGroup = 6, kCap = 10;
+        constexpr std::uint32_t kWords = 8, kPerGroup = 6, kCap = 10;
         const std::uint32_t values[3 * 4] = {5, 3, 1, 20, 1, 1, 0, 1, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
         Clamped out{};
         CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, nullptr, out, kPerGroup, kCap));
-        CHECK(record(out, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0}));
-        CHECK(record(out, 1, kWords) == (std::vector<std::uint32_t>{kCap, 1, 1, kCap * kPerGroup, 1, 0, 0}));
+        CHECK(record(out, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0, 0}));
+        CHECK(record(out, 1, kWords) == (std::vector<std::uint32_t>{kCap, 1, 1, kCap * kPerGroup, 1, 0, 0, 0}));
         // No groups (y and z stay 1, as for kind 3): a dispatch of nothing and a draw of no vertices.
-        CHECK(record(out, 2, kWords) == (std::vector<std::uint32_t>{0, 1, 1, 0, 0, 0, 0}));
+        CHECK(record(out, 2, kWords) == (std::vector<std::uint32_t>{0, 1, 1, 0, 0, 0, 0, 0}));
         CHECK(all_zero(record(out, 3, kWords)));
         const std::uint32_t count = 1;
         Clamped counted{};
         CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, &count, counted, kPerGroup, kCap));
         CHECK(counted.count == 1);
-        CHECK(record(counted, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0}));
+        CHECK(record(counted, 0, kWords) == (std::vector<std::uint32_t>{5, 1, 1, 5 * kPerGroup, 1, 0, 0, 0}));
         CHECK(all_zero(record(counted, 1, kWords)));
     }
 
@@ -610,7 +610,7 @@ int main() {
             const std::uint32_t values[3 * 4] = {5, 3, 1, 20, 1, 1, 0, 1, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
             Clamped out{};
             CHECK(env.run(leonida::indirect_clamp_mesh_compute, 12, 4, 3, values, nullptr, out, 6, 10, mesh));
-            CHECK(record(out, 1, 7) == (std::vector<std::uint32_t>{10, 1, 1, 60, 1, 0, 0}));
+            CHECK(record(out, 1, 8) == (std::vector<std::uint32_t>{10, 1, 1, 60, 1, 0, 0, 0}));
             const auto t = book.totals(mesh);
             CHECK(t.lists == 1 && t.records == 4 && t.empty == 1 && t.unfilled == 1);
             CHECK(t.work == 15 && t.cut == 1 && t.largest == 20);

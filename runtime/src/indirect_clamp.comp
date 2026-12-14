@@ -115,7 +115,7 @@ void clamp_record(Job p, uint local) {
     // read, records that ask for no work, records never filled, the work that runs (vertex instances or groups),
     // mesh records whose x was cut, and the largest x (or vertex count) asked.
     const bool census = (p.flags & (1u << 17u)) != 0u;
-    const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : (p.kind == 4u ? 7u : 3u);
+    const uint out_words = p.kind <= 1u ? (p.kind == 0u ? 4u : 5u) : (p.kind == 4u ? 8u : 3u);
     const uint in_words = p.kind <= 1u ? out_words : 3u;  // the D3D12 record's words that are read
     const uint out_base = local * out_words;
 
@@ -153,7 +153,7 @@ void clamp_record(Job p, uint local) {
         if (census) atomicAdd(p.stats.data[20], 1u);
         return;
     }
-    uint words[7] = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uint words[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     uint cost = 0u;
     uint clamped = 0u;
     if (p.kind <= 1u) {
@@ -248,7 +248,7 @@ void clamp_record(Job p, uint local) {
     if (cost != 0u && !charge(p.list_budget, cost)) {
         clamped = 1u;
         atomicAdd(p.stats.data[2], 1u);
-        words = uint[7](0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        words = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     }
     if (clamped != 0u) {
         atomicAdd(p.stats.data[0], 1u);

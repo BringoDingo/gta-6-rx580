@@ -965,6 +965,11 @@ struct GraphicsPipeline {
     std::uint32_t mesh_max_primitives = 0;
     std::uint32_t mesh_max_vertices = 0, mesh_vertex_stride = 0, mesh_primitive_offset = 0;  // LOCAL DIAGNOSTIC
     std::uint64_t mesh_scratch_bytes = 0;  // the scratch buffer's size: more groups than it holds are not run
+    // LEONIDA_MESH_VERTEX: the pass is the --mesh-indices compute half (it writes only each primitive's vertex ids,
+    // mesh_slot_bytes = max primitives * 12) and the vertex stage is the --mesh-vertex module, which computes each vertex
+    // itself: the draw is indexed, over the scratch buffer (`mesh_index_buffer`, offset 0), x * max primitives * 3 indices.
+    bool mesh_indexed = false;
+    VkBuffer mesh_index_buffer = VK_NULL_HANDLE;
     std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
     bool viewport_with_count = false;     // pipeline uses VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT
     bool depth_bounds = false;            // depthBoundsTestEnable: the bounds are dynamic (vkCmdSetDepthBounds)
@@ -2976,6 +2981,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         const GraphicsPipeline* mesh_pipeline = draw.mesh && vk.graphics_pipeline ? vk.graphics_pipeline(draw.pipeline) : nullptr;
         const bool mesh_as_compute = mesh_pipeline && mesh_pipeline->mesh_compute && mesh_pipeline->mesh_max_primitives &&
                                      mesh_pipeline->mesh_slot_bytes && vk.dispatch_indirect && vk.draw_indirect &&
+                                     (!mesh_pipeline->mesh_indexed || (vk.draw_indexed_indirect && vk.bind_index_buffer)) &&
                                      leonida::indirect_clamp_enabled() && leonida::mesh_indirect_enabled();
         if (mesh_as_compute) p.mesh_indirect = true;
         const bool entry_available = mesh_as_compute ? true :
@@ -6155,6 +6161,10 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             // draw, before the next one's dispatch. Records past the count are zeroed by the clamp: they run empty.
             const bool mesh_indirect = d.mesh_indirect && draw->mesh && graphics.mesh_compute &&
                                        p.indirect_clamp.buffer != VK_NULL_HANDLE;
+            // What the vertex stage of an indexed mesh pipeline reads from the scratch: its index buffer.
+            const VkAccessFlags scratch_read = VK_ACCESS_SHADER_READ_BIT | (graphics.mesh_indexed ? VK_ACCESS_INDEX_READ_BIT : 0u);
+            const VkPipelineStageFlags scratch_stage =
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (graphics.mesh_indexed ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0u);
             std::uint32_t passes = 1;
             constexpr VkDeviceSize clamped_record = leonida::indirect_clamp_record_size(leonida::indirect_clamp_mesh_compute);
             if (mesh_indirect) {
@@ -6240,7 +6250,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 }
                 ledger_note(mesh_probe::ledger_indirect_pass, pass, 0, 0, 0, 0, true);
                 probe_before(0xffffffffu);
-                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                detail::memory_barrier(vk, command_buffer, scratch_read, scratch_stage,
                                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
                 if (graphics.bindless_set) {
@@ -6256,8 +6266,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
                 vk.dispatch_indirect(command_buffer, p.indirect_clamp.buffer, p.indirect_clamp.offset + pass * clamped_record);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-                                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+                                       scratch_read | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                                       scratch_stage | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
                 probe_after(true);
             } else if (draw->mesh && graphics.mesh_compute) {
                 // DispatchMesh on a device without mesh shaders: the mesh shader, translated as compute, fills one slot
@@ -6293,7 +6303,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                             draw->count, draw->instances, draw->first, false);
                 if (!mesh_pass || !groups) continue;  // nothing to run, or the pass could not be built: dropped
                 probe_before(std::uint32_t(std::min<std::uint64_t>(groups, 0xfffffffeu)));
-                detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                detail::memory_barrier(vk, command_buffer, scratch_read, scratch_stage,
                                        VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_pass);
                 if (graphics.bindless_set) {
@@ -6309,7 +6319,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
                 vk.dispatch(command_buffer, gx, gy, gz);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                                       scratch_read, scratch_stage);
                 probe_after(false);
                 mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
             }
@@ -6404,13 +6414,23 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             if (mesh_indirect) {
                 // The vertex draw of this record: {x * vertices per group, 1, 0, 0}, the dispatch record's 12 bytes on.
+                if (graphics.mesh_indexed) {
+                    // The same four words, then the record's eighth (0) as firstInstance: a VkDrawIndexedIndirectCommand.
+                    vk.bind_index_buffer(command_buffer, graphics.mesh_index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    vk.draw_indexed_indirect(command_buffer, p.indirect_clamp.buffer,
+                                             p.indirect_clamp.offset + pass * clamped_record + 3 * sizeof(std::uint32_t), 1,
+                                             std::uint32_t(clamped_record));
+                } else
                 vk.draw_indirect(command_buffer, p.indirect_clamp.buffer,
                                  p.indirect_clamp.offset + pass * clamped_record + 3 * sizeof(std::uint32_t), 1,
                                  std::uint32_t(clamped_record));
                 if (pass == 0) indirect_stats::note(indirect_stats::Event::emitted);
                 if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
             } else if (draw->mesh && graphics.mesh_compute) {
-                if (mesh_vertices) vk.draw(command_buffer, mesh_vertices, 1, 0, 0);
+                if (mesh_vertices && graphics.mesh_indexed) {
+                    vk.bind_index_buffer(command_buffer, graphics.mesh_index_buffer, 0, VK_INDEX_TYPE_UINT32);
+                    vk.draw_indexed(command_buffer, mesh_vertices, 1, 0, 0, 0);
+                } else if (mesh_vertices) vk.draw(command_buffer, mesh_vertices, 1, 0, 0);
                 if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
             } else if (raster.arguments) {
                 indirect_stats::note(indirect_stats::Event::emitted);
