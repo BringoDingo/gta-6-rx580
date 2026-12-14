@@ -161,6 +161,11 @@ FLOAT_CONTROLS = True    # False (--no-float-controls): no SignedZeroInfNanPrese
 # in push-constant dwords 36..37 (the block grows from 144 to 152 bytes). The slot layout is mesh_compute_layout();
 # the index records it as "mesh_compute". tools/mesh_compute_vs.py writes the vertex shader that draws the slots.
 MESH_COMPUTE = False
+# --mesh-vertex: a mesh shader as a VERTEX shader, one invocation per output vertex: vertex id = group * threads + lane
+# (gl_VertexIndex of an indexed draw whose index buffer a compute pass wrote). No LDS, no barrier, no output address.
+# v_readfirstlane returns the lane's own value (right while the value is the same across the group), v_mbcnt of -1 is the
+# lane id; a shader that still needs a whole-wave operation (ballot, shuffle, ...) is refused (Unsupported).
+MESH_VERTEX = False
 # --mesh-serial-waves (with --wave64-emulate): a mesh shader of more than 64 threads whose waves do not share LDS
 # runs its waves one after the other in 64 invocations, one pass per wave, so each pass is a single wave (the
 # inline_all structured form) instead of several waves side by side under mini-schedulers. See assemble().
@@ -8227,6 +8232,9 @@ class Gen:
             elif "MSG_GS_DONE" not in t:
                 raise Unsupported("gs sendmsg " + t)
             return
+        if op == "s_sendmsg" and a and "MSG_GS_ALLOC_REQ" in a[0].get("t", "") and self.stage == "ms" and MESH_VERTEX:
+            self.ms_alloc = True            # --mesh-vertex: the counts are the compute pass's business
+            return
         if op == "s_sendmsg" and a and "MSG_GS_ALLOC_REQ" in a[0].get("t", "") and self.stage == "ms":
             # SHADER-766: use an atomic workgroup store so concurrent lanes/waves never cause
             # SharedMemoryDataRace-RaceOnStore, while still storing %ms_counts when a non-zero
@@ -8425,6 +8433,10 @@ class Gen:
             r = self.tmp()
             self.emit(f"{r} = OpIMul %uint {x} {self.cu(k)}")
             self.dst(a[0], r)
+        elif op == "v_readfirstlane_b32" and MESH_VERTEX and self.stage == "ms":
+            # --mesh-vertex: a vertex shader wave may mix groups, so "lane 0 of the wave" is not this group's. The lane's
+            # own value is the same thing wherever the value is the same across the group (a group id, a descriptor).
+            self.dst(a[0], self.src_u(a[1]))
         elif op == "v_readfirstlane_b32":
             # sD = vS of the first lane that is on in EXEC (lane 0 if none is): one value for the whole wave, so
             # a ballot of the active lanes, its lowest bit, and a shuffle from that lane. Until 2026-11-21 every
@@ -9468,6 +9480,8 @@ class Gen:
             # Workgroup execution barrier; AMD orders LDS through s_waitcnt before it, so include workgroup memory.
             if self.stage not in ("cs", "ms"):
                 raise Unsupported("s_barrier outside compute")
+            if MESH_VERTEX and self.stage == "ms":
+                return                      # --mesh-vertex: no workgroup to wait for (the alloc barrier of the exports)
             if self.emulate_inline:
                 self.emit(f"OpControlBarrier {self.cu(2)} {self.cu(2)} {self.cu(0x948)}")
                 self.x_dirty = set()
@@ -16854,21 +16868,26 @@ def assemble(gen):
     cs = gen.stage == "cs"
     ms = gen.stage == "ms"
     gsx = gen.stage == "gs"
-    msc = ms and MESH_COMPUTE
+    mv = ms and MESH_VERTEX
+    msc = ms and (MESH_COMPUTE or MESH_VERTEX)
     # --f16-interp-fallback, mesh: the params whose decoded halves fit clear of this shader's params (Gen.f16_halves_of)
     if ms and not msc and F16_HALVES:
         for n in sorted(gen.ms_params):
             if n not in gen.f16_half_locs and f16_half_location(n, 0) > gen.param_max:
                 gen.f16_half_locs[n] = (f16_half_location(n, 0), f16_half_location(n, 1))
     ms_halves = [n for n in sorted(gen.ms_params) if n in gen.f16_half_locs] if ms and not msc else []
-    if msc:
+    if mv:
+        if gen.emulate or gen.ms_serial or gen.uses_lds or gen.uses_clip or gen.uses_cull or gen.bar_rounds:
+            raise Unsupported("mesh-vertex: wave emulation, serial waves, LDS, clip or cull distances")
+        gen.msc_layout = None
+    elif msc:
         gen.msc_layout = mesh_compute_layout(gen.ms["maxv"], gen.ms["maxp"], gen.clip_count if gen.uses_clip else 0,
                                              gen.cull_count if gen.uses_cull else 0, gen.ms_params)
         # Built here, before any constant is emitted, so every constant it asks for gets declared.
         # --mesh-serial-waves: the constants of each pass's output index too (_translate asked for them).
         gen.msc_epilogue = mesh_compute_epilogue(gen)
     # --pc-tail-ubo: the uniform block exists only when the shader reads the tail (after the epilogue, which reads it).
-    gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or msc)
+    gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or (msc and not mv))
     if gen.emulate:
         # No subgroup operation is left (x_round does them through %x_buf), so none of their capabilities.
         if any("OpGroupNonUniform" in l or "%sg_lane" in l
@@ -16896,10 +16915,11 @@ def assemble(gen):
         sx, sy, _ = gen.cs["size"]
         for v in (0, 1, 2, 3, 0x108, sx, sx * sy):
             gen.cu(v)
-    model = "Vertex" if vs else "GLCompute" if cs or msc else "MeshEXT" if ms else "Geometry" if gsx else "Fragment"
+    model = "Vertex" if vs or mv else "GLCompute" if cs or msc else "MeshEXT" if ms else "Geometry" if gsx else "Fragment"
     ms_blk = ms and not msc and (gen.uses_clip or gen.uses_cull)
     iface = list(gen.outputs) + list(gen.inputs) + (["%vertex_index", "%instance_index", "%base_vertex", "%base_instance"] if vs else []) +        (["%wg_id", "%local_id"] if cs else []) + (["%lds"] if gen.uses_lds else []) + (
-        (["%wg_id", "%num_wg", "%local_index", "%ms_counts"] + ([] if msc else
+        (["%vertex_index", "%local_index", "%mv_pos"] + [f"%mv_param{n}" for n in sorted(gen.ms_params)] if mv else
+         ["%wg_id", "%num_wg", "%local_index", "%ms_counts"] + ([] if msc else
          # List %ms_cull (PerPrimitiveEXT Block) before %ms_out_vtx (Position+ClipDistance/CullDistance Block):
          # AMD's proprietary Windows Vulkan driver (24.10.24, LLPC) segfaults (0xC0000005) during
          # vkCreateGraphicsPipelines when the per-vertex clip/cull Block precedes the per-primitive Block in
@@ -17040,7 +17060,9 @@ def assemble(gen):
     if gsx:
         hdr += ["OpExecutionMode %main Triangles", "OpExecutionMode %main Invocations 1",
                 "OpExecutionMode %main OutputTriangleStrip", f"OpExecutionMode %main OutputVertices {gen.gs['maxv']}"]
-    if msc:
+    if mv:
+        pass
+    elif msc:
         hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])))
     elif ms:
         hdr += ["OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.ms_serial else gen.ms["size"])),
@@ -17074,7 +17096,10 @@ def assemble(gen):
         for r, sv in gen.gs["out"]:
             dec.append("OpDecorate %gs_out_pos BuiltIn Position" if sv == 1 else f"OpDecorate %gs_out{r} Location {r}")
     ms_clip_member = ms_cull_member = None
-    if ms:
+    if mv:
+        dec += ["OpDecorate %vertex_index BuiltIn VertexIndex", "OpDecorate %mv_pos BuiltIn Position"] + \
+               [f"OpDecorate %mv_param{n} Location {n}" for n in sorted(gen.ms_params)]
+    elif ms:
         dec += ["OpDecorate %wg_id BuiltIn WorkgroupId", "OpDecorate %num_wg BuiltIn NumWorkgroups",
                 "OpDecorate %local_index BuiltIn LocalInvocationIndex"]
         if msc:
@@ -17412,9 +17437,15 @@ def assemble(gen):
             types += [f"%ms_vtx_blk = OpTypeStruct {' '.join(blk_fields)}",
                       f"%ms_arr_vtx_blk = OpTypeArray %ms_vtx_blk {maxv}",
                       "%_ptr_Out_ms_arr_vtx_blk = OpTypePointer Output %ms_arr_vtx_blk"]
-        gvars += ["%wg_id = OpVariable %_ptr_Input_v3u Input", "%num_wg = OpVariable %_ptr_Input_v3u Input",
-                  "%local_index = OpVariable %_ptr_Input_uint_ms Input",
-                  "%ms_counts = OpVariable %_ptr_WG_uint_ms Workgroup"]
+        if mv:
+            types += ["%_ptr_Priv_uint_mv = OpTypePointer Private %uint", "%_ptr_Out_v4_mv = OpTypePointer Output %v4float"]
+            gvars += ["%vertex_index = OpVariable %_ptr_Input_uint_ms Input",
+                      "%local_index = OpVariable %_ptr_Priv_uint_mv Private", "%mv_pos = OpVariable %_ptr_Out_v4_mv Output"]
+            gvars += [f"%mv_param{n} = OpVariable %_ptr_Out_v4_mv Output" for n in sorted(gen.ms_params)]
+        else:
+            gvars += ["%wg_id = OpVariable %_ptr_Input_v3u Input", "%num_wg = OpVariable %_ptr_Input_v3u Input",
+                      "%local_index = OpVariable %_ptr_Input_uint_ms Input",
+                      "%ms_counts = OpVariable %_ptr_WG_uint_ms Workgroup"]
         if not msc:
             gvars += [("%ms_out_vtx = OpVariable %_ptr_Out_ms_arr_vtx_blk Output" if ms_blk else
                        "%ms_out_pos = OpVariable %_ptr_Out_ms_arr_v4 Output"),
@@ -17608,13 +17639,20 @@ def assemble(gen):
         # v5 = first launch vertex ID of the lane = linear group index * NumThreads + local index (the game's mesh
         # entry does v5 >> 7 on lane 0 to get the group index; NumThreads is 128 in this corpus).
         # s3 = merged-wave info with the wave id in [27:24].
-        fn += ["%wgi = OpLoad %v3uint %wg_id", "%nwg = OpLoad %v3uint %num_wg", "%lidx = OpLoad %uint %local_index",
+        if mv:
+            # The vertex id is the slot: group * threads + lane (a draw with no base vertex).
+            fn += ["%v5v = OpLoad %uint %vertex_index",
+                   f"%lidx = OpUMod %uint %v5v {gen.cu(gen.ms['threads'])}", "OpStore %local_index %lidx"]
+        else:
+            fn += ["%wgi = OpLoad %v3uint %wg_id", "%nwg = OpLoad %v3uint %num_wg", "%lidx = OpLoad %uint %local_index",
                "%wgx = OpCompositeExtract %uint %wgi 0", "%wgy = OpCompositeExtract %uint %wgi 1",
                "%wgz = OpCompositeExtract %uint %wgi 2", "%nwx = OpCompositeExtract %uint %nwg 0",
                "%nwy = OpCompositeExtract %uint %nwg 1", "%nxy = OpIMul %uint %nwx %nwy",
                "%wz = OpIMul %uint %wgz %nxy", "%wy = OpIMul %uint %wgy %nwx", "%wyz = OpIAdd %uint %wy %wz",
                "%wlin = OpIAdd %uint %wgx %wyz",
                f"%wbase = OpIMul %uint %wlin {gen.cu(gen.ms['threads'])}", "%v5v = OpIAdd %uint %wbase %lidx",
+               ]
+        fn += [
                f"%v5p = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(5)}", "OpStore %v5p %v5v",
                f"%wave = OpShiftRightLogical %uint %lidx {gen.cu(6)}",
                f"%mwi = OpShiftLeftLogical %uint %wave {gen.cu(24)}",
@@ -17868,7 +17906,12 @@ def assemble(gen):
         fn, serial_close, serial_exports = ms_serial_passes(gen, fn, (hdr, dec, gvars))
     out = hdr + dec + types + gvars + helpers + fn
     end_lock = "         OpEndInvocationInterlockEXT\n" if pops else ""
-    if msc:
+    if mv:
+        L = ["%mpv = OpLoad %v4float %ms_pos", "OpStore %mv_pos %mpv"]
+        for n in sorted(gen.ms_params):
+            L += [f"%mvq{n} = OpLoad %v4float %ms_param{n}", f"OpStore %mv_param{n} %mvq{n}"]
+        end_lock = "".join(("         " + l if " = OpLabel" not in l else l) + "\n" for l in L) + end_lock
+    elif msc:
         # The slot writes of one invocation; with passes, once per pass from its twins (ms_serial_epilogue). Lane 0
         # of pass 0 is then the only one that writes the header: a later pass's index starts at 64.
         L = ms_serial_epilogue(gen, gen.msc_epilogue, serial_exports) if gen.ms_serial else gen.msc_epilogue
@@ -20269,8 +20312,28 @@ def translate(path):
     return asm
 
 
+MESH_VERTEX_ALLOWED_GROUP_OPS = ("OpGroupNonUniformAny", "OpGroupNonUniformAll")
+
+
+def check_mesh_vertex(text):
+    """--mesh-vertex guard: a vertex shader wave holds vertices of several groups, so anything that reads other lanes
+    (ballot, shuffle, broadcast, a lane count, the physical lane, a barrier, workgroup memory) would see the wrong
+    lanes. The module is refused; the runtime draws that mesh shader through the compute path instead."""
+    for line in text.split("\n"):
+        l = line.strip()
+        m = re.search(r"\b(OpGroupNonUniform\w+|OpControlBarrier|OpMemoryBarrier)\b", l)
+        if m and m.group(1) not in MESH_VERTEX_ALLOWED_GROUP_OPS:
+            raise Unsupported("mesh-vertex: " + m.group(1) + " left in the module")
+        if "OpLoad %uint %sg_lane" in l:
+            raise Unsupported("mesh-vertex: the physical subgroup lane is read")
+        if " Workgroup" in l and "OpVariable" in l:
+            raise Unsupported("mesh-vertex: workgroup memory")
+
+
 def finish_module(g):
     text = assemble(g)
+    if MESH_VERTEX and g.stage == "ms":
+        check_mesh_vertex(text)
     if OPT_SPIRV:
         import spirv_opt
         text = spirv_opt.optimize(text)
@@ -20844,6 +20907,9 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
                             "bytes": 24 if getattr(g, "msc_layout", None) else 16}
     if g.ambient_stores:
         m["ambient_raise"] = {"level": g.ambient[0], "stores": g.ambient_stores}
+    if g.ms and MESH_VERTEX:
+        m["mesh_vertex"] = {"threads": g.ms["threads"], "max_vertices": g.ms["maxv"], "max_primitives": g.ms["maxp"],
+                            "params": sorted(g.ms_params)}
     if g.ms:
         m["local_size"] = list(g.ms["size"])
         if g.ms_serial:     # the program's thread count stays in local_size; the module declares 64 invocations
@@ -21257,6 +21323,10 @@ def main():
                     help="mesh shaders become compute shaders that write their vertices and primitives to a buffer "
                          "(metadata: mesh_compute), drawn by tools/mesh_compute_vs.py, for devices without "
                          "VK_EXT_mesh_shader (e.g. NVIDIA Pascal)")
+    ap.add_argument("--mesh-vertex", action="store_true",
+                    help="mesh shaders become VERTEX shaders, one invocation per output vertex (vertex id = group * "
+                         "threads + lane), drawn with an index buffer a compute pass writes; refused where a whole-wave "
+                         "operation is left (metadata: mesh_vertex)")
     ap.add_argument("--mesh-serial-waves", action="store_true",
                     help="with --wave64-emulate: a mesh shader of more than 64 threads whose waves cannot pass each "
                          "other anything (no LDS, no store or atomic) runs its waves one after the other in 64 "
@@ -21343,7 +21413,7 @@ def main():
     DESCRIPTOR_TABLE = a.descriptor_table
     LOOP_LIMIT = a.loop_limit
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
-    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
+    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, MESH_VERTEX, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global MESH_SERIAL_WAVES
     global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
@@ -21365,6 +21435,7 @@ def main():
     ADDR_PAIR = not a.int64_addresses
     TEXEL_OFFSET_FALLBACK = a.texel_offset_fallback
     MESH_COMPUTE = a.mesh_compute
+    MESH_VERTEX = a.mesh_vertex
     MESH_SERIAL_WAVES = a.mesh_serial_waves
     F16_HALVES = a.f16_interp_fallback
     OPT_SPIRV = a.opt
