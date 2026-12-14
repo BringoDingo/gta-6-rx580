@@ -13672,6 +13672,8 @@ class Gen:
         # sampler serves both a float and integer image; the broadcast avoids it. The wave64 emulation keeps no
         # subgroup operation (x_round), so it is left out there. Track this separately from uses_subgroup: this
         # operation needs GroupNonUniform + GroupNonUniformBallot, but no Shuffle capability or lane input.
+        if MESH_VERTEX and self.stage == "ms":
+            return idx, kind        # --mesh-vertex: an identity, and a wave of vertices may span groups
         b = self.tmp()
         self.emit(f"{b} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {idx}")
         self.uses_bcast_first = True
