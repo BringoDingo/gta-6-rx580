@@ -13473,12 +13473,13 @@ class Gen:
         self.emit(f"{addr} = OpBitwiseOr %ulong {sh} {l64}")
         self.emit(f"{full} = OpIAdd %ulong {addr} {o64}")
         if SLOAD_RANGE_LOG:
-            far, lbl_far, lbl_far_end = self.tmp(), self.tmp() + "_far", self.tmp() + "_farend"
+            far, lbl_far, lbl_near, lbl_far_end = self.tmp(), self.tmp() + "_far", self.tmp() + "_near", self.tmp() + "_farend"
             self.emit(f"{far} = OpUGreaterThanEqual %bool {full} {self.cl(SLOAD_RANGE_LOG)}")
             self.emit(f"OpSelectionMerge {lbl_far_end} None")
-            self.emit(f"OpBranchConditional {far} {lbl_far} {lbl_far_end}")
+            self.emit(f"OpBranchConditional {far} {lbl_far} {lbl_near}")
+            slot_off = 0x72000 + (GUARD_MODULE_ID & 1023) * 16
+            # Slot words: [0] loads at or above the limit (atomic), [1] the module's id, [2] 1 once a load fell below it.
             self.emit(f"{lbl_far} = OpLabel")
-            slot_off = 0x72000 + (GUARD_MODULE_ID & 1023) * 8
             sa, sp, cp, ip = (self.tmp() for _ in range(4))
             self.emit(f"{sa} = OpIAdd %ulong %heap_base {self.cl(slot_off)}")
             self.emit(f"{sp} = OpConvertUToPtr %_ptr_PSB_arr {sa}")
@@ -13487,6 +13488,15 @@ class Gen:
             old = self.tmp()
             self.emit(f"{old} = OpAtomicIAdd %uint {cp} {self.cu(1)} {self.cu(0)} {self.cu(1)}")
             self.emit(f"OpStore {ip} {self.cu(GUARD_MODULE_ID)} Aligned 4")
+            self.emit(f"OpBranch {lbl_far_end}")
+            self.emit(f"{lbl_near} = OpLabel")
+            na, np_, nip, nrp = (self.tmp() for _ in range(4))
+            self.emit(f"{na} = OpIAdd %ulong %heap_base {self.cl(slot_off)}")
+            self.emit(f"{np_} = OpConvertUToPtr %_ptr_PSB_arr {na}")
+            self.emit(f"{nip} = OpAccessChain %_ptr_PSB_uint {np_} {self.cu(1)}")
+            self.emit(f"{nrp} = OpAccessChain %_ptr_PSB_uint {np_} {self.cu(2)}")
+            self.emit(f"OpStore {nip} {self.cu(GUARD_MODULE_ID)} Aligned 4")
+            self.emit(f"OpStore {nrp} {self.cu(1)} Aligned 4")
             self.emit(f"OpBranch {lbl_far_end}")
             self.emit(f"{lbl_far_end} = OpLabel")
             self.uses_psb = True

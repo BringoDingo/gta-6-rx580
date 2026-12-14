@@ -23,7 +23,10 @@
 // (split_gap). Without calibrated timestamps the line says n/a.
 #include <vulkan/vulkan.h>
 #include "memory_figures.h"
-#include "sload_range_log.h"  // the card memory in use against the budget, with each report; <windows.h> on Win32
+#include "sload_range_log.h"
+#ifdef _WIN32
+#include "submit_phases.h"  // process_age(): the gap lines share the frame-time file's clock
+#endif  // the card memory in use against the budget, with each report; <windows.h> on Win32
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -95,7 +98,23 @@ struct IdleSplit {
     std::uint64_t gaps = 0, long_gaps = 0;  // long: over 1 ms
     double longest = 0;
     double total() const { return before_taken + preparing + semaphore + untimed + other; }
+    void add(const IdleSplit& o) {
+        before_taken += o.before_taken, preparing += o.preparing, semaphore += o.semaphore, untimed += o.untimed;
+        other += o.other, gaps += o.gaps, long_gaps += o.long_gaps;
+        longest = (std::max)(longest, o.longest);
+    }
 };
+
+// LEONIDA_GPU_PROFILE_GAPS=<ms>: one "[rt] gpu gap" line for every idle gap of at least <ms> on a queue (0 or unset: none),
+// with the time it began in milliseconds since the process started, the clock of LEONIDA_FRAME_TIMES, so a gap lines up
+// with the frame it fell in. At most 400,000 lines.
+inline double gap_log_ms() {
+    static const double ms = [] {
+        const char* v = std::getenv("LEONIDA_GPU_PROFILE_GAPS");
+        return v ? std::atof(v) : 0.0;
+    }();
+    return ms;
+}
 
 // Charges the gap from `previous_end` (the end of the last timed submission) to `next.start` to its causes. `between`
 // holds the untimed submissions made after that one and before `next`. A gap with untimed work in it is charged whole
@@ -441,6 +460,11 @@ private:
         return calibration_cpu_ + std::int64_t(ms * cpu_ticks_per_ms());
     }
 
+    std::size_t queue_number(const QueueLog& q) const {
+        for (std::size_t n = 0; n < logs_.size(); ++n)
+            if (&logs_[n] == &q) return n;
+        return 0;
+    }
     // Charges the front entry of `q` (taken out) to the queue's idle split.
     void drain_front_locked(QueueLog& q) {
         const Submit s = q.entries.front();
@@ -454,7 +478,27 @@ private:
             }
             return;
         }
-        if (q.last_end) split_gap(q.last_end, q.between, s, cpu_ticks_per_ms(), q.idle);
+        if (q.last_end) {
+            IdleSplit one;
+            split_gap(q.last_end, q.between, s, cpu_ticks_per_ms(), one);
+            q.idle.add(one);
+            const double per_ms = cpu_ticks_per_ms();
+            static std::uint64_t logged = 0;
+            if (gap_log_ms() > 0 && one.total() / per_ms >= gap_log_ms() && logged < 400000) {
+                ++logged;
+#ifdef _WIN32
+                static const double origin = submit_phases::process_age() * 1000.0 - double(cpu_now()) / per_ms;
+                const double at = double(q.last_end) / per_ms + origin;
+#else
+                const double at = double(q.last_end) / per_ms;
+#endif
+                std::fprintf(stderr,
+                             "[rt] gpu gap: t=%.1f ms queue %zu %.2f ms (before taken %.2f, preparing %.2f, semaphore %.2f, "
+                             "untimed %.2f, other %.2f)\n",
+                             at, queue_number(q), one.total() / per_ms, one.before_taken / per_ms, one.preparing / per_ms,
+                             one.semaphore / per_ms, one.untimed / per_ms, one.other / per_ms);
+            }
+        }
         if (s.end > s.start) q.busy += double(s.end - s.start);
         q.last_end = (std::max)(q.last_end, s.end);
         q.between.clear();
