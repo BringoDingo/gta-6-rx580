@@ -76,6 +76,13 @@ DESCRIPTOR_TABLE = "tagged"
 # every lane; OpGroupNonUniformBroadcastFirst makes that explicit so the driver can keep the 64-bit address and the
 # load in scalar registers instead of per-lane ones. Not part of the module's meta: compare VGPR counts before using.
 UNIFORM_SLOAD = os.environ.get("LEONIDA_XLAT_UNIFORM_SLOAD") == "1"
+# LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_FN_CONTROL=DontInline): the function control of the descriptor probe function.
+XLAT_FN_CONTROL = os.environ.get("LEONIDA_XLAT_DESC_FN_CONTROL") or "None"
+# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_BUF=1): the scalar loads read a bound read-only storage buffer (%heap_ro, set 0 binding 7,
+# indexed by the console address >> 2) instead of a raw PhysicalStorageBuffer pointer, so the driver can keep them in scalar
+# registers. Offline measurement only: the index is the low 32 bits, the runtime binds nothing.
+SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
+SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   # LOCAL EXPERIMENT
 
 
 def _ambient_config():
@@ -523,6 +530,12 @@ class Unsupported(Exception):
     pass
 
 
+def wvec_word0(g, wvec):
+    r = g.tmp()
+    g.emit(f"{r} = OpCompositeExtract %uint {wvec} 0")
+    return r
+
+
 class Gen:
     ambient = None        # (level, container part, table offset) in a program the stand-in raises (_ambient_config)
     ambient_regs = None   # SGPR -> True: the first of 8 holds the descriptor the stand-in raises stores to
@@ -600,6 +613,7 @@ class Gen:
         self.lconsts = {}              # 64-bit constants: value -> id
         self.uses_vote = False         # wave-uniform branches (OpGroupNonUniformAny)
         self.uses_ballot = False       # wave mask ballot (OpGroupNonUniformBallot)
+        self.uses_heap_ro = False
         self.uses_bcast_first = False  # OpGroupNonUniformBroadcastFirst (desc_lookup): Ballot capability only
         self.uses_wave_bits = False    # a whole lane mask gathered from the wave (OpGroupNonUniformBitwiseOr)
         self.uses_quad = False         # s_wqm on a lane mask (OpGroupNonUniformQuadSwap)
@@ -3899,6 +3913,8 @@ class Gen:
         in a module, 250 KB for a shader with one dynamic-format load. The component is a parameter, so a load
         decodes only the components its DST_SEL fields pick for the registers it writes: buffer_load_format_x
         makes one call, not four (one function per component, all four called at every load, until 2026-11-27)."""
+        if os.environ.get("LEONIDA_XLAT_FMT_CONST") == "1":   # LOCAL EXPERIMENT: no decode
+            return wvec_word0(self, wvec)
         r = self.tmp()
         self.emit(f"{r} = OpFunctionCall %uint %fmt_dec {fmt} {wvec} {k}")
         return r
@@ -13413,8 +13429,26 @@ class Gen:
         self.emit(f"{addr} = OpBitwiseOr %ulong {sh} {l64}")
         self.emit(f"{full} = OpIAdd %ulong {addr} {o64}")
         ptr = self.tmp()
-        self.emit(f"{ptr} = OpConvertUToPtr %_ptr_PSB_arr {self.host_addr(full, 'load', 4 * n)}")
-        self.uses_psb = True
+        if SLOAD_BUF:
+            w2, ro_base = self.tmp(), self.tmp()
+            self.emit(f"{w2} = OpShiftRightLogical %ulong {full} {self.cl(2)}")
+            self.emit(f"{ro_base} = OpUConvert %uint {w2}")
+            self.uses_heap_ro = True
+            self.uses_tex = True
+
+            def ro_ptr(i_id):
+                ix, pp = self.tmp(), self.tmp()
+                self.emit(f"{ix} = OpIAdd %uint {ro_base} {i_id}")
+                self.emit(f"{pp} = OpAccessChain %_ptr_SB_uint %heap_ro %c0 {ix}")
+                return pp
+        else:
+            self.emit(f"{ptr} = OpConvertUToPtr %_ptr_PSB_arr {self.host_addr(full, 'load', 4 * n)}")
+            self.uses_psb = True
+
+            def ro_ptr(i_id):
+                pp = self.tmp()
+                self.emit(f"{pp} = OpAccessChain %_ptr_PSB_uint {ptr} {i_id}")
+                return pp
         lim = None
         lim_val = None
         if sbuf:
@@ -13463,8 +13497,8 @@ class Gen:
                     idx = self.cu(0)
                 else:
                     self.emit(f"{idx} = OpSelect %uint {oks[i]} {self.cu(i)} {self.cu(0)}")
-                self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {idx}")
-                self.emit(f"{got} = OpLoad %uint {p} Aligned 4")
+                p = ro_ptr(idx)
+                self.emit(f"{got} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
                 if i == 0:
                     val = got
                 else:
@@ -13481,15 +13515,20 @@ class Gen:
             if i in guarded:
                 v = guarded[i]
             elif lim is None:
-                self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(i)}")
-                self.emit(f"{v} = OpLoad %uint {p} Aligned 4")
+                p = ro_ptr(self.cu(i))
+                self.emit(f"{v} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
             else:                   # a bound known at translate time (lim_val, constant offset): fold each dword
                 end_val = imm + 4 * i + 4
                 if lim_val >= end_val:
-                    self.emit(f"{p} = OpAccessChain %_ptr_PSB_uint {ptr} {self.cu(i)}")
-                    self.emit(f"{v} = OpLoad %uint {p} Aligned 4")
+                    p = ro_ptr(self.cu(i))
+                    self.emit(f"{v} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
                 else:
                     v = self.cu(0)
+            if SLOAD_BCAST_RESULT and not self.emulate and not self.wave32_half and not (single_special or slist_dst):
+                vb = self.tmp()      # LOCAL EXPERIMENT: the loaded dword is the same in every lane: say so
+                self.emit(f"{vb} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {v}")
+                self.uses_bcast_first = True
+                v = vb
             if single_special:
                 if n == 2:          # vcc pair: low dword -> vcc_lo, high dword -> vcc_hi (data, not a lane mask)
                     self.emit(f"OpStore {'%vcc' if i == 0 else '%vcc_hi'} {v}")
@@ -13555,13 +13594,15 @@ class Gen:
         instructions made over half of a 7 MB module."""
         self.uses_tex = True
         tagged = self.descriptor_table != "plain"
+        if os.environ.get("LEONIDA_XLAT_DESC_CONST") == "1" and not tagged:   # LOCAL EXPERIMENT: no probe, index = a word
+            return words[0], None
         if self.desc_fn is None:
             params = [f"%dl_w{i}" for i in range(8)]
             saved, self.body = self.body, []
             result = self.desc_probe(params)
             lines, self.body = self.body, saved
             ret = "%desc_hit" if tagged else "%uint"
-            self.desc_fn = ([f"%desc_lookup_fn = OpFunction {ret} None %fn_desc_lookup"] +
+            self.desc_fn = ([f"%desc_lookup_fn = OpFunction {ret} {XLAT_FN_CONTROL} %fn_desc_lookup"] +
                             [f"{p} = OpFunctionParameter %uint" for p in params] + ["%dl_entry = OpLabel"] +
                             lines + [f"         OpReturnValue {result}", "OpFunctionEnd"])
         r = self.tmp()
@@ -16856,7 +16897,7 @@ def assemble(gen):
     tex = gen.uses_tex
     sg = gen.uses_subgroup
     if tex:
-        iface += ["%images", "%samplers", "%desc_map"] + (["%images_arr"] if gen.uses_tex_array else []) + \
+        iface += ["%images", "%samplers", "%desc_map"] + (["%heap_ro"] if gen.uses_heap_ro else []) + (["%images_arr"] if gen.uses_tex_array else []) + \
                  (["%simages"] if gen.uses_storage else []) + (["%images_1d"] if gen.uses_tex_1d else []) + \
                  (["%images_3d"] if gen.uses_tex_3d else []) + (["%simages3d"] if gen.uses_storage3d else [])
     if sg:
@@ -17100,6 +17141,8 @@ def assemble(gen):
                 "OpDecorate %desc_map DescriptorSet 0", "OpDecorate %desc_map Binding 2",
                 "OpDecorate %DescMap Block", "OpMemberDecorate %DescMap 0 Offset 0",
                 "OpDecorate %rt_map ArrayStride 4", "OpDecorate %desc_map NonWritable"]
+        if gen.uses_heap_ro:
+            dec += ["OpDecorate %heap_ro DescriptorSet 0", "OpDecorate %heap_ro Binding 7", "OpDecorate %heap_ro NonWritable"]
         types += ["%v3float = OpTypeVector %float 3", "%v3int = OpTypeVector %int 3"]
         if gen.uses_tex_array:
             types += ["%img2da = OpTypeImage %float 2D 0 1 0 1 Unknown", "%simg2da = OpTypeSampledImage %img2da",
@@ -17437,6 +17480,8 @@ def assemble(gen):
         gvars += ["%images = OpVariable %_ptr_UC_rt_img UniformConstant",
                   "%samplers = OpVariable %_ptr_UC_rt_smp UniformConstant",
                   "%desc_map = OpVariable %_ptr_SB_DescMap StorageBuffer"]
+        if gen.uses_heap_ro:
+            gvars += ["%heap_ro = OpVariable %_ptr_SB_DescMap StorageBuffer"]
         if gen.uses_tex_array:
             gvars += ["%images_arr = OpVariable %_ptr_UC_rt_imga UniformConstant"]
         if gen.uses_storage:
