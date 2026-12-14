@@ -3,3 +3,5 @@ date,commit,pack,settings_hash,run,valid,world_report_s,frames,fps,median_ms,p90
 2026-12-13,adb612dd9,E,6dad2f9a3a1a,bench03,yes,765,253,2.108,410,592,277.4,276.7,0.7,none,0.0,420.1,89,
 2026-12-13,bb6330b5a,E,469827fc2967,bench04,yes,914,297,2.475,394,464,305.2,304.8,0.4,none,0.0,88.5,87,cutscene: close-up at start; white fade at end; captures at both ends
 2026-12-13,bb6330b5a+dirty,E_bb,469827fc2967,bench05,yes,665,268,2.233,415,567,283.2,283.1,0.1,none,0.0,377.0,90,variant pack: one gather program retranslated with scalar loads broadcast (scratch gone); windows differ in scene
+2026-12-13,83579d19f+dirty,E_adopt4,2857aeb15374,bench06,yes,590,226,1.883,457,854,358.6,356.6,2.0,none,0.0,841.8,94,new default pack (four gather programs on broadcast); 842 mesh calls/frame: window not comparable with the other runs
+2026-12-13,83579d19f+dirty,E_adopt4,2857aeb15374,bench07,yes,533,215,1.792,439,718,304.2,302.9,1.3,none,0.0,652.9,96,new default pack (four gather programs on broadcast); 653 mesh calls/frame: window not comparable with the other runs
