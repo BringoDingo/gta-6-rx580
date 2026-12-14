@@ -166,6 +166,10 @@ MESH_COMPUTE = False
 # v_readfirstlane returns the lane's own value (right while the value is the same across the group), v_mbcnt of -1 is the
 # lane id; a shader that still needs a whole-wave operation (ballot, shuffle, ...) is refused (Unsupported).
 MESH_VERTEX = False
+# --mesh-indices: the compute half of --mesh-vertex. Same grid, barrier and counts as --mesh-compute, but each workgroup writes
+# only the index buffer of its slot: maxp * 3 u32, the vertex ids (group * threads + index) of each primitive; a primitive
+# past the count, a null one or a missing one is (group * threads) three times, a degenerate triangle.
+MESH_INDEX = False
 # --mesh-serial-waves (with --wave64-emulate): a mesh shader of more than 64 threads whose waves do not share LDS
 # runs its waves one after the other in 64 invocations, one pass per wave, so each pass is a single wave (the
 # inline_all structured form) instead of several waves side by side under mini-schedulers. See assemble().
@@ -16667,7 +16671,7 @@ def ms_prim_count(c, maxp):
             f"%msp = OpSelect %uint %mvz {c(0)} %mspc"]
 
 
-def mesh_compute_epilogue(gen):
+def mesh_compute_epilogue(gen, index_only=False):
     """--mesh-compute: the mesh epilogue as buffer stores, as lines (assemble indents them; ms_serial_epilogue
     repeats the writes per pass). Same barrier and counts as the mesh path; then lane 0
     writes the header, lane i < vertex count its vertex and lane i < primitive count its primitive, at the offsets
@@ -16692,7 +16696,8 @@ def mesh_compute_epilogue(gen):
          "%mny = OpCompositeExtract %uint %mnw 1",
          "%mnxy = OpIMul %uint %mnx %mny", "%mwyx = OpIMul %uint %mwy %mnx", "%mwzxy = OpIMul %uint %mwz %mnxy",
          "%mwl0 = OpIAdd %uint %mwx %mwyx", "%mwl = OpIAdd %uint %mwl0 %mwzxy",
-         "%mwl64 = OpUConvert %ulong %mwl", f"%mso = OpIMul %ulong %mwl64 {gen.cl(lay['slot_bytes'])}",
+         "%mwl64 = OpUConvert %ulong %mwl",
+         f"%mso = OpIMul %ulong %mwl64 {gen.cl(gen.ms['maxp'] * 12 if index_only else lay['slot_bytes'])}",
          "%msb = OpIAdd %ulong %moa %mso"]
     n = [0]
 
@@ -16719,6 +16724,19 @@ def mesh_compute_epilogue(gen):
             L.append(f"%mf{k} = OpBitcast %uint {f}")
             store(at(base, 4 * i), f"%mf{k}")
 
+    if index_only:
+        # Lane i < maxp writes primitive i: the group's vertex ids (group * threads + index). A primitive that is past the
+        # count, null or never written is (group * threads) three times, which the rasterizer drops.
+        L += ["%mhp = OpLoad %bool %ms_has_prim", "%mpi = OpULessThan %bool %mli %msp",
+              "%mwp = OpLogicalAnd %bool %mhp %mpi", "%mpr = OpLoad %uint %ms_prim", *ms_prim_indices(c),
+              f"%mgb = OpIMul %uint %mwl {c(gen.ms['threads'])}", f"%mlm = OpULessThan %bool %mli {c(gen.ms['maxp'])}",
+              "OpSelectionMerge %msc_iend None", "OpBranchConditional %mlm %msc_ido %msc_iend", "%msc_ido = OpLabel",
+              f"%mib = OpIMul %uint %mli {c(12)}"]
+        for k in range(3):
+            L += [f"%mik{k} = OpSelect %uint %mwp %mi{k} {c(0)}", f"%mig{k} = OpIAdd %uint %mgb %mik{k}"]
+            store(at("%mib", 4 * k), f"%mig{k}")
+        L += ["OpBranch %msc_iend", "%msc_iend = OpLabel"]
+        return L
     # Header, lane 0.
     L += ["%mh0 = OpIEqual %bool %mli %c0", "OpSelectionMerge %msc_hend None",
           "OpBranchConditional %mh0 %msc_hdo %msc_hend", "%msc_hdo = OpLabel"]
@@ -16868,8 +16886,8 @@ def assemble(gen):
     cs = gen.stage == "cs"
     ms = gen.stage == "ms"
     gsx = gen.stage == "gs"
-    mv = ms and MESH_VERTEX
-    msc = ms and (MESH_COMPUTE or MESH_VERTEX)
+    mv = ms and MESH_VERTEX and not MESH_INDEX     # MESH_INDEX wins: the compute half
+    msc = ms and (MESH_COMPUTE or MESH_VERTEX or MESH_INDEX)
     # --f16-interp-fallback, mesh: the params whose decoded halves fit clear of this shader's params (Gen.f16_halves_of)
     if ms and not msc and F16_HALVES:
         for n in sorted(gen.ms_params):
@@ -16885,7 +16903,7 @@ def assemble(gen):
                                              gen.cull_count if gen.uses_cull else 0, gen.ms_params)
         # Built here, before any constant is emitted, so every constant it asks for gets declared.
         # --mesh-serial-waves: the constants of each pass's output index too (_translate asked for them).
-        gen.msc_epilogue = mesh_compute_epilogue(gen)
+        gen.msc_epilogue = mesh_compute_epilogue(gen, index_only=MESH_INDEX)
     # --pc-tail-ubo: the uniform block exists only when the shader reads the tail (after the epilogue, which reads it).
     gen.uses_pc_tail = PC_TAIL_UBO and (gen.uses_heap or gen.uses_codebase or (msc and not mv))
     if gen.emulate:
@@ -20332,7 +20350,7 @@ def check_mesh_vertex(text):
 
 def finish_module(g):
     text = assemble(g)
-    if MESH_VERTEX and g.stage == "ms":
+    if MESH_VERTEX and not MESH_INDEX and g.stage == "ms":
         check_mesh_vertex(text)
     if OPT_SPIRV:
         import spirv_opt
@@ -20895,6 +20913,9 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         # --mesh-compute: dispatch it as compute (same grid), then draw the slots with tools/mesh_compute_vs.py.
         lay = dict(g.msc_layout)
         lay["params"] = {str(k): v for k, v in lay["params"].items()}
+        if MESH_INDEX:
+            lay["index_only"] = True
+            lay["slot_bytes"] = lay["max_primitives"] * 12     # u32 x 3 per primitive; the runtime sizes the scratch by it
         m["mesh_compute"] = lay
         m["push_constant_bytes"] = lay["push_constant_bytes"]
     if g.uses_guard:
@@ -20907,7 +20928,7 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
                             "bytes": 24 if getattr(g, "msc_layout", None) else 16}
     if g.ambient_stores:
         m["ambient_raise"] = {"level": g.ambient[0], "stores": g.ambient_stores}
-    if g.ms and MESH_VERTEX:
+    if g.ms and MESH_VERTEX and not MESH_INDEX:
         m["mesh_vertex"] = {"threads": g.ms["threads"], "max_vertices": g.ms["maxv"], "max_primitives": g.ms["maxp"],
                             "params": sorted(g.ms_params)}
     if g.ms:
@@ -21327,6 +21348,9 @@ def main():
                     help="mesh shaders become VERTEX shaders, one invocation per output vertex (vertex id = group * "
                          "threads + lane), drawn with an index buffer a compute pass writes; refused where a whole-wave "
                          "operation is left (metadata: mesh_vertex)")
+    ap.add_argument("--mesh-indices", action="store_true",
+                    help="the compute half of --mesh-vertex: each workgroup writes only its primitives' vertex ids "
+                         "(metadata: mesh_compute with index_only), for an indexed draw of the --mesh-vertex shader")
     ap.add_argument("--mesh-serial-waves", action="store_true",
                     help="with --wave64-emulate: a mesh shader of more than 64 threads whose waves cannot pass each "
                          "other anything (no LDS, no store or atomic) runs its waves one after the other in 64 "
@@ -21413,7 +21437,7 @@ def main():
     DESCRIPTOR_TABLE = a.descriptor_table
     LOOP_LIMIT = a.loop_limit
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
-    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, MESH_VERTEX, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
+    global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, MESH_VERTEX, MESH_INDEX, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
     global MESH_SERIAL_WAVES
     global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
@@ -21436,6 +21460,7 @@ def main():
     TEXEL_OFFSET_FALLBACK = a.texel_offset_fallback
     MESH_COMPUTE = a.mesh_compute
     MESH_VERTEX = a.mesh_vertex
+    MESH_INDEX = a.mesh_indices
     MESH_SERIAL_WAVES = a.mesh_serial_waves
     F16_HALVES = a.f16_interp_fallback
     OPT_SPIRV = a.opt

@@ -17,16 +17,16 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import rdna2spirv  # noqa: E402
 
 
-def _translate(make_shader, name):
+def _translate(make_shader, name, indices=False):
     with open(os.path.join(ROOT, "runtime", "test", "shaders", name + ".asm"), encoding="utf-8") as f:
         shader = make_shader(f.read(), name, dxbc=SAMPLE_DXBC[name])
-    old = rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX
-    rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX = False, True
+    old = rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX, rdna2spirv.MESH_INDEX
+    rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX, rdna2spirv.MESH_INDEX = False, True, indices
     try:
         spvasm = shader.translate()
         meta = rdna2spirv.shader_meta(rdna2spirv.translate.last_gen, spvasm)
     finally:
-        rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX = old
+        rdna2spirv.MESH_COMPUTE, rdna2spirv.MESH_VERTEX, rdna2spirv.MESH_INDEX = old
     return shader, spvasm, meta
 
 
@@ -51,3 +51,17 @@ def test_ms_tri_is_a_vertex_shader(make_shader):
 def test_whole_wave_operation_is_refused(make_shader, name):
     with pytest.raises(rdna2spirv.Unsupported, match="mesh-vertex"):
         _translate(make_shader, name)
+
+
+@requires_tools
+@pytest.mark.parametrize("name", ("ms_tri", "ms_clip", "ms_v5_workgroup", "ms_w64x_ballot", "ms_wave_info_s3"))
+def test_index_half_is_compute_with_only_indices(make_shader, name):
+    shader, spvasm, meta = _translate(make_shader, name, indices=True)
+    shader.validate(spvasm)
+    assert re.search(r'OpEntryPoint GLCompute %main "main"', spvasm)
+    lay = meta["mesh_compute"]
+    assert lay["index_only"] and lay["slot_bytes"] == lay["max_primitives"] * 12
+    # three u32 stores of a primitive's vertex ids and nothing else (no header, vertex or param stores)
+    stores = spvasm.count("OpConvertUToPtr %_ptr_PSB_uint %ma") + spvasm.count("OpBitcast %_ptr_PSB_uint %a64_")
+    assert stores == 3
+    assert "mesh_vertex" not in meta
