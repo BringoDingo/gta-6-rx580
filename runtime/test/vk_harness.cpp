@@ -389,16 +389,9 @@ int main(int argc, char** argv) {
     // cannot take that range: declaring it anyway is invalid, and there a shader reading past the limit crashed or
     // hung the device. 77, as vk_texture_test and vk_bindless_test: a device limit, not a wrong result (D3D-14).
     // LEONIDA_PC_TAIL_UBO=1 (rdna2spirv.py --pc-tail-ubo): s0..s31 only, 128 bytes, which every device has; the
-    // tail is a uniform block at set 1 (vk_pc_tail.h). tools/mesh_compute_vs.py's vertex shader still reads the
-    // --mesh-compute output address from push constants, so that combination isn't run.
+    // tail is a uniform block at set 1 (vk_pc_tail.h). The --mesh-compute output address is then dwords 4..5 of the
+    // 24-byte tail (--mesh-compute's vertex shader reads it there too, layout pc_tail_address_dwords).
     const bool pc_tail = leonida::vk_test::pc_tail_requested();
-    // (--mesh-vertex's vertex shader reads no output address: with VKH_MESH_INDEX_CS the compute half takes it from the
-    // tail block, dwords 4..5, as the 24-byte --mesh-compute tail has it.)
-    if (pc_tail && mesh_compute && !mesh_index_cs) {
-        std::fprintf(stderr, "unsupported: --mesh-compute's vertex shader reads the output address from push "
-                             "constants, not from the --pc-tail-ubo block\n");
-        return 77;
-    }
     uint32_t pc_bytes = pc_tail ? 128u : mesh_compute ? 152u : 144u;
     // VKH_PC_BYTES=<n> declares a smaller range than the translated block for a module that reads fewer words (a
     // hand-written fixture, or one with no push constants at all), so a 128-byte device can run it too.
@@ -1185,7 +1178,7 @@ int main(int argc, char** argv) {
         LOADD(vkCmdDispatch);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
         push(cmd, pl, pcs, 0, pc_bytes, pc);
-        if (tail_block && mesh_index_cs) {
+        if (tail_block) {
             LOADD(vkCmdBindDescriptorSets);
             tail.write(0, pc, 6);
             const uint32_t offset = tail.offset(0);
@@ -1221,7 +1214,7 @@ int main(int argc, char** argv) {
     push(cmd, pl, pcs, 0, pc_bytes, pc);
     if (tail_block) {
         LOADD(vkCmdBindDescriptorSets);
-        tail.write(0, pc, mesh_index_cs ? 6 : 4);   // heap base (VKH_HEAP), code base, then the mesh output address
+        tail.write(0, pc, mesh_compute ? 6 : 4);   // heap base (VKH_HEAP), code base, then the mesh output address
         const uint32_t offset = tail.offset(0);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, leonida::vk_test::pc_tail_set, 1, &tail.set,
                                 1, &offset);
