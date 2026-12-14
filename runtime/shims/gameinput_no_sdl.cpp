@@ -579,6 +579,41 @@ void update(uint64_t now) {
         rt::capture_trigger::request_burst(30);  // keep what is on screen now (picker_NNN.ppm)
         std::fprintf(stderr, "[rt] gameinput: player-select prompt seen (first XUserGetGamertag): A at %.1f s\n", seconds);
     }
+    // LEONIDA_INPUT_FILE=<path> (local, as in gameinput.cpp): every line appended to the file names one button ("a",
+    // "down", ...) and becomes a press now. The file is read again at most every 250 ms. A press made here lies in
+    // the future of the last update, so the edge loop below sees it.
+    static const std::string input_file = [] {
+        const char* v = std::getenv("LEONIDA_INPUT_FILE");
+        return std::string(v ? v : "");
+    }();
+    if (!input_file.empty()) {
+        static ULONGLONG last_read = 0;
+        static size_t lines_done = 0;
+        const ULONGLONG tick = GetTickCount64();
+        if (tick - last_read >= 250) {
+            last_read = tick;
+            if (FILE* f = std::fopen(input_file.c_str(), "r")) {
+                char line[64];
+                size_t n = 0;
+                while (std::fgets(line, sizeof(line), f)) {
+                    if (++n <= lines_done) continue;
+                    lines_done = n;
+                    std::string name(line);
+                    while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
+                    bool known = false;
+                    for (const script::Button& b : script::kButtons)
+                        if (name == b.name) {
+                            s.script.presses.push_back({b.bit, 0, seconds, script::kHoldSeconds});
+                            s.script.named |= b.bit;
+                            known = true;
+                        }
+                    std::fprintf(stderr, "[rt] gameinput: input file line %zu \"%s\" at %.1f s%s\n", n, name.c_str(),
+                                 seconds, known ? "" : " (unknown button, ignored)");
+                }
+                std::fclose(f);
+            }
+        }
+    }
     if (seconds > s.updated_s) {
         std::vector<double> edges;
         for (const script::Press& p : s.script.presses)
