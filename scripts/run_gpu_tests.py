@@ -48,7 +48,7 @@ from check import TEXOFF_FALLBACK, texoff_env   # LEONIDA_TEXOFF_FALLBACK=1: tex
 from check import gpu_test_timeout, timed_out   # per-program time limit (LEONIDA_GPU_TEST_TIMEOUT)
 from check import failure   # "exit <status>: <last lines>", check.py's detail for a program that exited non-zero
 from check import run_readback
-from check import MESH_COMPUTE, mesh_env   # LEONIDA_MESH_COMPUTE=1: mesh shaders as compute + a generated VS
+from check import MESH_COMPUTE, MESH_VERTEX, mesh_env   # LEONIDA_MESH_COMPUTE=1: mesh shaders as compute + a generated VS
 from check import (WAVE32_LANE_DUMPS, WAVE32_LANE_ENV, bitmask_perm_narrow_skip, narrow_subgroup_skip,
                    unpinned_subgroup_skip, vcmpx_forms_narrow_skip, wave32_lane_skip)   # as in check.py
 from check import PIXEL_VERTEX, VINT_ENV, interp_f16_high_problem, ij_computed_problem, mandelbrot_problem, exp_f32_denorm_problem   # pixel producers and checks
@@ -985,6 +985,18 @@ def run_suite(a, work: str) -> int:
         if os.environ.get("LEONIDA_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
             cmd += ["--fma", os.environ["LEONIDA_FMA"]]
         rc, out = run_cmd(cmd, gpu=False)
+        if rc == 0 and MESH_VERTEX:
+            # --mesh-vertex: the same fixtures twice more, the index-writing compute half (--mesh-indices) and the vertex
+            # half, each into a folder of its own; a shader the vertex half refuses has no pair and keeps the full
+            # --mesh-compute path (mesh_env).
+            for sub, extra in (("mv_idx", ["--mesh-indices"]), ("mv_vtx", ["--mesh-vertex"])):
+                sub_dir = os.path.join(spirv_dir, sub)
+                os.makedirs(sub_dir, exist_ok=True)
+                sub_cmd = [c for c in cmd if c not in ("--mesh-compute", "--mesh-serial-waves")]
+                sub_cmd[sub_cmd.index("--out") + 1] = sub_dir
+                sub_cmd += ["--mesh-compute"] * (sub == "mv_idx") + extra
+                sub_rc, sub_out = run_cmd(sub_cmd, gpu=False)
+                out += f"\n--- {sub} (rc {sub_rc}) ---\n" + sub_out
     print("=== rdna2spirv.py ===")
     print(out)
     if rc != 0:

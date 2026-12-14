@@ -367,6 +367,12 @@ int main(int argc, char** argv) {
     const bool mesh_compute = mesh_vs_path != nullptr;
     uint64_t mesh_slot = 0;
     uint32_t mesh_prims = 0;
+    // VKH_MESH_INDEX_CS=<idx.spv>: with VKH_MESH_COMPUTE=<vs.spv> from rdna2spirv.py --mesh-vertex, the compute shader is
+    // the --mesh-indices module (it writes only the primitives' vertex ids, VKH_MESH_SLOT = max primitives * 12 bytes)
+    // and the draw is indexed: the output buffer is the index buffer, groups * VKH_MESH_PRIMS * 3 indices.
+    const char* mesh_index_cs = std::getenv("VKH_MESH_INDEX_CS");
+    if (mesh_index_cs && !*mesh_index_cs) mesh_index_cs = nullptr;
+    VkBuffer mesh_obuf = VK_NULL_HANDLE;
     if (mesh_compute) {
         const char* slot_env = std::getenv("VKH_MESH_SLOT");
         const char* prims_env = std::getenv("VKH_MESH_PRIMS");
@@ -386,7 +392,9 @@ int main(int argc, char** argv) {
     // tail is a uniform block at set 1 (vk_pc_tail.h). tools/mesh_compute_vs.py's vertex shader still reads the
     // --mesh-compute output address from push constants, so that combination isn't run.
     const bool pc_tail = leonida::vk_test::pc_tail_requested();
-    if (pc_tail && mesh_compute) {
+    // (--mesh-vertex's vertex shader reads no output address: with VKH_MESH_INDEX_CS the compute half takes it from the
+    // tail block, dwords 4..5, as the 24-byte --mesh-compute tail has it.)
+    if (pc_tail && mesh_compute && !mesh_index_cs) {
         std::fprintf(stderr, "unsupported: --mesh-compute's vertex shader reads the output address from push "
                              "constants, not from the --pc-tail-ubo block\n");
         return 77;
@@ -695,7 +703,7 @@ int main(int argc, char** argv) {
     };
     VkShaderModule vs, fs, csm = VK_NULL_HANDLE;
     CHECK(module(mesh_compute ? mesh_vs_path : argv[1], &vs)); CHECK(module(argv[2], &fs));
-    if (mesh_compute) CHECK(module(argv[1], &csm));
+    if (mesh_compute) CHECK(module(mesh_index_cs ? mesh_index_cs : argv[1], &csm));
     VkPipelineShaderStageCreateInfo stages[3]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                               {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                               {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -1094,8 +1102,10 @@ int main(int argc, char** argv) {
         LOADD(vkGetBufferDeviceAddress);
         VkBufferCreateInfo obi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         obi.size = mesh_groups * mesh_slot;
-        obi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        obi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                    (mesh_index_cs ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0);
         VkBuffer obuf; CHECK(vkCreateBuffer(dev, &obi, nullptr, &obuf));
+        mesh_obuf = obuf;
         VkMemoryRequirements orq; vkGetBufferMemoryRequirements(dev, obuf, &orq);
         VkMemoryAllocateFlagsInfo oaf{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         oaf.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -1175,10 +1185,19 @@ int main(int argc, char** argv) {
         LOADD(vkCmdDispatch);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
         push(cmd, pl, pcs, 0, pc_bytes, pc);
+        if (tail_block && mesh_index_cs) {
+            LOADD(vkCmdBindDescriptorSets);
+            tail.write(0, pc, 6);
+            const uint32_t offset = tail.offset(0);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, leonida::vk_test::pc_tail_set, 1, &tail.set,
+                                    1, &offset);
+        }
         vkCmdDispatch(cmd, groups[0], groups[1], groups[2]);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (mesh_index_cs ? VK_ACCESS_INDEX_READ_BIT : 0);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (mesh_index_cs ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0), 0,
                              1, &mb, 0, nullptr, 0, nullptr);
     }
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1202,7 +1221,7 @@ int main(int argc, char** argv) {
     push(cmd, pl, pcs, 0, pc_bytes, pc);
     if (tail_block) {
         LOADD(vkCmdBindDescriptorSets);
-        tail.write(0, pc, 4);           // heap base (VKH_HEAP) and code base, as pc[32..35] are without the flag
+        tail.write(0, pc, mesh_index_cs ? 6 : 4);   // heap base (VKH_HEAP), code base, then the mesh output address
         const uint32_t offset = tail.offset(0);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, leonida::vk_test::pc_tail_set, 1, &tail.set,
                                 1, &offset);
@@ -1221,7 +1240,10 @@ int main(int argc, char** argv) {
     } else if (const unsigned vertices = vertices_env ? unsigned(std::strtoul(vertices_env, nullptr, 10)) : 0;
                vertices && !mesh)
         vkCmdDraw(cmd, vertices, 1, 0, 0);
-    else if (mesh_compute)
+    else if (mesh_compute && mesh_index_cs) {
+        vkCmdBindIndexBuffer(cmd, mesh_obuf, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, uint32_t(mesh_groups * mesh_prims * 3), 1, 0, 0, 0);
+    } else if (mesh_compute)
         vkCmdDraw(cmd, uint32_t(mesh_groups * mesh_prims * 3), 1, 0, 0);
     else if (mesh)
         reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksEXT"))(cmd, groups[0], groups[1], groups[2]);

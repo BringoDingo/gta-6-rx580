@@ -1208,6 +1208,10 @@ def check_mesh_v5(data):
 # with rdna2spirv.py --mesh-compute, and vk_harness dispatches each as compute and draws its slots with the vertex
 # shader tools/mesh_compute_vs.py wrote (<name>.mesh_vs.spv), so they run without VK_EXT_mesh_shader.
 MESH_COMPUTE = os.environ.get("LEONIDA_MESH_COMPUTE") == "1"
+# LEONIDA_MESH_VERTEX=1 (with LEONIDA_MESH_COMPUTE=1; run_gpu_tests.py builds both halves): a mesh shader the --mesh-vertex
+# translation accepts runs as the --mesh-indices compute half plus an indexed draw of the vertex half (<spirv>/mv_idx,
+# <spirv>/mv_vtx); one it refuses keeps the full --mesh-compute path.
+MESH_VERTEX = MESH_COMPUTE and os.environ.get("LEONIDA_MESH_VERTEX") == "1"
 
 
 def mesh_env(spirv, name, base=None):
@@ -1216,6 +1220,17 @@ def mesh_env(spirv, name, base=None):
     env = dict(base if base is not None else os.environ)
     if MESH_COMPUTE:
         vs = Path(spirv) / f"{name}.mesh_vs.spv"
+        idx_cs, vtx = Path(spirv) / "mv_idx" / f"{name}.spv", Path(spirv) / "mv_vtx" / f"{name}.spv"
+        if MESH_VERTEX and idx_cs.is_file() and vtx.is_file():
+            try:
+                with open(Path(spirv) / "mv_idx" / "index.json", encoding="utf-8") as f:
+                    lay = json.load(f).get(name, {}).get("mesh_compute")
+            except (OSError, ValueError):
+                lay = None
+            if lay and lay.get("index_only"):
+                env.update(VKH_MESH_COMPUTE=str(vtx), VKH_MESH_INDEX_CS=str(idx_cs),
+                           VKH_MESH_SLOT=str(lay["slot_bytes"]), VKH_MESH_PRIMS=str(lay["max_primitives"]))
+                return env
         try:
             with open(Path(spirv) / "index.json", encoding="utf-8") as f:
                 lay = json.load(f).get(name, {}).get("mesh_compute")
