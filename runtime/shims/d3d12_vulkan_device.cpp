@@ -38,6 +38,7 @@
 #include "../src/address_guard.h"
 #include "../src/address_guard_buffer.h"
 #include "../src/arena_blocks.h"
+#include "../src/sload_range_log.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
 #include "../src/rgba4_fragment.h"
@@ -18859,6 +18860,7 @@ public:
         address.buffer = arena.buffer;
         arena.address = vk.vkGetBufferDeviceAddress(state_.info.device, &address);
         arena.size = info.size;
+        leonida::sload_range_log::set_arena(arena.mapped, arena.size);
         // The GPU address arena is the console's address space: the title names it by offset, so the label path
         // has to find it (src/gpu_label_memory.h). Its address space starts at 0.
         if (arena.mapped)
@@ -18871,7 +18873,7 @@ public:
             // LEONIDA_ADDRESS_GUARD: the guard header and sinks at [0x70000, 0x80000) are never handed out either
             // (inside the null region when there is one, else just past the quad indices).
             arena.first = std::max<VkDeviceSize>(null_bytes + kArenaReserved,
-                                                 address_guard_enabled() ? leonida::address_guard::kGuardEnd : 0);
+                                                 (address_guard_enabled() || leonida::sload_range_log::enabled()) ? leonida::address_guard::kGuardEnd : 0);
             arena.blocks.reset(arena.first, arena.size);
             char check[2] = {};
             size_t check_length = 0;

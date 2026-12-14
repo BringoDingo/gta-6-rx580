@@ -1268,6 +1268,15 @@ public:
     // The module's words, or empty when <dir>/<name>.spv is missing, not SPIR-V, damaged (damage()) or breaks the
     // descriptor contract (admits(), which says why on stderr).
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
+        // LEONIDA_SHADER_OVERLAY=<dir> (diagnostic): <dir>/<name>.spv, when there is one, replaces the module; its bytes
+        // are not the index's, so the sha256 check is skipped.
+        if (const char* overlay = std::getenv("LEONIDA_SHADER_OVERLAY"); overlay && *overlay) {
+            std::ifstream over(std::filesystem::path(overlay) / (entry.name + ".spv"), std::ios::binary | std::ios::ate);
+            if (over) {
+                auto words = read_spirv_words(over, over.tellg());
+                if (!words.empty() && spirv_damage(words).empty()) return words;
+            }
+        }
         std::ifstream file(module_path(entry.name + ".spv"), std::ios::binary | std::ios::ate);
         if (!file && !entry.spv_file.empty()) file.open(module_path(entry.spv_file), std::ios::binary | std::ios::ate);
         auto words = read_spirv_words(file, file.tellg());

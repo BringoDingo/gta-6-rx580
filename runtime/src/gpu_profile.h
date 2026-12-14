@@ -22,7 +22,8 @@
 // timestamps, VK_EXT/KHR_calibrated_timestamps). Each gap between two timed submissions is then charged to a cause
 // (split_gap). Without calibrated timestamps the line says n/a.
 #include <vulkan/vulkan.h>
-#include "memory_figures.h"  // the card memory in use against the budget, with each report; <windows.h> on Win32
+#include "memory_figures.h"
+#include "sload_range_log.h"  // the card memory in use against the budget, with each report; <windows.h> on Win32
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -522,6 +523,7 @@ private:
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",
                              q ? "compute" : "direct ", kind_name(kind), t.ns / 1e6, (unsigned long long)t.runs,
                              (unsigned long long)t.commands);
+        sload_range_log::dump();
         const std::size_t top = std::min<std::size_t>(rows.size(), top_count());
         for (std::size_t i = 0; i < top; ++i) {
             const auto& [k, t] = rows[i];

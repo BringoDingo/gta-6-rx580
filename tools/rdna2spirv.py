@@ -83,6 +83,9 @@ XLAT_FN_CONTROL = os.environ.get("LEONIDA_XLAT_DESC_FN_CONTROL") or "None"
 # registers. Offline measurement only: the index is the low 32 bits, the runtime binds nothing.
 SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
 SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   # LOCAL EXPERIMENT
+# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
+# per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
+SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
 
 
 def _ambient_config():
@@ -13469,6 +13472,26 @@ class Gen:
         self.emit(f"{sh} = OpShiftLeftLogical %ulong {h64} %c64_32")
         self.emit(f"{addr} = OpBitwiseOr %ulong {sh} {l64}")
         self.emit(f"{full} = OpIAdd %ulong {addr} {o64}")
+        if SLOAD_RANGE_LOG:
+            far, lbl_far, lbl_far_end = self.tmp(), self.tmp() + "_far", self.tmp() + "_farend"
+            self.emit(f"{far} = OpUGreaterThanEqual %bool {full} {self.cl(SLOAD_RANGE_LOG)}")
+            self.emit(f"OpSelectionMerge {lbl_far_end} None")
+            self.emit(f"OpBranchConditional {far} {lbl_far} {lbl_far_end}")
+            self.emit(f"{lbl_far} = OpLabel")
+            slot_off = 0x72000 + (GUARD_MODULE_ID & 1023) * 8
+            sa, sp, cp, ip = (self.tmp() for _ in range(4))
+            self.emit(f"{sa} = OpIAdd %ulong %heap_base {self.cl(slot_off)}")
+            self.emit(f"{sp} = OpConvertUToPtr %_ptr_PSB_arr {sa}")
+            self.emit(f"{cp} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(0)}")
+            self.emit(f"{ip} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(1)}")
+            old = self.tmp()
+            self.emit(f"{old} = OpAtomicIAdd %uint {cp} {self.cu(1)} {self.cu(0)} {self.cu(1)}")
+            self.emit(f"OpStore {ip} {self.cu(GUARD_MODULE_ID)} Aligned 4")
+            self.emit(f"OpBranch {lbl_far_end}")
+            self.emit(f"{lbl_far_end} = OpLabel")
+            self.uses_psb = True
+            self.uses_heap = True
+            self.cu(1), self.cu(2)
         ptr = self.tmp()
         if SLOAD_BUF:
             w2, ro_base = self.tmp(), self.tmp()
