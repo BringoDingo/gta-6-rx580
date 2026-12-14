@@ -6314,7 +6314,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
             }
             if constexpr (Checkpoints)
-                if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer);
+                if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer, gpu_profile::Kind::mesh_draw);
             vk.begin_rendering(command_buffer, &rendering);
 
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);

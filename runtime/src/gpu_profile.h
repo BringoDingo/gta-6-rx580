@@ -151,7 +151,7 @@ inline std::size_t top_count() {
     return n;
 }
 
-enum class Kind : std::uint8_t { start, draw, dispatch, copy, clear, resolve, clamp, mesh_pass, ambient, other };
+enum class Kind : std::uint8_t { start, draw, dispatch, copy, clear, resolve, clamp, mesh_pass, ambient, mesh_draw, other };
 inline const char* kind_name(Kind k) {
     switch (k) {
     case Kind::start: return "start";
@@ -163,6 +163,7 @@ inline const char* kind_name(Kind k) {
     case Kind::clamp: return "indirect-clamp";
     case Kind::mesh_pass: return "mesh-as-compute";
     case Kind::ambient: return "ambient-pass";
+    case Kind::mesh_draw: return "mesh-vertex-draw";
     default: return "other";
     }
 }

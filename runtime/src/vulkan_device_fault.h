@@ -218,8 +218,13 @@ struct CheckpointRecorder {
         if (profile) gpu_profile::Profiler::get().mark(profile, buffer, {kind, last_draw.a, last_draw.b, last_draw.pipeline});
     }
     // LEONIDA_GPU_PROFILE: the draw that the last record() named resumes (after a helper pass of its own).
-    void redraw(VkCommandBuffer buffer) const {
-        if (profile) gpu_profile::Profiler::get().mark(profile, buffer, last_draw);
+    // The vertex draw that follows a mesh-as-compute pass is its own kind (mesh-vertex-draw), so the profile shows
+    // what drawing the scratch costs next to what writing it costs.
+    void redraw(VkCommandBuffer buffer, gpu_profile::Kind kind = gpu_profile::Kind::draw) const {
+        if (!profile) return;
+        auto label = last_draw;
+        if (kind != gpu_profile::Kind::draw) label.kind = kind;
+        gpu_profile::Profiler::get().mark(profile, buffer, label);
     }
 
     void record(VkCommandBuffer buffer, std::size_t command, CheckpointKind kind,
