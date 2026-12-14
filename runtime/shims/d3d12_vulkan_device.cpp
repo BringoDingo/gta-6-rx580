@@ -15741,7 +15741,15 @@ private:
         std::atomic<int> state{0};  // 0 not asked, 1 building, 2 ready, 3 none (no old module, identical, or build failed)
         std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};
         std::atomic<unsigned> seen{0}, jobs{0}, next_due{0};
+        std::atomic<unsigned> why_logged{0};  // LOCAL DIAGNOSTIC: bit per reason already logged for this program
     };
+    // LOCAL DIAGNOSTIC: why a program that DiffExec wants gets no twin or no job; each reason is logged once a program.
+    void diff_why(const std::shared_ptr<DiffAlt>& alt, unsigned bit, const char* what) {
+        if (alt->why_logged.fetch_or(1u << bit) & (1u << bit)) return;
+        std::fprintf(stderr, "[diff] %s: %s (dispatch %u, state %d, %u jobs)\n",
+                     compute_entry_ ? compute_entry_->name.c_str() : "?", what, alt->seen.load(), alt->state.load(),
+                     alt->jobs.load());
+    }
     std::shared_ptr<DiffAlt> diff_alt_;
     std::shared_ptr<AmbientPass::State> ambient_;  // LOCAL (AmbientPass)
 
@@ -16321,17 +16329,31 @@ private:
                        const std::function<void(VkPipeline)>& run, std::uint32_t x, std::uint32_t y, std::uint32_t z) {
         DiffExec* const diff = DiffExec::get(device_);
         const std::shared_ptr<DiffAlt> alt = diff_alt_;
-        if (!diff || !alt || !normal || !compute_entry_) return false;
+        if (!diff || !alt || !normal || !compute_entry_) {
+            if (alt) diff_why(alt, 0, "dispatched without a pipeline or entry, no twin asked");
+            return false;
+        }
         const unsigned seen = ++alt->seen;
         int state = alt->state.load();
         if (state == 0) {
-            if (!diff->active()) return false;  // no twin is built (no driver compile) before jobs may start
+            if (!diff->active()) {  // no twin is built (no driver compile) before jobs may start
+                diff_why(alt, 1, "first dispatch before the diff is active (LEONIDA_DIFF_AFTER or ARM); no twin yet");
+                return false;
+            }
             if (alt->state.compare_exchange_strong(state, 1)) start_diff_alt(*diff, alt);
             return false;
         }
-        if (state != 2 || !diff->due(alt->jobs, alt->next_due, seen)) return false;
+        if (state == 1) { diff_why(alt, 2, "twin still building"); return false; }
+        if (state == 3) { diff_why(alt, 3, "no twin (no old module, identical, or build failed)"); return false; }
+        if (state != 2 || !diff->due(alt->jobs, alt->next_due, seen)) {
+            diff_why(alt, 4, "twin ready, no job due (runs reached, EVERY not reached, AFTER or ARM)");
+            return false;
+        }
         const VkPipeline twin = alt->pipeline.load();
-        if (!twin || !diff->record(cb, vk, normal, twin, run, compute_entry_->name, seen, x, y, z)) return false;
+        if (!twin || !diff->record(cb, vk, normal, twin, run, compute_entry_->name, seen, x, y, z)) {
+            diff_why(alt, 5, "job refused (see the line before it, if any)");
+            return false;
+        }
         ++alt->jobs;
         alt->next_due = seen + diff->every();
         return true;
@@ -16342,6 +16364,7 @@ private:
         auto twin = std::make_shared<DiffExec::Twin>(diff.make_twin(*entry, device_.library()));
         if (!twin->problem.empty()) {
             diff.note_skip(entry->name, twin->problem.c_str());
+            diff_why(alt, 6, twin->problem.c_str());
             alt->state = 3;
             return;
         }

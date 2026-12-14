@@ -614,6 +614,8 @@ class Gen:
         self.uses_vote = False         # wave-uniform branches (OpGroupNonUniformAny)
         self.uses_ballot = False       # wave mask ballot (OpGroupNonUniformBallot)
         self.uses_heap_ro = False
+        self.bcast_loads = 0            # LOCAL EXPERIMENT (SLOAD_BCAST_RESULT): loads whose dwords were wrapped
+        self.bcast_violations = []      # ... and the ones whose address was not certainly scalar: (instruction, why)
         self.uses_bcast_first = False  # OpGroupNonUniformBroadcastFirst (desc_lookup): Ballot capability only
         self.uses_wave_bits = False    # a whole lane mask gathered from the wave (OpGroupNonUniformBitwiseOr)
         self.uses_quad = False         # s_wqm on a lane mask (OpGroupNonUniformQuadSwap)
@@ -13368,6 +13370,27 @@ class Gen:
                 raise Unsupported("s_load without 64-bit pointer")
         lo, hi = load_slot(base_slots[0]), load_slot(base_slots[1])
         word1 = hi
+        if SLOAD_BCAST_RESULT:
+            # The structural check for the wrap below: it cannot change a result when every word of the address is
+            # the same in every lane, i.e. comes from an SGPR that holds data (not a lane mask, which each lane holds
+            # as its own bit), a constant, or an immediate. Anything else is recorded, not silently wrapped.
+            self.bcast_loads += 1
+            bad = []
+            for sl in base_slots:
+                if isinstance(sl, int):
+                    if self.holds_lane_mask({"k": "sgpr", "r": sl, "n": 1}):
+                        bad.append(f"s{sl} holds a lane mask")
+                elif self.holds_lane_mask({"k": "special", "t": sl}):
+                    bad.append(f"{sl} holds a lane mask")
+            o = a[2] if len(a) > 2 else {"k": "imm", "v": 0}
+            if o["k"] == "sgpr" and self.holds_lane_mask({"k": "sgpr", "r": o["r"], "n": 1}):
+                bad.append(f"offset s{o['r']} holds a lane mask")
+            elif o["k"] not in ("imm", "sgpr", "lit", "special"):
+                bad.append(f"offset operand kind {o['k']}")
+            if self.emulate or self.wave32_half:
+                bad.append("emulated or split wave: not wrapped")
+            for why in bad:
+                self.bcast_violations.append((op, why))
         if UNIFORM_SLOAD and not self.emulate and not self.wave32_half and base.get("t") != "vcc":
             word1 = self.tmp()
             self.emit(f"{word1} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {hi}")
@@ -20230,6 +20253,10 @@ def translate(path):
     global WAVE64_PLAN
     asm = _translate(path)
     gen = _translate.last_gen
+    if SLOAD_BCAST_RESULT and gen is not None and os.environ.get("LEONIDA_XLAT_BCAST_REPORT"):
+        with open(os.environ["LEONIDA_XLAT_BCAST_REPORT"], "a", encoding="utf-8") as rf:
+            rf.write(_json.dumps({"module": os.path.basename(path), "loads": gen.bcast_loads,
+                                 "violations": gen.bcast_violations}) + "\n")
     plan = getattr(gen, "emulate_plan", None) if gen is not None else None
     if (plan is not None and plan.get("mode") != "inline_all"
             and barriers_under_control_flow(asm)):

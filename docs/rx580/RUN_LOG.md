@@ -919,3 +919,20 @@ heap compare, so those are not the cause. **Not found; parked by the owner.**
 - Next, GPU side: the constants heap's write views (the ledger above, then skip refreshing the pages a write view
   covers), then the translator's register pressure (raw-pointer loads kept per lane; the per-access descriptor lookup
   in unoptimised builds), then the fog's 180 to 300 ms swing.
+
+## 2026-12-13: one gather program adopted on the broadcast translation, without an output comparison
+
+`LEONIDA_XLAT_SLOAD_BCAST_RESULT` (off by default) reads each scalar-loaded dword through a first-lane broadcast, which
+removes the driver's scratch spills in the costliest gather compute program (about 63-75 ms a call before, about 15 ms
+after). That one program now ships on it in the local run pack; every other program stays on the old translation.
+
+Adopted on: (1) a structural check in the translator (`Gen.bcast_violations`, `LEONIDA_XLAT_BCAST_REPORT=<file>`): no wrapped
+load takes an address word from a lane mask, 0 violations in 13 programs; the check only knows a register is a mask when it
+can prove it. (2) `tests/semantic/test_sload_bcast.py`: small programs with the wrap off and on give identical memory in the
+mini interpreter, which checks the plumbing, not that lanes agree on the loaded address (that is (1)). (3) Timing: the
+program's per-call cost fell in three runs and in a swap run (same scene, alternating modules).
+
+NOT done: no comparison of the program's outputs. The repo's interpreters cannot run it (float arithmetic, images). The image
+diff in the runtime's diff mode is still to build, and is required before broadcast becomes the default for more programs.
+`diff_dispatch` now logs once a program why it got no twin or no job (`[diff] <program>: <reason>`), because an earlier diff
+run built twins for only one of 13 programs and the cause was not found.
