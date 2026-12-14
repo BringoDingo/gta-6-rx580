@@ -5507,14 +5507,77 @@ struct DeviceState {
         static const std::string dir = [] {
             char v[MAX_PATH] = {};
             const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_VERTEX", v, sizeof(v));
+            if (n == 0 && GetEnvironmentVariableA("LEONIDA_MESH_VERTEX_SWAP", v, sizeof(v)) > 0) return std::string(v);  // the swap needs the index usage too
             if (n == 0 || n >= sizeof(v) || std::strcmp(v, "0") == 0) return std::string();
             return std::string(v);
         }();
         return dir;
     }
+    // LEONIDA_MESH_VERTEX_SWAP=<dir> (same files as LEONIDA_MESH_VERTEX): both paths on the same frames. The compute path stays the
+    // pipeline's own; in the odd turns (mesh_alt_turn) its draws take the index pass + indexed mesh-vertex draw.
+    static const std::string& mesh_swap_dir() {
+        static const std::string dir = [] {
+            char v[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_VERTEX_SWAP", v, sizeof(v));
+            if (n == 0 || n >= sizeof(v) || std::strcmp(v, "0") == 0) return std::string();
+            return std::string(v);
+        }();
+        return dir;
+    }
+    // LEONIDA_MESH_MAIN_OPT=<dir>: <name>.spv (the mesh shader as compute) and <name>.mesh_vs.spv (its vertex stage) from that folder
+    // replace the pack's modules of the compute path where they exist (the A/B against optimised alternates must be fair).
+    static const std::string& mesh_main_dir() {
+        static const std::string dir = [] {
+            char v[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_MAIN_OPT", v, sizeof(v));
+            if (n == 0 || n >= sizeof(v) || std::strcmp(v, "0") == 0) return std::string();
+            return std::string(v);
+        }();
+        return dir;
+    }
+    static std::vector<std::uint32_t> mesh_main_words(const std::string& name, const char* suffix) {
+        std::vector<std::uint32_t> words;
+        if (mesh_main_dir().empty()) return words;
+        std::FILE* f = std::fopen((mesh_main_dir() + "/" + name + suffix).c_str(), "rb");
+        if (!f) return words;
+        std::fseek(f, 0, SEEK_END);
+        const long bytes = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (bytes > 0 && bytes % 4 == 0) {
+            words.resize(std::size_t(bytes) / 4);
+            if (std::fread(words.data(), 1, std::size_t(bytes), f) != std::size_t(bytes)) words.clear();
+        }
+        std::fclose(f);
+        return words;
+    }
+    // LEONIDA_MESH_VERTEX_SWAP_LIST=<file of shader names, one a line>, LEONIDA_MESH_VERTEX_SWAP_LIST_MODE=only (default) | skip:
+    // narrows which mesh shaders take the alternate path (bisecting a picture difference).
+    static bool mesh_swap_allowed(const std::string& name) {
+        static const struct List {
+            std::unordered_set<std::string> names;
+            bool configured = false, skip = false;
+            List() {
+                char v[MAX_PATH] = {}, m[16] = {};
+                if (GetEnvironmentVariableA("LEONIDA_MESH_VERTEX_SWAP_LIST", v, sizeof(v)) == 0) return;
+                configured = true;
+                skip = GetEnvironmentVariableA("LEONIDA_MESH_VERTEX_SWAP_LIST_MODE", m, sizeof(m)) > 0 && std::strcmp(m, "skip") == 0;
+                if (std::FILE* f = std::fopen(v, "rb")) {
+                    char line[1024];
+                    while (std::fgets(line, sizeof(line), f)) {
+                        std::string n(line);
+                        while (!n.empty() && (n.back() == '\n' || n.back() == '\r')) n.pop_back();
+                        if (!n.empty()) names.insert(n);
+                    }
+                    std::fclose(f);
+                }
+            }
+        } list;
+        if (!list.configured) return true;
+        return list.names.count(name) != 0 ? !list.skip : list.skip;
+    }
     static std::vector<std::uint32_t> mesh_vertex_words(const std::string& name, const char* suffix) {
         std::vector<std::uint32_t> words;
-        const std::string path = mesh_vertex_dir() + "/" + name + suffix;
+        const std::string path = (mesh_swap_dir().empty() ? mesh_vertex_dir() : mesh_swap_dir()) + "/" + name + suffix;
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return words;
         std::fseek(f, 0, SEEK_END);
@@ -13567,6 +13630,7 @@ public:
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
         if (mesh_compute_vk_) vk.vkDestroyPipeline(dev, mesh_compute_vk_, nullptr);
+        if (mesh_alt_compute_vk_) vk.vkDestroyPipeline(dev, mesh_alt_compute_vk_, nullptr);
         if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
         modules_.clear();
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
@@ -14160,7 +14224,19 @@ public:
                 }
                 mesh_entry_ = stage.entry;
                 mesh_compute_ = true;
-                if (!DeviceState::mesh_vertex_dir().empty() && device_.mesh_scratch_buffer) {
+                if (!DeviceState::mesh_swap_dir().empty() && device_.mesh_scratch_buffer) {
+                    // Cheap existence test now; the modules are read when the alternate turn first builds this pipeline.
+                    const std::string base = DeviceState::mesh_swap_dir() + "/" + stage.entry->name;
+                    const DWORD a = GetFileAttributesA((base + ".mesh_vtx.spv").c_str());
+                    const DWORD b = GetFileAttributesA((base + ".mesh_idx.spv").c_str());
+                    mesh_alt_ready_ = a != INVALID_FILE_ATTRIBUTES && b != INVALID_FILE_ATTRIBUTES &&
+                                      DeviceState::mesh_swap_allowed(stage.entry->name);
+                    static std::atomic<unsigned> seen{0}, ready{0};
+                    const unsigned n = ++seen, r = mesh_alt_ready_ ? ++ready : ready.load();
+                    if (n == 1 || (n & (n - 1)) == 0)
+                        std::fprintf(stderr, "[rt] d3d12: mesh-vertex swap: %u mesh pipelines seen, %u with both alternate modules (latest %s)\n",
+                                     n, r, stage.entry->name.c_str());
+                } else if (DeviceState::mesh_swap_dir().empty() && !DeviceState::mesh_vertex_dir().empty() && device_.mesh_scratch_buffer) {
                     auto vtx = DeviceState::mesh_vertex_words(stage.entry->name, ".mesh_vtx.spv");
                     auto idx = DeviceState::mesh_vertex_words(stage.entry->name, ".mesh_idx.spv");
                     if (!vtx.empty() && !idx.empty()) {
@@ -14272,7 +14348,9 @@ public:
                     continue;
                 }
             }
-            stage.words = mesh_pass_stage ? (mesh_vertex_ ? mesh_vertex_vs_words_ : library->spirv_mesh_vs(*stage.entry))
+            stage.words = mesh_pass_stage ? (mesh_vertex_ ? mesh_vertex_vs_words_
+                                             : main_or(DeviceState::mesh_main_words(stage.entry->name, ".mesh_vs.spv"),
+                                                       [&] { return library->spirv_mesh_vs(*stage.entry); }))
                                           : library->spirv(*stage.entry);
             if (mesh_pass_stage && stage.words.empty())
                 std::fprintf(stderr, "[rt] d3d12: %s.mesh_vs.spv is missing: run tools/mesh_compute_vs.py on the shader folder\n",
@@ -14814,7 +14892,12 @@ public:
             graphics_.mesh_compute = true;
             graphics_.mesh_slot_bytes = mesh_vertex_ ? mesh_entry_->max_primitives * 12u : mesh_entry_->mesh_slot_bytes;
             graphics_.mesh_indexed = mesh_vertex_;
-            graphics_.mesh_index_buffer = mesh_vertex_ ? device_.mesh_scratch_buffer : VK_NULL_HANDLE;
+            graphics_.mesh_index_buffer = (mesh_vertex_ || mesh_alt_ready_) ? device_.mesh_scratch_buffer : VK_NULL_HANDLE;
+            if (mesh_alt_ready_ && lazy_) {  // the alternate vertex stage is read at build time: lazy pipelines only
+                graphics_.mesh_alt_ready = true;
+                graphics_.mesh_alt_slot_bytes = mesh_entry_->max_primitives * 12u;
+                graphics_.mesh_alt_compute_pipeline = [this] { return build_mesh_compute(true); };
+            }
             graphics_.mesh_max_primitives = mesh_entry_->max_primitives;
             graphics_.mesh_max_vertices = mesh_entry_->max_vertices;
             graphics_.mesh_vertex_stride = mesh_entry_->mesh_vertex_stride;
@@ -15493,7 +15576,8 @@ private:
         std::vector<std::vector<std::uint32_t>> words;
         if (lazy_) {
             std::string why;
-            if (!stage_words(words, why) || words.size() != r.stages.size()) {
+            const bool alt_vs = (unbound & leonida::GraphicsPipeline::mesh_alt) != 0 && mesh_alt_ready_;
+            if (!stage_words(words, why, alt_vs) || words.size() != r.stages.size()) {
                 std::fprintf(stderr, "[rt] d3d12: a pipeline built at its first draw lost its SPIR-V: %s\n",
                              why.empty() ? "stage count" : why.c_str());
                 return VK_NULL_HANDLE;
@@ -15657,7 +15741,11 @@ private:
     }
 
 public:
-    bool stage_words(std::vector<std::vector<std::uint32_t>>& words, std::string& why) const {
+    template <typename Fallback>
+    static std::vector<std::uint32_t> main_or(std::vector<std::uint32_t> optimised, Fallback&& fallback) {
+        return optimised.empty() ? fallback() : std::move(optimised);
+    }
+    bool stage_words(std::vector<std::vector<std::uint32_t>>& words, std::string& why, bool alt = false) const {
         const leonida::ShaderLibrary* library = device_.library();
         if (!library) {
             why = "no shader library";
@@ -15672,9 +15760,12 @@ public:
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             const StageSource& source = sources_[i];
             if (source.kind != StageSource::library) continue;
-            words[i] = (mesh_compute_ && source.slot == 0) ? (mesh_vertex_ ? mesh_vertex_vs_words_
-                                                                           : library->spirv_mesh_vs(*source.entry))
-                                                           : library->spirv(*source.entry);
+            words[i] = (mesh_compute_ && source.slot == 0)
+                           ? (alt ? DeviceState::mesh_vertex_words(source.entry->name, ".mesh_vtx.spv")
+                                  : (mesh_vertex_ ? mesh_vertex_vs_words_
+                                                  : main_or(DeviceState::mesh_main_words(source.entry->name, ".mesh_vs.spv"),
+                                                            [&] { return library->spirv_mesh_vs(*source.entry); })))
+                           : library->spirv(*source.entry);
             if (words[i].empty()) {
                 why = source.entry->name + ".spv is missing, not SPIR-V or refused";
                 return false;
@@ -15714,15 +15805,20 @@ public:
     // The compute pipeline of a mesh shader run as compute: its translated module on the graphics pipeline's layout,
     // built at the first DispatchMesh that uses the PSO (replay may call this from any queue) and kept. Null when it
     // cannot be built; the failure is logged and not retried.
-    VkPipeline build_mesh_compute() {
+    VkPipeline build_mesh_compute(bool alt = false) {
         std::lock_guard lock(mesh_compute_mutex_);
-        if (mesh_compute_vk_ || mesh_compute_failed_) return mesh_compute_vk_;
-        mesh_compute_failed_ = true;
+        VkPipeline& slot = alt ? mesh_alt_compute_vk_ : mesh_compute_vk_;
+        bool& failed = alt ? mesh_alt_compute_failed_ : mesh_compute_failed_;
+        if (slot || failed) return slot;
+        failed = true;
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         const leonida::ShaderLibrary* library = device_.library();
         if (!library || !mesh_entry_) return VK_NULL_HANDLE;
-        const std::vector<std::uint32_t> words = mesh_vertex_ ? mesh_vertex_idx_words_ : library->spirv(*mesh_entry_);
+        const std::vector<std::uint32_t> words =
+            alt ? DeviceState::mesh_vertex_words(mesh_entry_->name, ".mesh_idx.spv")
+                : (mesh_vertex_ ? mesh_vertex_idx_words_ : main_or(DeviceState::mesh_main_words(mesh_entry_->name, ".spv"),
+                                                                 [&] { return library->spirv(*mesh_entry_); }));
         if (words.empty()) {
             std::fprintf(stderr, "[rt] d3d12: %s.spv is missing, not SPIR-V or refused\n", mesh_entry_->name.c_str());
             return VK_NULL_HANDLE;
@@ -15752,8 +15848,8 @@ public:
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - started).count()));
         if (result != VK_SUCCESS) return VK_NULL_HANDLE;
-        mesh_compute_vk_ = built;
-        mesh_compute_failed_ = false;
+        slot = built;
+        failed = false;
         return built;
     }
 
@@ -16449,6 +16545,9 @@ private:
 
     leonida::GraphicsPipeline graphics_;
     bool mesh_compute_ = false;                              // graphics: a mesh shader run as compute (create_graphics)
+    bool mesh_alt_ready_ = false;                            // LEONIDA_MESH_VERTEX_SWAP: this pipeline has an alternate path
+    VkPipeline mesh_alt_compute_vk_ = VK_NULL_HANDLE;
+    bool mesh_alt_compute_failed_ = false;
     bool mesh_vertex_ = false;                               // LEONIDA_MESH_VERTEX: index pass + indexed draw (see DeviceState)
     std::vector<std::uint32_t> mesh_vertex_idx_words_;       // that pass's module
     std::vector<std::uint32_t> mesh_vertex_vs_words_;        // the --mesh-vertex vertex module

@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cfloat>
 #include <cstdlib>
 
@@ -970,6 +971,13 @@ struct GraphicsPipeline {
     // itself: the draw is indexed, over the scratch buffer (`mesh_index_buffer`, offset 0), x * max primitives * 3 indices.
     bool mesh_indexed = false;
     VkBuffer mesh_index_buffer = VK_NULL_HANDLE;
+    // LEONIDA_MESH_VERTEX_SWAP (A/B on the same frames): this pipeline runs as compute + slots as usual, and in the alternate
+    // turns (mesh_alt_turn) a draw takes the variant with the `mesh_alt` bit: the index-writing pass `mesh_alt_compute_pipeline`
+    // (slot bytes `mesh_alt_slot_bytes`) and an indexed draw of the --mesh-vertex vertex module over `mesh_index_buffer`.
+    static constexpr std::uint32_t mesh_alt = 1u << 20;
+    bool mesh_alt_ready = false;
+    std::uint32_t mesh_alt_slot_bytes = 0;
+    std::function<VkPipeline()> mesh_alt_compute_pipeline;
     std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
     bool viewport_with_count = false;     // pipeline uses VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT
     bool depth_bounds = false;            // depthBoundsTestEnable: the bounds are dynamic (vkCmdSetDepthBounds)
@@ -1634,6 +1642,7 @@ struct PreparedDraw {
     // An indirect mesh draw on a device without mesh shaders: the clamp pass (kind 4) writes a dispatch record and a draw
     // record per D3D12 record, and each runs as the mesh compute pass then its vertex draw (the loop in emit_commands).
     bool mesh_indirect = false;
+    bool mesh_alt = false;  // LEONIDA_MESH_VERTEX_SWAP: this draw takes the alternate (indexed mesh-vertex) path
     // LOCAL DIAGNOSTIC (geometry_census.h): dropped because an indexed indirect draw needs maintenance5.
     bool dropped_indexed = false;
     // An indexed indirect draw on such a device that runs because its clamp pass cuts every record to the index view
@@ -1647,6 +1656,7 @@ struct PreparedDraw {
         dropped_indexed = false;
         bounded_indexed = false;
         mesh_indirect = false;
+        mesh_alt = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
         compile = 0;
@@ -2957,6 +2967,29 @@ inline void copy_depth_uav(const ReplayFunctions& vk, VkCommandBuffer cb, const 
 
 } // namespace detail
 
+// LEONIDA_MESH_VERTEX_SWAP_S (default 20): seconds a turn lasts; LEONIDA_MESH_VERTEX_SWAP_AFTER (default 0): seconds from the
+// first call before turns start. Even turns run the compute path, odd turns the alternate (indexed mesh-vertex) path.
+inline bool mesh_alt_turn() {
+    static const auto start = std::chrono::steady_clock::now();
+    static const double turn_s = [] {
+        const char* v = std::getenv("LEONIDA_MESH_VERTEX_SWAP_S");
+        const double x = v ? std::atof(v) : 0;
+        return x > 0 ? x : 20.0;
+    }();
+    static const double after_s = [] {
+        const char* v = std::getenv("LEONIDA_MESH_VERTEX_SWAP_AFTER");
+        return v ? std::atof(v) : 0.0;
+    }();
+    static std::atomic<long long> last{-1};
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() - after_s;
+    if (t < 0) return false;
+    const long long turn = static_cast<long long>(t / turn_s);
+    if (last.exchange(turn) != turn)
+        std::fprintf(stderr, "[rt] mesh-vertex swap: turn %lld, the %s pack (%s path)\n", turn, (turn & 1) ? "other" : "main",
+                     (turn & 1) ? "mesh-vertex" : "compute");
+    return (turn & 1) != 0;
+}
+
 namespace detail {
 
 // Resolves a draw's pipeline, attachments and buffers. Attachment views take the pipeline's formats, so a
@@ -2964,6 +2997,10 @@ namespace detail {
 template<typename Resolve>
 ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, Resolve&& resolve,
                           const ReplayFunctions& vk, PreparedDraw& p, const SamplePositions* pattern) {
+    if (draw.mesh && vk.graphics_pipeline) {
+        const GraphicsPipeline* mesh_choice = vk.graphics_pipeline(draw.pipeline);
+        p.mesh_alt = mesh_choice && mesh_choice->mesh_alt_ready && mesh_alt_turn();
+    }
     if (arguments) {
         const IndirectDrawArgs& arg = *arguments;
         const VkDeviceSize record_size = draw.mesh      ? sizeof(VkDrawMeshTasksIndirectCommandEXT)
@@ -2981,7 +3018,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         const GraphicsPipeline* mesh_pipeline = draw.mesh && vk.graphics_pipeline ? vk.graphics_pipeline(draw.pipeline) : nullptr;
         const bool mesh_as_compute = mesh_pipeline && mesh_pipeline->mesh_compute && mesh_pipeline->mesh_max_primitives &&
                                      mesh_pipeline->mesh_slot_bytes && vk.dispatch_indirect && vk.draw_indirect &&
-                                     (!mesh_pipeline->mesh_indexed || (vk.draw_indexed_indirect && vk.bind_index_buffer)) &&
+                                     (!(mesh_pipeline->mesh_indexed || p.mesh_alt) || (vk.draw_indexed_indirect && vk.bind_index_buffer)) &&
                                      leonida::indirect_clamp_enabled() && leonida::mesh_indirect_enabled();
         if (mesh_as_compute) p.mesh_indirect = true;
         const bool entry_available = mesh_as_compute ? true :
@@ -3137,6 +3174,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
             pattern->samples != pipeline->samples || !(counts & pattern->samples)) return unsupported_at(__LINE__);
         unbound |= GraphicsPipeline::custom_samples;
     }
+    if (p.mesh_alt) unbound |= GraphicsPipeline::mesh_alt;
     if (pipeline->requested) pipeline->requested(pipeline->request_context, unbound);
     if (unbound || !p.pipeline) {
         const bool indirect_rect_variant = arguments && (unbound & GraphicsPipeline::rectangle_stage);
@@ -4756,9 +4794,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     if (mesh_compute_indirect) {
                         const GraphicsPipeline* mesh_graphics = prepared_draw.graphics;
                         p.indirect_clamp.mesh_vertices_per_group = mesh_graphics ? mesh_graphics->mesh_max_primitives * 3u : 0u;
-                        p.indirect_clamp.mesh_group_cap = mesh_graphics && mesh_graphics->mesh_slot_bytes
-                            ? std::uint32_t(std::min<std::uint64_t>(
-                                  mesh_graphics->mesh_scratch_bytes / mesh_graphics->mesh_slot_bytes, 0xffffffffu)) : 0u;
+                        const std::uint32_t slot_bytes = !mesh_graphics ? 0u
+                            : prepared_draw.mesh_alt ? mesh_graphics->mesh_alt_slot_bytes : mesh_graphics->mesh_slot_bytes;
+                        p.indirect_clamp.mesh_group_cap = slot_bytes
+                            ? std::uint32_t(std::min<std::uint64_t>(mesh_graphics->mesh_scratch_bytes / slot_bytes, 0xffffffffu)) : 0u;
                         if (!p.indirect_clamp.mesh_vertices_per_group || !p.indirect_clamp.mesh_group_cap)
                             prepared_draw.skipped = true, prepared_draw.skip_reason = indirect_stats::mesh;
                     }
@@ -6162,9 +6201,14 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const bool mesh_indirect = d.mesh_indirect && draw->mesh && graphics.mesh_compute &&
                                        p.indirect_clamp.buffer != VK_NULL_HANDLE;
             // What the vertex stage of an indexed mesh pipeline reads from the scratch: its index buffer.
-            const VkAccessFlags scratch_read = VK_ACCESS_SHADER_READ_BIT | (graphics.mesh_indexed ? VK_ACCESS_INDEX_READ_BIT : 0u);
+            const bool mesh_alt_draw = d.mesh_alt && graphics.mesh_alt_ready;
+            const bool mesh_idx = graphics.mesh_indexed || mesh_alt_draw;
+            const std::uint32_t slot_bytes = mesh_alt_draw ? graphics.mesh_alt_slot_bytes : graphics.mesh_slot_bytes;
+            const gpu_profile::Kind pass_kind = mesh_alt_draw ? gpu_profile::Kind::mesh_index : gpu_profile::Kind::mesh_pass;
+            const gpu_profile::Kind draw_kind = mesh_alt_draw ? gpu_profile::Kind::mesh_idraw : gpu_profile::Kind::mesh_draw;
+            const VkAccessFlags scratch_read = VK_ACCESS_SHADER_READ_BIT | (mesh_idx ? VK_ACCESS_INDEX_READ_BIT : 0u);
             const VkPipelineStageFlags scratch_stage =
-                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (graphics.mesh_indexed ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0u);
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (mesh_idx ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0u);
             std::uint32_t passes = 1;
             constexpr VkDeviceSize clamped_record = leonida::indirect_clamp_record_size(leonida::indirect_clamp_mesh_compute);
             if (mesh_indirect) {
@@ -6206,7 +6250,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const auto probe_before = [&](std::uint32_t direct_groups) {
                 if constexpr (Checkpoints) {
                     if (!row || !vk.fill_buffer || !vk.copy_buffer) return;
-                    const mesh_probe::Pass shape{graphics.mesh_slot_bytes,     graphics.mesh_vertex_stride,
+                    const mesh_probe::Pass shape{slot_bytes,                   graphics.mesh_vertex_stride,
                                                  graphics.mesh_primitive_offset, graphics.mesh_max_vertices,
                                                  graphics.mesh_max_primitives, direct_groups, pass, data.s};
                     if (!mesh_probe::Probe::get().reserve(
@@ -6243,7 +6287,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                        VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
             };
             if (mesh_indirect) {
-                const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
+                const auto& mesh_pass_build = mesh_alt_draw ? graphics.mesh_alt_compute_pipeline : graphics.mesh_compute_pipeline;
+                const VkPipeline mesh_pass = mesh_pass_build ? mesh_pass_build() : VK_NULL_HANDLE;
                 if (!mesh_pass) {  // the pass could not be built: every record is dropped
                     ledger_note(mesh_probe::ledger_indirect_no_pass, pass, 32u, 0, 0, 0, false);
                     break;
@@ -6263,7 +6308,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                             &graphics.tail_set, 0, nullptr);
                 vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
                                   graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
-                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, pass_kind);
                 vk.dispatch_indirect(command_buffer, p.indirect_clamp.buffer, p.indirect_clamp.offset + pass * clamped_record);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        scratch_read | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -6274,10 +6319,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 // of the scratch buffer per thread group; the draw below reads the slots back. Outside a rendering
                 // scope. The scratch buffer is reused by every mesh draw, so each pass waits for the previous draw's
                 // vertex reads and the draw waits for this pass's writes.
-                const VkPipeline mesh_pass = graphics.mesh_compute_pipeline ? graphics.mesh_compute_pipeline() : VK_NULL_HANDLE;
+                const auto& mesh_pass_build = mesh_alt_draw ? graphics.mesh_alt_compute_pipeline : graphics.mesh_compute_pipeline;
+                const VkPipeline mesh_pass = mesh_pass_build ? mesh_pass_build() : VK_NULL_HANDLE;
                 std::uint32_t gx = draw->count, gy = draw->instances, gz = draw->first;
                 std::uint64_t groups = std::uint64_t(gx) * gy * gz;
-                const std::uint64_t capacity = graphics.mesh_slot_bytes ? graphics.mesh_scratch_bytes / graphics.mesh_slot_bytes : 0;
+                const std::uint64_t capacity = slot_bytes ? graphics.mesh_scratch_bytes / slot_bytes : 0;
                 if (groups > capacity) {
                     static std::atomic<bool> clipped{false};
                     if (!clipped.exchange(true))
@@ -6316,7 +6362,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                                             &graphics.tail_set, 0, nullptr);
                 vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0,
                                   graphics.push_bytes ? graphics.push_bytes : sizeof(data), &data);
-                if constexpr (Checkpoints) checkpoints->helper(command_buffer, gpu_profile::Kind::mesh_pass);
+                if constexpr (Checkpoints) checkpoints->helper(command_buffer, pass_kind);
                 vk.dispatch(command_buffer, gx, gy, gz);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                        scratch_read, scratch_stage);
@@ -6324,7 +6370,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 mesh_vertices = std::uint32_t(std::uint64_t(gx) * gy * gz * graphics.mesh_max_primitives * 3);
             }
             if constexpr (Checkpoints)
-                if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer, gpu_profile::Kind::mesh_draw);
+                if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer, draw_kind);
             vk.begin_rendering(command_buffer, &rendering);
 
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
@@ -6414,7 +6460,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             if (mesh_indirect) {
                 // The vertex draw of this record: {x * vertices per group, 1, 0, 0}, the dispatch record's 12 bytes on.
-                if (graphics.mesh_indexed) {
+                if (mesh_idx) {
                     // The same four words, then the record's eighth (0) as firstInstance: a VkDrawIndexedIndirectCommand.
                     vk.bind_index_buffer(command_buffer, graphics.mesh_index_buffer, 0, VK_INDEX_TYPE_UINT32);
                     vk.draw_indexed_indirect(command_buffer, p.indirect_clamp.buffer,
@@ -6427,7 +6473,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 if (pass == 0) indirect_stats::note(indirect_stats::Event::emitted);
                 if (vk.mesh_draw_count) ++*vk.mesh_draw_count;
             } else if (draw->mesh && graphics.mesh_compute) {
-                if (mesh_vertices && graphics.mesh_indexed) {
+                if (mesh_vertices && mesh_idx) {
                     vk.bind_index_buffer(command_buffer, graphics.mesh_index_buffer, 0, VK_INDEX_TYPE_UINT32);
                     vk.draw_indexed(command_buffer, mesh_vertices, 1, 0, 0, 0);
                 } else if (mesh_vertices) vk.draw(command_buffer, mesh_vertices, 1, 0, 0);
