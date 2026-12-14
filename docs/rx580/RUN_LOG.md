@@ -936,3 +936,13 @@ NOT done: no comparison of the program's outputs. The repo's interpreters cannot
 diff in the runtime's diff mode is still to build, and is required before broadcast becomes the default for more programs.
 `diff_dispatch` now logs once a program why it got no twin or no job (`[diff] <program>: <reason>`), because an earlier diff
 run built twins for only one of 13 programs and the cause was not found.
+
+### Three more gather programs adopted (same basis)
+
+Three more compute programs ship on the broadcast translation in the local run pack, adopted on the same basis as the first:
+same-scene timing outside the noise band, the structural check (0 violations), and the plumbing test, without an output
+comparison. A 100 s swap run with ~94 byte-identical programs as controls (new/old per-call ratio 0.71 to 1.33, median
+0.96) gave 0.32 (4 adjacent-turn pairs), 0.27 (2 pairs) and 0.04 (1 pair, 43 old runs); none ran slower. The first
+program's one same-view capture pair (of 6 pairs) showed matching lighting. Two further programs stay on the old
+translation: they got no same-scene pair, so they are unresolved, not failed. The image diff is still required before
+broadcast becomes the default for the whole pack.
