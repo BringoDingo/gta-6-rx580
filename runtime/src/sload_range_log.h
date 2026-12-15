@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 
@@ -74,6 +75,14 @@ inline void dump() {
             in_only += v == 1;
             out_only += v == 2;
             both += v == 3;
+        }
+        // Per site, for the translator: . never ran, I only inside, O only outside, B both (first 127 * 16 sites).
+        {
+            std::string classes;
+            for (std::uint32_t site = 0; site < 127 * 16; ++site)
+                classes += ".IOB"[(words[1 + site / 16] >> ((site % 16) * 2)) & 3];
+            classes.resize(classes.find_last_not_of('.') + 1);
+            std::fprintf(stderr, "[rt] sload site classes: module %08x: %s\n", words[0], classes.c_str());
         }
         // The 4-bit form (LEONIDA_XLAT_SLOAD_HEAPCOPY): 1 arena, 2 heap copy, 4 other, per site.
         std::uint32_t cls[8] = {};

@@ -18,6 +18,7 @@ Prints coverage and validation results.
 import argparse
 import bisect
 import hashlib
+import json
 import math
 import os
 import re
@@ -82,6 +83,9 @@ XLAT_FN_CONTROL = os.environ.get("LEONIDA_XLAT_DESC_FN_CONTROL") or "None"
 # indexed by the console address >> 2) instead of a raw PhysicalStorageBuffer pointer, so the driver can keep them in scalar
 # registers. Offline measurement only: the index is the low 32 bits, the runtime binds nothing.
 SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
+# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_BUF_CLASSES=<json {module id as 8 hex digits: string}>): with SLOAD_BUF, a site goes on the buffer
+# only if its character in the module's string is "I" (a site only ever seen inside the arena, from the sload sites log dump).
+SLOAD_BUF_CLASSES = json.load(open(os.environ["LEONIDA_XLAT_SLOAD_BUF_CLASSES"])) if os.environ.get("LEONIDA_XLAT_SLOAD_BUF_CLASSES") else None
 SLOAD_BUF_FRAC = int(float(os.environ.get("LEONIDA_XLAT_SLOAD_BUF_FRAC") or "1") * 1000)   # LOCAL EXPERIMENT: of 1000, with SLOAD_BUF
 SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   # LOCAL EXPERIMENT
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
@@ -13560,7 +13564,12 @@ class Gen:
             self.cu(1), self.cu(2)
         ptr = self.tmp()
         self.sload_site_no += 1
-        use_buf = SLOAD_BUF and ((self.sload_site_no * 2654435761) % 1000 < SLOAD_BUF_FRAC)   # LOCAL EXPERIMENT: a share of the sites on the buffer
+        if SLOAD_BUF_CLASSES is not None:
+            cls = SLOAD_BUF_CLASSES.get("%08x" % GUARD_MODULE_ID, "")
+            i = self.sload_site_no - 1
+            use_buf = SLOAD_BUF and i < len(cls) and cls[i] == "I"
+        else:
+            use_buf = SLOAD_BUF and ((self.sload_site_no * 2654435761) % 1000 < SLOAD_BUF_FRAC)   # LOCAL EXPERIMENT: a share of the sites on the buffer
         if use_buf:
             w2, ro_base = self.tmp(), self.tmp()
             self.emit(f"{w2} = OpShiftRightLogical %ulong {full} {self.cl(2)}")
