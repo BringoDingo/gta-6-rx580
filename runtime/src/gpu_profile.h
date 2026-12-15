@@ -86,6 +86,18 @@ struct Submit {
     bool work = false;       // carries a command buffer
     bool waits = false;      // waits for a semaphore value that had not been reached at vkQueueSubmit
     bool harvested = false;  // a timed submission whose timestamps are in (or were lost: then timed is cleared)
+    char tag = 'N';          // an untimed one: 'N' the queue's own without a timestamp pool, 'P' a present, 'F' another foreign one
+};
+
+// The tag the next foreign() submission on this thread gets (LEONIDA_GPU_PROFILE_GAPS lines count them per gap).
+inline char& foreign_tag() {
+    static thread_local char tag = 'F';
+    return tag;
+}
+struct ForeignTag {
+    char previous;
+    explicit ForeignTag(char t) : previous(foreign_tag()) { foreign_tag() = t; }
+    ~ForeignTag() { foreign_tag() = previous; }
 };
 
 // Where one queue's time between timed submissions went, in cpu_now ticks.
@@ -280,6 +292,7 @@ public:
         Submit s;
         s.submitted = cpu_now();
         s.work = work;
+        s.tag = foreign_tag();
         append_locked(*q, s);
     }
 
@@ -486,6 +499,11 @@ private:
             static std::uint64_t logged = 0;
             if (gap_log_ms() > 0 && one.total() / per_ms >= gap_log_ms() && logged < 400000) {
                 ++logged;
+                unsigned tags[3] = {0, 0, 0};  // present, other foreign, own without timestamps: the untimed work in the gap
+                for (const Submit& b : q.between)
+                    if (b.work) ++tags[b.tag == 'P' ? 0 : b.tag == 'F' ? 1 : 2];
+                // When the submitting thread began on the submission that ended the gap, from the gap's start (negative: before it).
+                const double taken_at = s.taken ? double(s.taken - q.last_end) / per_ms : -1e9;
 #ifdef _WIN32
                 static const double origin = submit_phases::process_age() * 1000.0 - double(cpu_now()) / per_ms;
                 const double at = double(q.last_end) / per_ms + origin;
@@ -494,9 +512,9 @@ private:
 #endif
                 std::fprintf(stderr,
                              "[rt] gpu gap: t=%.1f ms queue %zu %.2f ms (before taken %.2f, preparing %.2f, semaphore %.2f, "
-                             "untimed %.2f, other %.2f)\n",
+                             "untimed %.2f, other %.2f) between: %u presents %u foreign %u own untimed; next taken +%.2f ms\n",
                              at, queue_number(q), one.total() / per_ms, one.before_taken / per_ms, one.preparing / per_ms,
-                             one.semaphore / per_ms, one.untimed / per_ms, one.other / per_ms);
+                             one.semaphore / per_ms, one.untimed / per_ms, one.other / per_ms, tags[0], tags[1], tags[2], taken_at);
             }
         }
         if (s.end > s.start) q.busy += double(s.end - s.start);

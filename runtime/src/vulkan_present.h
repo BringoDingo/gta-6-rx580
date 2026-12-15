@@ -25,6 +25,7 @@
 // and a present that asks for it is queued in that mode alone. Without the extension, or without either mode, a
 // request is ignored and the frame waits for the vblank.
 
+#include "gpu_profile.h"
 #include "vulkan_backend.h"
 #include "vulkan_present_compose.h"
 #include "fsdraw_probe.h"  // LOCAL DIAGNOSTIC
@@ -709,6 +710,7 @@ private:
             // driver between the two (queue_submit's own turn nests inside this one). Not a probe: it also covers
             // finish_startup_frame's fence wait and the present; the nested turn probes the vkQueueSubmit alone.
             const SubmitMutex::SubmitTurn turn(context_.submit_mutex(), false);  // a queue operation: the compile gate
+            const gpu_profile::ForeignTag present_tag_('P');
             submitted = context_.observe_result(context_.queue_submit(queue_, 1, &submit_info, frame.done),
                                                 "vkQueueSubmit (present)");
             if (submitted == VK_SUCCESS) context_.note_image_work_locked();
@@ -997,6 +999,7 @@ private:
         VkResult submitted;
         {
             std::lock_guard lock(context_.submit_mutex());
+            const gpu_profile::ForeignTag present_tag_('P');
             submitted = context_.observe_result(context_.queue_submit(queue_, 1, &submit_info, probe_fence_),
                                                 "vkQueueSubmit (present probe)");
             if (submitted == VK_SUCCESS) context_.note_image_work_locked();
@@ -1118,6 +1121,7 @@ private:
         VkResult submitted;
         {
             std::lock_guard lock(context_.submit_mutex());
+            const gpu_profile::ForeignTag present_tag_('P');
             submitted = context_.observe_result(context_.queue_submit(queue_, 1, &submit_info, frame.done),
                                                 "vkQueueSubmit (return present image)");
         }
