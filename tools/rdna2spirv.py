@@ -88,6 +88,10 @@ SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
 SLOAD_BUF_CLASSES = json.load(open(os.environ["LEONIDA_XLAT_SLOAD_BUF_CLASSES"])) if os.environ.get("LEONIDA_XLAT_SLOAD_BUF_CLASSES") else None
 SLOAD_BUF_FRAC = int(float(os.environ.get("LEONIDA_XLAT_SLOAD_BUF_FRAC") or "1") * 1000)   # LOCAL EXPERIMENT: of 1000, with SLOAD_BUF
 SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   # LOCAL EXPERIMENT
+# LOCAL EXPERIMENT, instruction counting only (the pictures are wrong): LEONIDA_XLAT_NO_BOUNDS=1 drops the s_buffer_load limit check,
+# LEONIDA_XLAT_NO_EXEC=1 writes every VGPR unmasked (no per-write OpSelect on EXEC, no active runs).
+NO_BOUNDS = os.environ.get("LEONIDA_XLAT_NO_BOUNDS") == "1"
+NO_EXEC = os.environ.get("LEONIDA_XLAT_NO_EXEC") == "1"
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
 # per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
 SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
@@ -2115,7 +2119,7 @@ class Gen:
             # (lane_masks.py): every lane works out its own bit of it, active or not. Inside an active run
             # (insns) the enclosing `if (active)` already leaves inactive lanes out, and when the shader never
             # modifies EXEC (`exec_static_true`) every lane is always active (DPP is guarded separately).
-            if self.write_all_lanes or ((self.active_run or self.exec_static_true) and self.dpp_guard is None):
+            if NO_EXEC or self.write_all_lanes or ((self.active_run or self.exec_static_true) and self.dpp_guard is None):
                 self.store_reg("vgpr", a["r"], val)
                 return
             p = self.reg_ptr("vgpr", a["r"])
@@ -13610,6 +13614,8 @@ class Gen:
                 self.emit(f"{raw} = OpIEqual %bool {stride} {self.cu(0)}")
                 self.emit(f"{lim} = OpSelect %ulong {raw} {nr64} {prod}")
         guarded = {}
+        if NO_BOUNDS and lim is not None:
+            lim, lim_val = None, None
         if lim is not None and not (lim_val is not None and reg is None):
             # A run-time bound: dword i is in range when off + 4*i + 4 <= limit, and out of range it is 0 with memory
             # not read. The ends grow with i, so "dword i in range" implies every dword before it is: one selection
@@ -20058,7 +20064,7 @@ def _translate(path):
                                             user_sgpr_limit=user_limit, system_sgprs=sys_sgprs)
         g.fit_shared_memory()
         end = next((k for k, ins in enumerate(insns) if base_op(ins["op"]) == "s_endpgm"), len(insns))
-        g.exec_changes = any(g.may_write_exec(ins) for ins in insns[:end])
+        g.exec_changes = not NO_EXEC and any(g.may_write_exec(ins) for ins in insns[:end])
         g.insns(insns[:end])
         _translate.last_gen = g
         return finish_module(g)
@@ -20141,7 +20147,7 @@ def _translate(path):
             g.emulate_plan = wave64_emulate_opt.plan_structured_emulation(
                 blocks, raw_edges, succ, folds, fold_chain, absorbed, g.lane_masks, g.scc_live, g.x_lanes)
     g.fit_shared_memory()
-    g.exec_changes = any(g.may_write_exec(ins) for blk in blocks for ins in blk)
+    g.exec_changes = not NO_EXEC and any(g.may_write_exec(ins) for blk in blocks for ins in blk)
     g.x_seg = len(blocks) + 1           # emulate: continuation segments are numbered after "done" (len(blocks))
 
     def emit_folded_region(fd):
