@@ -5525,6 +5525,33 @@ struct DeviceState {
         }();
         return dir;
     }
+    // LOCAL (RX 580). LEONIDA_PS_SWAP=<dir>: a pixel shader that has <dir>/<name>.spv (a variant translation of the same shader,
+    // same flags) is drawn with that module in the odd turns (ps_alt_turn, LEONIDA_PS_SWAP_LISTS lists a turn) and with the
+    // pack's own in the even turns, on the same frames. Lazy pipelines only (the module is read when the variant is built).
+    // The profile names the variant's mesh draws "mesh-vertex-draw-ps-alt". A measuring tool: the pictures are not checked.
+    static const std::string& ps_swap_dir() {
+        static const std::string dir = [] {
+            char v[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_PS_SWAP", v, sizeof(v));
+            if (n == 0 || n >= sizeof(v) || std::strcmp(v, "0") == 0) return std::string();
+            return std::string(v);
+        }();
+        return dir;
+    }
+    static std::vector<std::uint32_t> ps_swap_words(const std::string& name) {
+        std::vector<std::uint32_t> words;
+        std::FILE* f = std::fopen((ps_swap_dir() + "/" + name + ".spv").c_str(), "rb");
+        if (!f) return words;
+        std::fseek(f, 0, SEEK_END);
+        const long bytes = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (bytes > 0 && bytes % 4 == 0) {
+            words.resize(std::size_t(bytes) / 4);
+            if (std::fread(words.data(), 1, std::size_t(bytes), f) != std::size_t(bytes)) words.clear();
+        }
+        std::fclose(f);
+        return words;
+    }
     // LEONIDA_MESH_MAIN_OPT=<dir>: <name>.spv (the mesh shader as compute) and <name>.mesh_vs.spv (its vertex stage) from that folder
     // replace the pack's modules of the compute path where they exist (the A/B against optimised alternates must be fair).
     static const std::string& mesh_main_dir() {
@@ -14920,6 +14947,12 @@ public:
                 graphics_.mesh_alt_compute_pipeline = [this] { return build_mesh_compute(true); };
             }
             graphics_.mesh_max_primitives = mesh_entry_->max_primitives;
+            if (lazy_ && !DeviceState::ps_swap_dir().empty())
+                for (const auto& source : sources_)
+                    if (source.kind == StageSource::library && source.slot == 2 && source.entry &&
+                        GetFileAttributesA((DeviceState::ps_swap_dir() + "/" + source.entry->name + ".spv").c_str()) !=
+                            INVALID_FILE_ATTRIBUTES)
+                        graphics_.ps_alt_ready = true;
             graphics_.mesh_max_vertices = mesh_entry_->max_vertices;
             graphics_.mesh_vertex_stride = mesh_entry_->mesh_vertex_stride;
             graphics_.mesh_primitive_offset = mesh_entry_->mesh_primitive_offset;
@@ -15598,7 +15631,8 @@ private:
         if (lazy_) {
             std::string why;
             const bool alt_vs = (unbound & leonida::GraphicsPipeline::mesh_alt) != 0 && mesh_alt_ready_;
-            if (!stage_words(words, why, alt_vs) || words.size() != r.stages.size()) {
+            const bool alt_ps = (unbound & leonida::GraphicsPipeline::ps_alt) != 0 && graphics_.ps_alt_ready;
+            if (!stage_words(words, why, alt_vs, alt_ps) || words.size() != r.stages.size()) {
                 std::fprintf(stderr, "[rt] d3d12: a pipeline built at its first draw lost its SPIR-V: %s\n",
                              why.empty() ? "stage count" : why.c_str());
                 return VK_NULL_HANDLE;
@@ -15766,7 +15800,7 @@ public:
     static std::vector<std::uint32_t> main_or(std::vector<std::uint32_t> optimised, Fallback&& fallback) {
         return optimised.empty() ? fallback() : std::move(optimised);
     }
-    bool stage_words(std::vector<std::vector<std::uint32_t>>& words, std::string& why, bool alt = false) const {
+    bool stage_words(std::vector<std::vector<std::uint32_t>>& words, std::string& why, bool alt = false, bool alt_ps = false) const {
         const leonida::ShaderLibrary* library = device_.library();
         if (!library) {
             why = "no shader library";
@@ -15786,7 +15820,8 @@ public:
                                   : (mesh_vertex_ ? mesh_vertex_vs_words_
                                                   : main_or(DeviceState::mesh_main_words(source.entry->name, ".mesh_vs.spv"),
                                                             [&] { return library->spirv_mesh_vs(*source.entry); })))
-                           : library->spirv(*source.entry);
+                           : (alt_ps && source.slot == 2) ? DeviceState::ps_swap_words(source.entry->name)
+                                                          : library->spirv(*source.entry);
             if (words[i].empty()) {
                 why = source.entry->name + ".spv is missing, not SPIR-V or refused";
                 return false;

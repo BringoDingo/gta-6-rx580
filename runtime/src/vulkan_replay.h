@@ -976,6 +976,10 @@ struct GraphicsPipeline {
     // (slot bytes `mesh_alt_slot_bytes`) and an indexed draw of the --mesh-vertex vertex module over `mesh_index_buffer`.
     static constexpr std::uint32_t mesh_alt = 1u << 20;
     bool mesh_alt_ready = false;
+    // LEONIDA_PS_SWAP (A/B of one pixel shader on the same frames): a draw of a pipeline with `ps_alt_ready` takes the variant
+    // with the `ps_alt` bit, whose pixel stage is the module in the swap folder, in the odd turns (ps_alt_turn).
+    static constexpr std::uint32_t ps_alt = 1u << 21;
+    bool ps_alt_ready = false;
     std::uint32_t mesh_alt_slot_bytes = 0;
     std::function<VkPipeline()> mesh_alt_compute_pipeline;
     std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
@@ -1643,6 +1647,7 @@ struct PreparedDraw {
     // record per D3D12 record, and each runs as the mesh compute pass then its vertex draw (the loop in emit_commands).
     bool mesh_indirect = false;
     bool mesh_alt = false;  // LEONIDA_MESH_VERTEX_SWAP: this draw takes the alternate (indexed mesh-vertex) path
+    bool ps_alt = false;    // LEONIDA_PS_SWAP: this draw takes the variant pixel shader
     // LOCAL DIAGNOSTIC (geometry_census.h): dropped because an indexed indirect draw needs maintenance5.
     bool dropped_indexed = false;
     // An indexed indirect draw on such a device that runs because its clamp pass cuts every record to the index view
@@ -1657,6 +1662,7 @@ struct PreparedDraw {
         bounded_indexed = false;
         mesh_indirect = false;
         mesh_alt = false;
+        ps_alt = false;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
         compile = 0;
@@ -2990,6 +2996,25 @@ inline bool mesh_alt_turn() {
     return (turn & 1) != 0;
 }
 
+// LEONIDA_PS_SWAP_LISTS (default 8): command lists one turn lasts. The counter advances once per prepared list, so every
+// draw of a list takes the same version and a version's batch is whole lists. Odd turns take the variant pixel shader.
+inline std::atomic<unsigned long long>& ps_alt_lists() {
+    static std::atomic<unsigned long long> n{0};
+    return n;
+}
+inline bool ps_alt_turn() {
+    static const unsigned long long turn_lists = [] {
+        const char* v = std::getenv("LEONIDA_PS_SWAP_LISTS");
+        const long long x = v ? std::atoll(v) : 0;
+        return x > 0 ? static_cast<unsigned long long>(x) : 8ull;
+    }();
+    static std::atomic<long long> last{-1};
+    const long long turn = static_cast<long long>(ps_alt_lists().load(std::memory_order_relaxed) / turn_lists);
+    if (last.exchange(turn) != turn && turn < 6)
+        std::fprintf(stderr, "[rt] pixel-shader swap: turn %lld, the %s pixel shader\n", turn, (turn & 1) ? "variant" : "pack");
+    return (turn & 1) != 0;
+}
+
 namespace detail {
 
 // Resolves a draw's pipeline, attachments and buffers. Attachment views take the pipeline's formats, so a
@@ -3000,6 +3025,10 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
     if (draw.mesh && vk.graphics_pipeline) {
         const GraphicsPipeline* mesh_choice = vk.graphics_pipeline(draw.pipeline);
         p.mesh_alt = mesh_choice && mesh_choice->mesh_alt_ready && mesh_alt_turn();
+    }
+    if (vk.graphics_pipeline) {
+        const GraphicsPipeline* ps_choice = vk.graphics_pipeline(draw.pipeline);
+        p.ps_alt = ps_choice && ps_choice->ps_alt_ready && ps_alt_turn();
     }
     if (arguments) {
         const IndirectDrawArgs& arg = *arguments;
@@ -3175,6 +3204,7 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         unbound |= GraphicsPipeline::custom_samples;
     }
     if (p.mesh_alt) unbound |= GraphicsPipeline::mesh_alt;
+    if (p.ps_alt) unbound |= GraphicsPipeline::ps_alt;
     if (pipeline->requested) pipeline->requested(pipeline->request_context, unbound);
     if (unbound || !p.pipeline) {
         const bool indirect_rect_variant = arguments && (unbound & GraphicsPipeline::rectangle_stage);
@@ -3863,6 +3893,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     if (!list.closed()) return ReplayResult::list_open;
     if (list.queries_open()) return ReplayResult::invalid_query;  // a Vulkan query must end in its command buffer
     const auto commands = list.commands();
+    ps_alt_lists().fetch_add(1, std::memory_order_relaxed);
     out.list = &list;
     out.commands.assign(commands.size(), {});
     out.clamp_batches.clear();
@@ -6205,7 +6236,9 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const bool mesh_idx = graphics.mesh_indexed || mesh_alt_draw;
             const std::uint32_t slot_bytes = mesh_alt_draw ? graphics.mesh_alt_slot_bytes : graphics.mesh_slot_bytes;
             const gpu_profile::Kind pass_kind = mesh_alt_draw ? gpu_profile::Kind::mesh_index : gpu_profile::Kind::mesh_pass;
-            const gpu_profile::Kind draw_kind = mesh_alt_draw ? gpu_profile::Kind::mesh_idraw : gpu_profile::Kind::mesh_draw;
+            const gpu_profile::Kind draw_kind = mesh_alt_draw ? gpu_profile::Kind::mesh_idraw
+                                                : d.ps_alt     ? gpu_profile::Kind::mesh_draw_ps_alt
+                                                               : gpu_profile::Kind::mesh_draw;
             const VkAccessFlags scratch_read = VK_ACCESS_SHADER_READ_BIT | (mesh_idx ? VK_ACCESS_INDEX_READ_BIT : 0u);
             const VkPipelineStageFlags scratch_stage =
                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | (mesh_idx ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0u);
