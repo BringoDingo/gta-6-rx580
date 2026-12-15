@@ -7096,6 +7096,7 @@ struct DeviceState {
     std::vector<HeapCompareSegment> compare_segments;  // console_heap_mutex held
     std::uint64_t trace_heap_changed = 0;  // descriptor slots found changed since the last page-trace line
     std::vector<std::uint32_t> compare_found;
+    std::vector<std::pair<std::size_t, std::size_t>> compare_ranges;
     std::vector<std::uint8_t> compare_taken;
     bool gpu_rescan = false, gpu_rescan_after_resolve = false;
     std::chrono::steady_clock::time_point gpu_rescan_asked{};
@@ -7620,19 +7621,38 @@ struct DeviceState {
             const std::size_t heap_bytes = std::size_t(heap.bytes) / kDescriptorSize * kDescriptorSize;
             if (found.size() < heap_bytes / kDescriptorSize) found.resize(heap_bytes / kDescriptorSize);
             constexpr std::size_t kSegmentBytes = std::size_t(1) << 21;
+            // Whole records, each in one segment only: a copied range that begins or ends inside a record (the heap's
+            // start not a multiple of the record size from a page edge) takes that record in, since the compare reads
+            // the title's bytes itself. Rounded inward, the record across the edge was left out of both neighbours.
+            // The ranges are merged so no record is in two segments (their outputs would overlap).
+            auto& ranges = compare_ranges;
+            ranges.clear();
             heap.pages->for_each_copied([&](std::size_t offset, std::size_t bytes) {
-                std::size_t from = (offset + kDescriptorSize - 1) / kDescriptorSize * kDescriptorSize;
-                const std::size_t to = std::min<std::size_t>(offset + bytes, heap_bytes) / kDescriptorSize * kDescriptorSize;
+                const std::size_t from = offset / kDescriptorSize * kDescriptorSize;
+                const std::size_t to =
+                    std::min<std::size_t>((offset + bytes + kDescriptorSize - 1) / kDescriptorSize * kDescriptorSize, heap_bytes);
                 ++heap.loop_ranges;
                 heap.copy_piece_bytes += bytes;
-                for (; from < to; from += kSegmentBytes) {
+                if (from < to) ranges.push_back({from, to});
+            });
+            std::sort(ranges.begin(), ranges.end());
+            std::size_t merged = 0;
+            for (const auto& r : ranges) {
+                if (merged && r.first <= ranges[merged - 1].second)
+                    ranges[merged - 1].second = std::max(ranges[merged - 1].second, r.second);
+                else
+                    ranges[merged++] = r;
+            }
+            ranges.resize(merged);
+            for (const auto& range : ranges) {
+                for (std::size_t from = range.first; from < range.second; from += kSegmentBytes) {
                     HeapCompareSegment seg;
                     seg.begin = from;
-                    seg.end = std::min(from + kSegmentBytes, to);
+                    seg.end = std::min(from + kSegmentBytes, range.second);
                     seg.out = found.data() + from / kDescriptorSize;
                     segments.push_back(seg);
                 }
-            });
+            }
             HeapCompareContext ctx;
             ctx.title = reinterpret_cast<const std::uint8_t*>(heap.pages->title_begin());
             ctx.previous = heap.previous;
