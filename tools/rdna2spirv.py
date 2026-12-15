@@ -86,6 +86,10 @@ SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
 # per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
 SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
+# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_SITE=<block 0-15>, with SLOAD_RANGE_LOG): each scalar-load site of the module also sets one
+# of two bits in block <n> of a per-site table at arena offset 0x76000 (512 bytes a block, word 0 the module id, then 2 bits a
+# site: 1 = a lane's load fell below the limit, 2 = at or above), so a run shows which sites stay in one place.
+SLOAD_SITE = os.environ.get("LEONIDA_XLAT_SLOAD_SITE")
 
 
 def _ambient_config():
@@ -574,6 +578,7 @@ class Gen:
         self.outputs = {}
         self.partial_color_outputs: set[str] = set()
         self.inputs = {}
+        self.sload_sites = 0
         self.interpolated = set()   # inputs read through v_interp_p1/p2; the rest are flat (v_interp_mov only)
         self.per_vertex = set()     # PS: attribute numbers read by a *_f16 interp: PerVertexKHR, decoded per half
         self.f16_halves = set()     # PS, --f16-interp-fallback: the same attributes, read from decoded-half inputs
@@ -766,6 +771,19 @@ class Gen:
         p = self.tmp()
         self.emit(f"{p} = OpAccessChain %_ptr_Function_uint {arr} {self.cu(r)}")
         return p
+
+    def site_mark(self, bit):
+        """SLOAD_SITE: OR `bit` (1 below the limit, 2 at or above) into this load site's two bits of the module's block."""
+        blk = 0x76000 + int(SLOAD_SITE) * 512
+        site = self.sload_sites
+        word, shift = 1 + site // 16, (site % 16) * 2
+        a, sp, wp, o, p0 = (self.tmp() for _ in range(5))
+        self.emit(f"{a} = OpIAdd %ulong %heap_base {self.cl(blk)}")
+        self.emit(f"{sp} = OpConvertUToPtr %_ptr_PSB_arr {a}")
+        self.emit(f"{wp} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(word)}")
+        self.emit(f"{o} = OpAtomicOr %uint {wp} {self.cu(1)} {self.cu(0)} {self.cu(bit << shift)}")
+        self.emit(f"{p0} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(0)}")
+        self.emit(f"OpStore {p0} {self.cu(GUARD_MODULE_ID)} Aligned 4")
 
     def load_reg(self, kind, r):
         p = self.reg_ptr(kind, r)
@@ -13503,6 +13521,8 @@ class Gen:
             self.emit(f"{below} = OpIEqual %bool {hi32} {self.cl(0)}")
             self.emit(f"{bump} = OpSelect %uint {below} {self.cu(1)} {self.cu(0)}")
             self.emit(f"{o5} = OpAtomicIAdd %uint {p5} {self.cu(1)} {self.cu(0)} {bump}")
+            if SLOAD_SITE is not None:
+                self.site_mark(2)
             self.emit(f"OpBranch {lbl_far_end}")
             self.emit(f"{lbl_near} = OpLabel")
             na, np_, nip, nrp = (self.tmp() for _ in range(4))
@@ -13512,6 +13532,9 @@ class Gen:
             self.emit(f"{nrp} = OpAccessChain %_ptr_PSB_uint {np_} {self.cu(2)}")
             self.emit(f"OpStore {nip} {self.cu(GUARD_MODULE_ID)} Aligned 4")
             self.emit(f"OpStore {nrp} {self.cu(1)} Aligned 4")
+            if SLOAD_SITE is not None:
+                self.site_mark(1)
+                self.sload_sites += 1
             self.emit(f"OpBranch {lbl_far_end}")
             self.emit(f"{lbl_far_end} = OpLabel")
             self.uses_psb = True

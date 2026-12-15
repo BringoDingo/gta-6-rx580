@@ -41,6 +41,7 @@ inline void set_arena(std::uint8_t* mapped, std::uint64_t size) {
     if (!enabled() || !mapped || size < kTableOffset + kSlots * kSlotBytes) return;
     state() = {mapped, size};
     std::memset(mapped + kTableOffset, 0, kSlots * kSlotBytes);
+    std::memset(mapped + 0x76000, 0, 16 * 512);
 }
 
 // One line per used slot: the module's id (FNV-1a of its file stem) and how many loads read at or above the arena's size.
@@ -62,6 +63,21 @@ inline void dump() {
         std::fprintf(stderr, "\n");
     }
     std::fprintf(stderr, "[rt] sload range: %u modules that ran (outside loads or not) so far\n", used);
+    // LEONIDA_XLAT_SLOAD_SITE blocks (arena offset 0x76000, 512 bytes each): per scalar-load site, which sides it ever read.
+    for (std::uint32_t b = 0; b < 16; ++b) {
+        std::uint32_t words[128];
+        std::memcpy(words, s.mapped + 0x76000 + b * 512, 512);
+        if (!words[0]) continue;
+        std::uint32_t in_only = 0, out_only = 0, both = 0;
+        for (std::uint32_t site = 0; site < 127 * 16; ++site) {
+            const std::uint32_t v = (words[1 + site / 16] >> ((site % 16) * 2)) & 3;
+            in_only += v == 1;
+            out_only += v == 2;
+            both += v == 3;
+        }
+        std::fprintf(stderr, "[rt] sload sites: module %08x: %u sites only inside, %u only outside, %u both\n", words[0], in_only,
+                     out_only, both);
+    }
 }
 
 }  // namespace leonida::sload_range_log
