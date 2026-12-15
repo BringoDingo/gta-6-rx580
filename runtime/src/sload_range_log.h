@@ -75,8 +75,12 @@ inline void dump() {
             out_only += v == 2;
             both += v == 3;
         }
-        std::fprintf(stderr, "[rt] sload sites: module %08x: %u sites only inside, %u only outside, %u both\n", words[0], in_only,
-                     out_only, both);
+        // The 4-bit form (LEONIDA_XLAT_SLOAD_HEAPCOPY): 1 arena, 2 heap copy, 4 other, per site.
+        std::uint32_t cls[8] = {};
+        for (std::uint32_t site = 0; site < 127 * 8; ++site) ++cls[(words[1 + site / 8] >> ((site % 8) * 4)) & 7];
+        std::fprintf(stderr, "[rt] sload sites: module %08x: %u sites only inside, %u only outside, %u both (2-bit reading); 4-bit reading: "
+                     "arena only %u, heap copy only %u, other only %u, arena+heap copy %u, arena+other %u, heap copy+other %u, all three %u\n",
+                     words[0], in_only, out_only, both, cls[1], cls[2], cls[4], cls[3], cls[5], cls[6], cls[7]);
     }
 }
 

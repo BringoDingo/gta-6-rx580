@@ -82,6 +82,7 @@ XLAT_FN_CONTROL = os.environ.get("LEONIDA_XLAT_DESC_FN_CONTROL") or "None"
 # indexed by the console address >> 2) instead of a raw PhysicalStorageBuffer pointer, so the driver can keep them in scalar
 # registers. Offline measurement only: the index is the low 32 bits, the runtime binds nothing.
 SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
+SLOAD_BUF_FRAC = int(float(os.environ.get("LEONIDA_XLAT_SLOAD_BUF_FRAC") or "1") * 1000)   # LOCAL EXPERIMENT: of 1000, with SLOAD_BUF
 SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   # LOCAL EXPERIMENT
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
 # per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
@@ -90,6 +91,9 @@ SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
 # of two bits in block <n> of a per-site table at arena offset 0x76000 (512 bytes a block, word 0 the module id, then 2 bits a
 # site: 1 = a lane's load fell below the limit, 2 = at or above), so a run shows which sites stay in one place.
 SLOAD_SITE = os.environ.get("LEONIDA_XLAT_SLOAD_SITE")
+# LEONIDA_XLAT_SLOAD_HEAPCOPY=<lo>-<hi> (console addresses): with SLOAD_SITE, a site is marked with 4 bits instead of 2:
+# 1 inside the arena, 2 in that range (the console descriptor heap's copy), 4 elsewhere above the arena.
+SLOAD_HEAPCOPY = tuple(int(x, 0) for x in os.environ["LEONIDA_XLAT_SLOAD_HEAPCOPY"].split("-")) if os.environ.get("LEONIDA_XLAT_SLOAD_HEAPCOPY") else None
 
 
 def _ambient_config():
@@ -579,6 +583,7 @@ class Gen:
         self.partial_color_outputs: set[str] = set()
         self.inputs = {}
         self.sload_sites = 0
+        self.sload_site_no = 0
         self.interpolated = set()   # inputs read through v_interp_p1/p2; the rest are flat (v_interp_mov only)
         self.per_vertex = set()     # PS: attribute numbers read by a *_f16 interp: PerVertexKHR, decoded per half
         self.f16_halves = set()     # PS, --f16-interp-fallback: the same attributes, read from decoded-half inputs
@@ -776,12 +781,24 @@ class Gen:
         """SLOAD_SITE: OR `bit` (1 below the limit, 2 at or above) into this load site's two bits of the module's block."""
         blk = 0x76000 + int(SLOAD_SITE) * 512
         site = self.sload_sites
-        word, shift = 1 + site // 16, (site % 16) * 2
+        per, width = (8, 4) if SLOAD_HEAPCOPY else (16, 2)
+        word, shift = 1 + site // per, (site % per) * width
+        if SLOAD_HEAPCOPY and bit == 2:
+            # far site: 2 inside the heap copy, 4 elsewhere above the arena
+            ge, lt, inr, bsel = self.tmp(), self.tmp(), self.tmp(), self.tmp()
+            full = self.site_full
+            self.emit(f"{ge} = OpUGreaterThanEqual %bool {full} {self.cl(SLOAD_HEAPCOPY[0])}")
+            self.emit(f"{lt} = OpULessThan %bool {full} {self.cl(SLOAD_HEAPCOPY[1])}")
+            self.emit(f"{inr} = OpLogicalAnd %bool {ge} {lt}")
+            self.emit(f"{bsel} = OpSelect %uint {inr} {self.cu(2 << shift)} {self.cu(4 << shift)}")
+            bitval = bsel
+        else:
+            bitval = self.cu(bit << shift)
         a, sp, wp, o, p0 = (self.tmp() for _ in range(5))
         self.emit(f"{a} = OpIAdd %ulong %heap_base {self.cl(blk)}")
         self.emit(f"{sp} = OpConvertUToPtr %_ptr_PSB_arr {a}")
         self.emit(f"{wp} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(word)}")
-        self.emit(f"{o} = OpAtomicOr %uint {wp} {self.cu(1)} {self.cu(0)} {self.cu(bit << shift)}")
+        self.emit(f"{o} = OpAtomicOr %uint {wp} {self.cu(1)} {self.cu(0)} {bitval}")
         self.emit(f"{p0} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(0)}")
         self.emit(f"OpStore {p0} {self.cu(GUARD_MODULE_ID)} Aligned 4")
 
@@ -13522,6 +13539,7 @@ class Gen:
             self.emit(f"{bump} = OpSelect %uint {below} {self.cu(1)} {self.cu(0)}")
             self.emit(f"{o5} = OpAtomicIAdd %uint {p5} {self.cu(1)} {self.cu(0)} {bump}")
             if SLOAD_SITE is not None:
+                self.site_full = full
                 self.site_mark(2)
             self.emit(f"OpBranch {lbl_far_end}")
             self.emit(f"{lbl_near} = OpLabel")
@@ -13541,7 +13559,9 @@ class Gen:
             self.uses_heap = True
             self.cu(1), self.cu(2)
         ptr = self.tmp()
-        if SLOAD_BUF:
+        self.sload_site_no += 1
+        use_buf = SLOAD_BUF and ((self.sload_site_no * 2654435761) % 1000 < SLOAD_BUF_FRAC)   # LOCAL EXPERIMENT: a share of the sites on the buffer
+        if use_buf:
             w2, ro_base = self.tmp(), self.tmp()
             self.emit(f"{w2} = OpShiftRightLogical %ulong {full} {self.cl(2)}")
             self.emit(f"{ro_base} = OpUConvert %uint {w2}")
@@ -13610,7 +13630,7 @@ class Gen:
                 else:
                     self.emit(f"{idx} = OpSelect %uint {oks[i]} {self.cu(i)} {self.cu(0)}")
                 p = ro_ptr(idx)
-                self.emit(f"{got} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
+                self.emit(f"{got} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
                 if i == 0:
                     val = got
                 else:
@@ -13628,12 +13648,12 @@ class Gen:
                 v = guarded[i]
             elif lim is None:
                 p = ro_ptr(self.cu(i))
-                self.emit(f"{v} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
+                self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
             else:                   # a bound known at translate time (lim_val, constant offset): fold each dword
                 end_val = imm + 4 * i + 4
                 if lim_val >= end_val:
                     p = ro_ptr(self.cu(i))
-                    self.emit(f"{v} = OpLoad %uint {p}" + ("" if SLOAD_BUF else " Aligned 4"))
+                    self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
                 else:
                     v = self.cu(0)
             if SLOAD_BCAST_RESULT and not self.emulate and not self.wave32_half and not (single_special or slist_dst):
