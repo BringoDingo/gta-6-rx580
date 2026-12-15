@@ -18,9 +18,15 @@ game on a hard drive.
 | **Baseline from 2026-12-09: pack E**, pack D's options with `fnv1a_fmix32` | current, `--no-unwrap-pc-guards` on the library | `fnv1a_fmix32` | `plain` | drawn, same speed as D (bis63); more black captures (7 to 10% against 0.4%), not yet explained | normal | - |
 | `spirv_nounwrap_fmix` (pack A), every stage fresh | current, `--no-unwrap-pc-guards` on the library | `fnv1a_fmix32` | `plain` | black in bis27 and bis28, pipelines not all ready; bis33 (synchronous) drew striped 3D scenes but ended before the prompt: not judged | normal | not comparable |
 
-The default pack path `<work>\shaders\spirv` has been a directory link to `spirv_nounwrap_C` since 2026-12-02; the
-2026-11-29 folder that had that name is kept as `spirv_default_1129`. Translating into `<work>\shaders\spirv`
-(make_game.py's output folder) would now write into pack C: remove the link first.
+The default pack path `<work>\shaders\spirv` was a directory link to `spirv_nounwrap_C` from 2026-12-02; as of
+2026-12-15 it is a link to `spirv_w32split_D` (pack D). The 2026-11-29 folder that had that name is kept as
+`spirv_default_1129`. Translating into `<work>\shaders\spirv` (make_game.py's output folder) would write into
+whichever pack the link names now: remove the link first.
+
+Runs `bench16` to `bench32` (the `pack` column of BENCH.csv, `E_adopt4`) did not use the default link: they loaded
+`spirv_w32split_fmix_E_adopt4`, a variant of pack E, by an explicit path, and each run's digest records the folder it
+loaded. A run that names no pack loads whatever the link names, so check the digest's shader line before trusting an
+A/B that did not set the pack.
 
 ## Reproducing the old translator
 
