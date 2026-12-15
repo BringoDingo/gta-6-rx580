@@ -65,6 +65,6 @@ SETUP
 - Runtime: this repository, runtime/ (Vulkan).
 - PC: RX 580 8 GB (Polaris: no mesh shaders, no maintenance5, no Resizable BAR), Ryzen 5 3600, 32 GB RAM. Test runs
   stay under 45 minutes, with the guard running and WHEA checked afterwards.
-- Docs: RUN_LOG.md (every run), FINDINGS_2026-12-05.md (last full write-up), EXPERIMENTS.md (method), BASELINES.md
+- Docs: RUN_LOG.md (every run), FINDINGS_2026-12-15.md (shader cost) and FINDINGS_2026-12-05.md (last full write-up), EXPERIMENTS.md (method), BASELINES.md
   (known packs), ARCHITECTURE.md (what the fork adds and its switches), DIFF_EXEC.md. Helper scripts: tools/rx580/.
   Per-exe addresses are not published; measure them from your own dump.
