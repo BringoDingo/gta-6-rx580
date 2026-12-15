@@ -143,9 +143,20 @@ struct Scope {
     ~Scope() {
         const std::int64_t end = now_ns();
         add(phase, std::uint64_t(end - start));
+        if (log_ms() > 0 && double(end - start) * 1e-6 >= log_ms())  // LOCAL DIAGNOSTIC: one line per long phase, on the gap lines' clock
+            std::fprintf(stderr, "[rt] phase: t=%.1f ms %s %.2f ms thread %lu\n", process_age() * 1000.0, name(phase),
+                         double(end - start) * 1e-6, static_cast<unsigned long>(GetCurrentThreadId()));
         leave(int(phase));
         if (outer >= 0) enter(outer, end);
         innermost() = outer;
+    }
+    // LEONIDA_PHASE_LOG=<ms>: log every phase scope that ran at least this long (it ends at the logged t).
+    static double log_ms() {
+        static const double v = [] {
+            const char* t = std::getenv("LEONIDA_PHASE_LOG");
+            return t && *t ? std::strtod(t, nullptr) : 0.0;
+        }();
+        return v;
     }
     static int& innermost() {
         thread_local int phase_of_this_thread = -1;
