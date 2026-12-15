@@ -92,6 +92,9 @@ SLOAD_BCAST_RESULT = os.environ.get("LEONIDA_XLAT_SLOAD_BCAST_RESULT") == "1"   
 # LEONIDA_XLAT_NO_EXEC=1 writes every VGPR unmasked (no per-write OpSelect on EXEC, no active runs).
 NO_BOUNDS = os.environ.get("LEONIDA_XLAT_NO_BOUNDS") == "1"
 NO_EXEC = os.environ.get("LEONIDA_XLAT_NO_EXEC") == "1"
+# LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_BCAST_IN=1): the eight descriptor words go through OpGroupNonUniformBroadcastFirst before the probe
+# call, so the compiler can see the whole probe (hash, loop, compares) is uniform and can keep it in scalar registers.
+DESC_BCAST_IN = os.environ.get("LEONIDA_XLAT_DESC_BCAST_IN") == "1"
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
 # per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
 SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
@@ -13752,6 +13755,17 @@ class Gen:
             self.desc_fn = ([f"%desc_lookup_fn = OpFunction {ret} {XLAT_FN_CONTROL} %fn_desc_lookup"] +
                             [f"{p} = OpFunctionParameter %uint" for p in params] + ["%dl_entry = OpLabel"] +
                             lines + [f"         OpReturnValue {result}", "OpFunctionEnd"])
+        if DESC_BCAST_IN and not self.emulate and not self.wave32_half and not (MESH_VERTEX and self.stage == "ms"):
+            bw = []
+            for w in words:
+                if w.startswith("%uint_"):
+                    bw.append(w)
+                    continue
+                b = self.tmp()
+                self.emit(f"{b} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {w}")
+                bw.append(b)
+            self.uses_bcast_first = True
+            words = bw
         r = self.tmp()
         self.emit(f"{r} = OpFunctionCall {'%desc_hit' if tagged else '%uint'} %desc_lookup_fn " + " ".join(words))
         if tagged:
