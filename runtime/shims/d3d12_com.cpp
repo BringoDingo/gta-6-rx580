@@ -14,6 +14,7 @@
 #include "../src/fsdraw_probe.h"  // LOCAL DIAGNOSTIC
 #include "../src/local_diagnostics.h"
 #include "../src/submit_phases.h"  // blocking fence waits on the phase line
+#include "../src/wait_registry.h"  // LEONIDA_SAMPLE_GAP
 
 #include <algorithm>
 #include <array>
@@ -2432,6 +2433,7 @@ public:
             leonida::submit_phases::add_fence_wait(std::uint64_t(leonida::submit_phases::now_ns() - start));
             return reached ? S_OK : E_FAIL;
         }
+        leonida::wait_registry::note(event, 'F', this, value);
         context_.enqueue_fence_wait(fence_.semaphore(), value, event);
         return S_OK;
     }

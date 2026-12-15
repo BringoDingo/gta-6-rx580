@@ -1,6 +1,7 @@
 #include "dxgi_com.h"
 #include "d3d12_stubs.h"
 #include "read_stats.h"  // LEONIDA_READ_STATS
+#include "../src/wait_registry.h"  // LEONIDA_SAMPLE_GAP
 
 #include <winternl.h>  // NTSTATUS, which d3dkmthk.h needs and WIN32_LEAN_AND_MEAN leaves out
 #include <d3dkmthk.h>
@@ -605,6 +606,7 @@ public:
         // wait on it and CloseHandle it, while ReleaseSemaphore fails with ERROR_ACCESS_DENIED.
         if (!DuplicateHandle(GetCurrentProcess(), waitable_, GetCurrentProcess(), &dup, SYNCHRONIZE, FALSE, 0))
             return nullptr;
+        leonida::wait_registry::note(dup, 'L', this, 0);
         return dup;
     }
     // A matrix transform belongs to composition swapchains only (CreateSwapChainForComposition, E_NOTIMPL here).

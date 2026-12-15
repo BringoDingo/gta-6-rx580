@@ -13477,8 +13477,10 @@ class Gen:
             self.emit(f"{far} = OpUGreaterThanEqual %bool {full} {self.cl(SLOAD_RANGE_LOG)}")
             self.emit(f"OpSelectionMerge {lbl_far_end} None")
             self.emit(f"OpBranchConditional {far} {lbl_far} {lbl_near}")
-            slot_off = 0x72000 + (GUARD_MODULE_ID & 1023) * 16
-            # Slot words: [0] loads at or above the limit (atomic), [1] the module's id, [2] 1 once a load fell below it.
+            slot_off = 0x72000 + (GUARD_MODULE_ID & 511) * 32
+            # Slot words (32 bytes): [0] loads at or above the limit (atomic), [1] the module's id, [2] 1 once a load fell below it,
+            # [3] the largest NOT(address >> 12) of those loads (so the lowest address), [4] the largest address >> 12 (32 bits),
+            # [5] how many of them were below 4 GiB.
             self.emit(f"{lbl_far} = OpLabel")
             sa, sp, cp, ip = (self.tmp() for _ in range(4))
             self.emit(f"{sa} = OpIAdd %ulong %heap_base {self.cl(slot_off)}")
@@ -13488,6 +13490,19 @@ class Gen:
             old = self.tmp()
             self.emit(f"{old} = OpAtomicIAdd %uint {cp} {self.cu(1)} {self.cu(0)} {self.cu(1)}")
             self.emit(f"OpStore {ip} {self.cu(GUARD_MODULE_ID)} Aligned 4")
+            k64, key, nkey, p3, p4, p5, o3, o4, hi32, below, bump, o5 = (self.tmp() for _ in range(12))
+            self.emit(f"{k64} = OpShiftRightLogical %ulong {full} {self.cl(12)}")
+            self.emit(f"{key} = OpUConvert %uint {k64}")
+            self.emit(f"{nkey} = OpNot %uint {key}")
+            self.emit(f"{p3} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(3)}")
+            self.emit(f"{p4} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(4)}")
+            self.emit(f"{p5} = OpAccessChain %_ptr_PSB_uint {sp} {self.cu(5)}")
+            self.emit(f"{o3} = OpAtomicUMax %uint {p3} {self.cu(1)} {self.cu(0)} {nkey}")
+            self.emit(f"{o4} = OpAtomicUMax %uint {p4} {self.cu(1)} {self.cu(0)} {key}")
+            self.emit(f"{hi32} = OpShiftRightLogical %ulong {full} %c64_32")
+            self.emit(f"{below} = OpIEqual %bool {hi32} {self.cl(0)}")
+            self.emit(f"{bump} = OpSelect %uint {below} {self.cu(1)} {self.cu(0)}")
+            self.emit(f"{o5} = OpAtomicIAdd %uint {p5} {self.cu(1)} {self.cu(0)} {bump}")
             self.emit(f"OpBranch {lbl_far_end}")
             self.emit(f"{lbl_near} = OpLabel")
             na, np_, nip, nrp = (self.tmp() for _ in range(4))

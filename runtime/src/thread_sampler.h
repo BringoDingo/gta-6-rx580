@@ -23,6 +23,7 @@
 
 #include "fence_mirror_registry.h"
 #include "gpu_profile.h"
+#include "wait_registry.h"
 #include "submit_phases.h"
 
 namespace leonida::thread_sampler {
@@ -223,6 +224,9 @@ inline DWORD WINAPI run(LPVOID parameter) {
     std::map<DWORD, ShimCounts> shim_counts;
     std::map<std::pair<DWORD, Chain>, std::uint64_t> idle_chains;  // LEONIDA_SAMPLE_GAP
     std::map<DWORD, std::uint64_t> idle_by_thread, all_by_thread;
+    std::map<std::pair<DWORD, Chain>, std::uint64_t> idle_running;  // samples of threads that used CPU while the GPU was empty
+    std::map<std::pair<DWORD, std::string>, std::uint64_t> idle_waits;  // thread, wait target
+    std::uint64_t idle_running_total = 0;
     std::uint64_t idle_samples = 0, gap_ticks = 0, gap_idle_ticks = 0;
     constexpr int kDetailFrames = 16;
     using DetailChain = std::array<std::uint64_t, kDetailFrames>;
@@ -315,6 +319,17 @@ inline DWORD WINAPI run(LPVOID parameter) {
                         ++all_by_thread[it->first];
                         if (gpu_idle == 1) {
                             ++idle_chains[{it->first, chain}];
+                            if (moved) {
+                                ++idle_running[{it->first, chain}];
+                                ++idle_running_total;
+                            }
+                            wait_registry::Entry e;
+                            if (wait_registry::lookup(reinterpret_cast<HANDLE>(context.R10), e)) {
+                                char label[96];
+                                std::snprintf(label, sizeof(label), "%c %p value %llu (armed %llu times)", e.kind, e.object,
+                                              (unsigned long long)e.value, (unsigned long long)e.armed);
+                                ++idle_waits[{it->first, label}];
+                            }
                             ++idle_by_thread[it->first];
                             ++idle_samples;
                         }
@@ -368,6 +383,24 @@ inline DWORD WINAPI run(LPVOID parameter) {
                              100.0 * double(itop[i].first) / double(all_by_thread[id]), id, (unsigned long long)all_by_thread[id],
                              (unsigned long long)idle_by_thread[id], frames.c_str());
             }
+            std::fprintf(stderr, "[rt] sampler gap: %llu of those samples were of threads that used CPU since the last look\n", (unsigned long long)idle_running_total);
+            std::vector<std::pair<std::uint64_t, const std::pair<DWORD, Chain>*>> rtop;
+            for (const auto& c : idle_running) rtop.emplace_back(c.second, &c.first);
+            std::sort(rtop.begin(), rtop.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (std::size_t i = 0; i < rtop.size() && i < 12; ++i) {
+                std::string frames;
+                for (int f = 0; f < kFrames && rtop[i].second->second[f]; ++f)
+                    frames += (f ? " < " : "") + name_of(s, rtop[i].second->second[f]);
+                std::fprintf(stderr, "[rt] sampler gap: running %llu samples thread %lu: %s\n", (unsigned long long)rtop[i].first, rtop[i].second->first, frames.c_str());
+            }
+            std::vector<std::pair<std::uint64_t, const std::pair<DWORD, std::string>*>> wtop;
+            for (const auto& c : idle_waits) wtop.emplace_back(c.second, &c.first);
+            std::sort(wtop.begin(), wtop.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (std::size_t i = 0; i < wtop.size() && i < 12; ++i)
+                std::fprintf(stderr, "[rt] sampler gap: waiting %llu samples thread %lu on %s\n", (unsigned long long)wtop[i].first, wtop[i].second->first, wtop[i].second->second.c_str());
+            idle_running.clear();
+            idle_waits.clear();
+            idle_running_total = 0;
             idle_chains.clear();
             idle_by_thread.clear();
             all_by_thread.clear();
