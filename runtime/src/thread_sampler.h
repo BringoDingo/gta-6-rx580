@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "fence_mirror_registry.h"
+#include "gpu_profile.h"
 #include "submit_phases.h"
 
 namespace leonida::thread_sampler {
@@ -74,6 +75,7 @@ struct Sampler {
     DWORD period_ms = 10;
     DWORD report_ms = 10000;
     bool waits = false;  // LEONIDA_SAMPLE_WAITS=1: every thread, busy or waiting (where the wall time goes)
+    bool gap = false;    // LEONIDA_SAMPLE_GAP=1: the samples taken while every GPU queue is empty, apart
     bool shims = false;  // LEONIDA_SAMPLE_SHIMS=1: per title thread, the share of its samples inside our runtime
     std::uint64_t self_base = 0, self_size = 0;  // this executable (the runtime)
     // LEONIDA_SAMPLE_DETAIL=<id>[,<id>...]: for these threads, the 10 most frequent chains, 16 frames deep, each as a
@@ -219,6 +221,9 @@ inline DWORD WINAPI run(LPVOID parameter) {
     std::map<DWORD, Thread> threads;
     std::map<std::pair<DWORD, Chain>, std::uint64_t> chains;
     std::map<DWORD, ShimCounts> shim_counts;
+    std::map<std::pair<DWORD, Chain>, std::uint64_t> idle_chains;  // LEONIDA_SAMPLE_GAP
+    std::map<DWORD, std::uint64_t> idle_by_thread, all_by_thread;
+    std::uint64_t idle_samples = 0, gap_ticks = 0, gap_idle_ticks = 0;
     constexpr int kDetailFrames = 16;
     using DetailChain = std::array<std::uint64_t, kDetailFrames>;
     std::map<std::pair<DWORD, DetailChain>, std::uint64_t> detail_chains;
@@ -252,6 +257,11 @@ inline DWORD WINAPI run(LPVOID parameter) {
                 }
                 CloseHandle(snap);
             }
+        }
+        const int gpu_idle = s.gap ? gpu_profile::gpu_idle_now() : -1;
+        if (gpu_idle >= 0) {
+            ++gap_ticks;
+            gap_idle_ticks += gpu_idle;
         }
         for (auto it = threads.begin(); it != threads.end();) {
             Thread& t = it->second;
@@ -301,6 +311,14 @@ inline DWORD WINAPI run(LPVOID parameter) {
                         unwind(context, chain);
                     }
                     ++chains[{it->first, chain}];
+                    if (gpu_idle >= 0) {
+                        ++all_by_thread[it->first];
+                        if (gpu_idle == 1) {
+                            ++idle_chains[{it->first, chain}];
+                            ++idle_by_thread[it->first];
+                            ++idle_samples;
+                        }
+                    }
                     ++t.samples;
                     ++total;
                 }
@@ -334,6 +352,27 @@ inline DWORD WINAPI run(LPVOID parameter) {
                          entry.second->first, frames.c_str());
         };
         for (std::size_t i = 0; i < top.size() && i < 16; ++i) print(top[i], total, " ");
+        if (s.gap) {
+            std::fprintf(stderr, "[rt] sampler gap: all GPU queues empty in %llu of %llu looks (%.0f%%); %llu samples of threads taken then\n",
+                         (unsigned long long)gap_idle_ticks, (unsigned long long)gap_ticks,
+                         gap_ticks ? 100.0 * double(gap_idle_ticks) / double(gap_ticks) : 0.0, (unsigned long long)idle_samples);
+            std::vector<std::pair<std::uint64_t, const std::pair<DWORD, Chain>*>> itop;
+            for (const auto& c : idle_chains) itop.emplace_back(c.second, &c.first);
+            std::sort(itop.begin(), itop.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (std::size_t i = 0; i < itop.size() && i < 24; ++i) {
+                std::string frames;
+                for (int f = 0; f < kFrames && itop[i].second->second[f]; ++f)
+                    frames += (f ? " < " : "") + name_of(s, itop[i].second->second[f]);
+                const DWORD id = itop[i].second->first;
+                std::fprintf(stderr, "[rt] sampler gap: %5.1f%% of thread %lu's %llu samples (%llu with GPU empty): %s\n",
+                             100.0 * double(itop[i].first) / double(all_by_thread[id]), id, (unsigned long long)all_by_thread[id],
+                             (unsigned long long)idle_by_thread[id], frames.c_str());
+            }
+            idle_chains.clear();
+            idle_by_thread.clear();
+            all_by_thread.clear();
+            idle_samples = gap_ticks = gap_idle_ticks = 0;
+        }
         // Apart: the submitting thread's chains, and the two busiest threads', each as a share of that thread's samples.
         std::vector<DWORD> apart;
         if (const DWORD submitter = submit_phases::totals().thread.load(std::memory_order_relaxed)) apart.push_back(submitter);
@@ -569,6 +608,8 @@ inline void start(std::uint8_t* title, std::uint64_t title_size) {
     }
     char shims[4] = {};
     s.shims = GetEnvironmentVariableA("LEONIDA_SAMPLE_SHIMS", shims, sizeof(shims)) == 1 && shims[0] == '1';
+    char gap[4] = {};
+    s.gap = GetEnvironmentVariableA("LEONIDA_SAMPLE_GAP", gap, sizeof(gap)) == 1 && gap[0] == '1';
     if (const auto self = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr))) {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(self);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(self + dos->e_lfanew);

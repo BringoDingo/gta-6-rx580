@@ -2720,6 +2720,8 @@ public:
         type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
         ok_ = ok_ && vk.vkCreateSemaphore(context.device(), &info, nullptr, &progress_) == VK_SUCCESS;
+        if (kind != QueueKind::copy && ok_ && gpu_profile::enabled() && vk.vkGetSemaphoreCounterValue)
+            gpu_profile::add_probe({context.device(), vk.vkGetSemaphoreCounterValue, progress_, &submitted_});
         try {
             context_.holds().attach(this);
         } catch (...) {
@@ -2733,6 +2735,7 @@ public:
     ~VulkanQueue() {
         auto& vk = context_.vk;
         stop_async();  // LEONIDA_SUBMIT_ASYNC: what is queued runs first
+        gpu_profile::remove_probe(progress_);
         std::fprintf(stderr, "[rt] d3d12: queue %p (progress %p) destroyed at t=%.3f s\n", static_cast<void*>(queue_),
                      static_cast<void*>(progress_), double(diagnostic_ms()) / 1000.0);
         context_.holds().detach(this);  // no thread releases into this queue from here on
@@ -3777,12 +3780,14 @@ private:
         // here, so the runtime's own work ahead of the lists (bindless upload, zero fills, storage image
         // initialisation, the prelude pass) is charged to the "start" run instead of looking like idle time.
         gpu_profile::Pool* profile = nullptr;
-        if (execute_call && kind_ != QueueKind::copy && gpu_profile::enabled()) {
+        if (execute_call && (kind_ != QueueKind::copy || (gpu_profile::copy_enabled() && gpu_profile::enabled())) &&
+            gpu_profile::enabled()) {
             auto& profiler = gpu_profile::Profiler::get();
             profiler.set_functions({context_.device(), context_.vk.vkCreateQueryPool, context_.vk.vkDestroyQueryPool,
                                     context_.vk.vkCmdResetQueryPool, context_.vk.vkCmdWriteTimestamp,
                                     context_.vk.vkGetQueryPoolResults, context_.timestamp_period()});
             profile = profiler.acquire(kind_ == QueueKind::compute ? 1 : 0);
+            if (profile && kind_ == QueueKind::copy) profile->copy = true;
             if (profile) profiler.begin(profile, command_buffer, profile_taken);
         }
         if (!tracker_lock.owns_lock()) tracker_lock.lock();
@@ -4688,7 +4693,7 @@ private:
             }
             // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split: whether a value this submission waits for (other
             // than this queue's own progress) is still unreached as it goes in, and when it went in.
-            const bool profiled_queue = kind_ != QueueKind::copy && gpu_profile::enabled();
+            const bool profiled_queue = (kind_ != QueueKind::copy || gpu_profile::copy_enabled()) && gpu_profile::enabled();
             bool waits_unreached = false;
             if (profiled_queue && context_.vk.vkGetSemaphoreCounterValue)
                 for (std::size_t i = 0; i < semaphores.size() && !waits_unreached; ++i) {

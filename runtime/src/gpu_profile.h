@@ -90,6 +90,46 @@ struct Submit {
 };
 
 // The tag the next foreign() submission on this thread gets (LEONIDA_GPU_PROFILE_GAPS lines count them per gap).
+// LEONIDA_SAMPLE_GAP (thread_sampler.h): whether every non-copy queue has finished all it was submitted, read from any
+// thread. A queue registers its progress timeline and a pointer to its submitted counter (read racily: a diagnostic).
+struct QueueProbe {
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkGetSemaphoreCounterValue get = nullptr;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    const volatile std::uint64_t* submitted = nullptr;
+};
+inline std::mutex& probe_mutex() {
+    static std::mutex m;
+    return m;
+}
+inline std::vector<QueueProbe>& probes() {
+    static std::vector<QueueProbe> v;
+    return v;
+}
+inline void add_probe(const QueueProbe& p) {
+    std::lock_guard lock(probe_mutex());
+    probes().push_back(p);
+}
+inline void remove_probe(VkSemaphore semaphore) {
+    std::lock_guard lock(probe_mutex());
+    auto& v = probes();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const QueueProbe& p) { return p.semaphore == semaphore; }), v.end());
+}
+// 1: every registered queue is idle; 0: one has work not yet finished; -1: none registered.
+inline int gpu_idle_now() {
+    std::lock_guard lock(probe_mutex());
+    if (probes().empty()) return -1;
+    for (const QueueProbe& p : probes()) {
+        std::uint64_t done = 0;
+        if (p.get(p.device, p.semaphore, &done) != VK_SUCCESS) return -1;
+        if (done < *p.submitted) return 0;
+    }
+    return 1;
+}
+inline bool copy_enabled() {
+    static const bool on = [] { const char* v = std::getenv("LEONIDA_GPU_PROFILE_COPY"); return v && *v == '1'; }();
+    return on;
+}
 inline char& foreign_tag() {
     static thread_local char tag = 'F';
     return tag;
@@ -228,6 +268,7 @@ struct Pool {
     VkQueryPool pool = VK_NULL_HANDLE;
     bool in_flight = false;
     int queue = 0;  // 0 direct, 1 compute
+    bool copy = false;  // a copy-queue submission timed on the direct VkQueue (LEONIDA_GPU_PROFILE_COPY)
     std::uint32_t used = 0;
     std::vector<Label> labels;           // labels[i]: the run that starts at timestamp i
     std::vector<std::uint32_t> commands;  // commands[i]: replayed commands charged to run i
@@ -320,6 +361,7 @@ public:
         }
         found->in_flight = true;
         found->queue = queue;
+        found->copy = false;
         found->used = 0;
         found->labels.clear();
         found->commands.clear();
@@ -394,6 +436,10 @@ private:
             if (!data[2 * (p.used - 1) + 1]) continue;  // the last timestamp is not in yet
             const std::uint64_t first = data[0] & mask, last = data[2 * (p.used - 1)] & mask;
             busy_ns_[p.queue] += double((last - first) & mask) * fn_.period_ns;
+            if (p.copy) {
+                copy_ns_ += double((last - first) & mask) * fn_.period_ns;
+                ++copy_subs_;
+            }
             ++submissions_[p.queue];
             if (Submit* s = entry_locked(p)) {
                 if (data[1] && (calibration_ || calibrate_locked())) {
@@ -595,6 +641,9 @@ private:
                          t.runs ? t.ns / 1e6 / double(t.runs) : 0.0, std::get<2>(k) ? std::get<2>(k) : "-",
                          std::get<3>(k) ? " + " : "", std::get<3>(k) ? std::get<3>(k) : "");
         }
+        if (copy_subs_) std::fprintf(stderr, "[rt] gpu profile copy: %llu copy-queue submissions busy %.1f ms (%.1f ms each), included in direct busy\n", (unsigned long long)copy_subs_, copy_ns_ / 1e6, copy_ns_ / 1e6 / double(copy_subs_));
+        copy_ns_ = 0;
+        copy_subs_ = 0;
         std::fflush(stderr);
         totals_.clear();
         busy_ns_[0] = busy_ns_[1] = 0;
@@ -607,6 +656,8 @@ private:
     std::vector<std::unique_ptr<Pool>> pools_;
     std::map<Key, Totals> totals_;
     double busy_ns_[2]{};
+    double copy_ns_ = 0;
+    std::uint64_t copy_subs_ = 0;
     std::uint64_t submissions_[2]{};
     std::uint64_t dropped_ = 0;
     std::chrono::steady_clock::time_point last_report_{};
