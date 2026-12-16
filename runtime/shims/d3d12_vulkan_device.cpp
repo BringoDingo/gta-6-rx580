@@ -14953,6 +14953,17 @@ public:
                         GetFileAttributesA((DeviceState::ps_swap_dir() + "/" + source.entry->name + ".spv").c_str()) !=
                             INVALID_FILE_ATTRIBUTES)
                         graphics_.ps_alt_ready = true;
+            if (!DeviceState::ps_swap_dir().empty()) {
+                static std::atomic<unsigned> seen{0}, ready{0};
+                const unsigned n = ++seen, r = graphics_.ps_alt_ready ? ++ready : ready.load();
+                if (n == 1 || (n & (n - 1)) == 0) {
+                    const char* name = "-";
+                    for (const auto& source : sources_)
+                        if (source.kind == StageSource::library && source.slot == 2 && source.entry) name = source.entry->name.c_str();
+                    std::fprintf(stderr, "[rt] d3d12: pixel-shader swap: %u mesh pipelines seen, %u with a variant (lazy %d, latest pixel stage %s)\n",
+                                 n, r, int(lazy_), name);
+                }
+            }
             graphics_.mesh_max_vertices = mesh_entry_->max_vertices;
             graphics_.mesh_vertex_stride = mesh_entry_->mesh_vertex_stride;
             graphics_.mesh_primitive_offset = mesh_entry_->mesh_primitive_offset;
