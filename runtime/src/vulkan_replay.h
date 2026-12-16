@@ -3002,7 +3002,21 @@ inline std::atomic<unsigned long long>& ps_alt_lists() {
     static std::atomic<unsigned long long> n{0};
     return n;
 }
+// LEONIDA_PS_SWAP_S=<seconds>: turns last that long instead (whole frames take one version, for picture captures; the log
+// line carries "the main|other pack" so bench.ps1's BENCH_TURN_CAPTURE can pair the captures).
 inline bool ps_alt_turn() {
+    static const double turn_s = [] {
+        const char* v = std::getenv("LEONIDA_PS_SWAP_S");
+        return v ? std::atof(v) : 0.0;
+    }();
+    if (turn_s > 0) {
+        static const auto start = std::chrono::steady_clock::now();
+        static std::atomic<long long> last_turn{-1};
+        const long long turn = static_cast<long long>(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / turn_s);
+        if (last_turn.exchange(turn) != turn)
+            std::fprintf(stderr, "[rt] pixel-shader swap: turn %lld, the %s pack\n", turn, (turn & 1) ? "other" : "main");
+        return (turn & 1) != 0;
+    }
     static const unsigned long long turn_lists = [] {
         const char* v = std::getenv("LEONIDA_PS_SWAP_LISTS");
         const long long x = v ? std::atoll(v) : 0;
