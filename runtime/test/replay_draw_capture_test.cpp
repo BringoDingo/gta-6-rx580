@@ -67,6 +67,12 @@ VKAPI_ATTR void VKAPI_CALL cmd_buffer_to_image(VkCommandBuffer, VkBuffer, VkImag
     for (std::uint32_t i = 0; i < count; ++i) copies.push_back({false, regions[i].imageSubresource.aspectMask, regions[i].bufferOffset});
 }
 
+std::vector<std::pair<VkDeviceSize, std::uint32_t>> fills;  // (offset, data) of every vkCmdFillBuffer
+VKAPI_ATTR void VKAPI_CALL cmd_fill(VkCommandBuffer, VkBuffer, VkDeviceSize offset, VkDeviceSize size, std::uint32_t data) {
+    events.push_back("fill");
+    if (size == 16) fills.push_back({offset, data});
+}
+
 std::size_t count(const char* name) {
     std::size_t n = 0;
     for (const auto& e : events) n += e == name;
@@ -91,6 +97,7 @@ int main() {
     vk.pipeline_barrier = cmd_barrier;
     vk.copy_image_to_buffer = cmd_image_to_buffer;
     vk.copy_buffer_to_image = cmd_buffer_to_image;
+    vk.fill_buffer = cmd_fill;
     vk.push_constants = +[](VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {};
     vk.set_viewport = +[](VkCommandBuffer, std::uint32_t, std::uint32_t, const VkViewport*) {};
     vk.set_scissor = +[](VkCommandBuffer, std::uint32_t, std::uint32_t, const VkRect2D*) {};
@@ -164,6 +171,7 @@ int main() {
                     "the captured frame finds the variant that was not ready at first");
         events.clear();
         copies.clear();
+        fills.clear();
         emit(frame, VK_NULL_HANDLE, pv);
         ok &= check(count("draw") == 2 && count("bind 11") == 1 && events.back() == "host_barrier",
                     "and runs the draw with both pixel shaders");
@@ -196,6 +204,7 @@ int main() {
     };
     const auto emit_one = [&](bool capture, VkPipeline variant, bool with_depth) {
         events.clear();
+        fills.clear();
         copies.clear();
         Draw draw{};
         draw.pipeline = 1;
@@ -236,6 +245,9 @@ int main() {
     }
     ok &= check(bind_variant && bind_variant < in_at && in_at < bind_pack, "the variant runs first, the restore sits between, the pack runs last");
     ok &= check(events.back() == "host_barrier", "the host barrier ends the capture");
+    ok &= check(events.size() > 2 && events[events.size() - 2] == "fill",
+                "the marker is filled after the copies and before the host barrier");
+    ok &= check(fills.size() == 1 && fills[0].second == draw_capture::marker_value, "one marker, filled with its value");
     // out: colour pre, depth + stencil pre, colour variant, (restore: in colour, in depth+stencil), colour normal.
     // Copies are per region: the depth plane and the stencil plane are two regions of one call.
     ok &= check(count("out") == 4 && count("in") == 2, "four copies out (pre colour, pre depth, variant, pack) and two back");

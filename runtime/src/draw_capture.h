@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <tuple>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -381,6 +382,8 @@ private:
 
 // ---- the controller --------------------------------------------------------------------------------------------------
 
+constexpr std::uint32_t marker_value = 0xa5a5a5a5u;  // the GPU fills a draw's marker with this after its copies
+constexpr VkDeviceSize marker_bytes = 256;          // room per draw (16 bytes are filled)
 constexpr std::uint8_t sentinel = 0xcd;  // written over the end of every region before the GPU fills it
 
 // One colour target of a captured draw.
@@ -396,6 +399,7 @@ struct DrawCapture {
     std::string ps;
     std::vector<SlotCapture> slots;
     bool ab = true;  // false: only the normal picture (no variant for this pipeline)
+    VkDeviceSize marker = 0;  // 16 bytes the GPU fills with marker_value once the draw's copies are recorded to run
 };
 
 struct SlotRequest {
@@ -474,6 +478,7 @@ public:
             const VkDeviceSize b = VkDeviceSize(bytes_per_texel(s.format) ? bytes_per_texel(s.format) : 4) * s.width * s.height;
             need += ((b + 255) & ~VkDeviceSize(255)) * versions;
         }
+        need += marker_bytes;
         if (slots.empty() || used_ - base_ + need > std::min<VkDeviceSize>(bytes_, config().budget)) {
             ++refused_;
             return false;
@@ -492,9 +497,12 @@ public:
             for (VkDeviceSize off : regions(d.ab, sc)) {
                 const VkDeviceSize tail = std::min<VkDeviceSize>(64, sc.bytes);
                 std::memset(mapped_ + (off - base_) + sc.bytes - tail, sentinel, std::size_t(tail));
+                std::memset(mapped_ + (off - base_), sentinel, std::size_t(tail));  // the head too, for the report
             }
             d.slots.push_back(sc);
         }
+        d.marker = used_, used_ += marker_bytes;
+        std::memset(mapped_ + (d.marker - base_), sentinel, 16);
         out = d;
         items_.push_back(d);
         return true;
@@ -559,6 +567,23 @@ private:
                 if (tail[i] != sentinel) return false;
             return true;
         };
+        const auto marker_ran = [&](const DrawCapture& d) {
+            std::uint32_t v = 0;
+            std::memcpy(&v, at(d.marker), sizeof v);
+            return v == marker_value;
+        };
+        // Head and tail bytes of a region, for the report of one the GPU never filled.
+        const auto bytes_text = [&](VkDeviceSize off, VkDeviceSize count, bool from_end, VkDeviceSize total) {
+            std::string out;
+            const std::uint8_t* p = at(off) + (from_end ? total - std::min(count, total) : 0);
+            char h[4];
+            for (VkDeviceSize i = 0; i < std::min(count, total); ++i) {
+                std::snprintf(h, sizeof h, "%02x", p[i]);
+                out += h;
+                out += ' ';
+            }
+            return out;
+        };
         namespace fs = std::filesystem;
         const std::string dir = config().dir + "/frame" + std::to_string(frame);
         std::error_code ec;
@@ -567,6 +592,15 @@ private:
         log << "# frame " << frame << ", pixel shader filter \"" << config().ps << "\"\n"
             << "# ordinal slot format WxH | normal-changed variant-changed coverage-differs | differ(>2/255) exact-differ "
                "max-diff mean-diff | box x0 y0 x1 y1 | pipeline ps\n";
+        std::uint32_t markers_missing = 0;
+        for (const auto& d : items) {
+            const bool ran = marker_ran(d);
+            markers_missing += !ran;
+            log << "# draw " << d.ordinal << " marker: "
+                << (ran ? "written (the GPU ran this draw's commands to the end)"
+                        : "NOT written (the commands holding this draw's copies had not run, or the fill did not land)")
+                << '\n';
+        }
         std::uint32_t total_differ = 0, compared = 0, never_written = 0;
         for (const auto& d : items)
             for (const auto& s : d.slots) {
@@ -584,6 +618,11 @@ private:
                     log << d.ordinal << ' ' << s.slot << " fmt" << int(s.format) << ' ' << s.width << 'x' << s.height
                         << " | NOT WRITTEN by the GPU, not compared:" << (no_pre ? " before" : "") << (no_normal ? " pack" : "")
                         << (no_variant ? " variant" : "") << " | " << std::hex << d.pipeline << std::dec << ' ' << d.ps << '\n';
+                    for (const auto& [name, off, missing] : {std::tuple{"before", s.pre, no_pre}, std::tuple{"pack", s.normal, no_normal},
+                                                             std::tuple{"variant", s.variant, no_variant}})
+                        if (missing)
+                            log << "#   " << name << " head: " << bytes_text(off, 8, false, s.bytes) << " tail: "
+                                << bytes_text(off, 8, true, s.bytes) << '\n';
                     continue;
                 }
                 Pictures pic;
@@ -608,8 +647,9 @@ private:
         log.close();
         std::fprintf(stderr,
                      "[rt] draw-capture: frame %llu: %zu draws, %u slots compared, %u with a different picture, %u never written "
-                     "by the GPU; written to %s\n",
-                     static_cast<unsigned long long>(frame), items.size(), compared, total_differ, never_written, dir.c_str());
+                     "by the GPU, %u draws whose marker was not written; written to %s\n",
+                     static_cast<unsigned long long>(frame), items.size(), compared, total_differ, never_written, markers_missing,
+                     dir.c_str());
         std::lock_guard lock(mutex_);
         state_ = State::done;
     }

@@ -281,6 +281,10 @@ static void test_controller() {
     memory[a.slots[0].variant - base + 5 * 4] = 140;
     fill(memory, base, b.slots[0].normal, b.slots[0].bytes, 7);
     fill(memory, base, b.slots[1].normal, b.slots[1].bytes, 7);
+    CHECK(a.marker >= b.slots[1].variant + b.slots[1].bytes && b.marker > a.marker);
+    CHECK(c.at(a.marker)[0] == dc::sentinel && c.at(a.marker)[15] == dc::sentinel);  // stamped until the GPU's fill
+    for (const auto* draw : {&a, &b})
+        for (int i = 0; i < 4; ++i) std::memcpy(memory.data() + (draw->marker - base) + 4 * i, &dc::marker_value, 4);
 
     // The next frame ends this one: the files appear (the thread waits for settle_s = 0 first).
     CHECK(!c.capturing(12));
@@ -304,6 +308,7 @@ static void test_controller() {
     // Slot 2 (half floats, bytes 100 = 0x6464 in every half): identical pictures, no difference.
     CHECK(lines.find(" | 192 192 0 | 0 0 0 0 | ") != std::string::npos);
     CHECK(lines.find("NOT WRITTEN") == std::string::npos);  // everything was filled
+    CHECK(lines.find("# draw 1 marker: written") != std::string::npos && lines.find("marker: NOT written") == std::string::npos);
 
     // A second frame in which the GPU never fills the variant regions (and fills one pack region only): the save waits the
     // settle plus LEONIDA_DRAW_CAPTURE_WAIT_S (1 s here), then says so instead of comparing the mark bytes.
@@ -329,6 +334,9 @@ static void test_controller() {
     const std::string lines2 = text2.str();
     CHECK(lines2.find("NOT WRITTEN by the GPU, not compared: variant") != std::string::npos);
     CHECK(lines2.find("no change by either draw") == std::string::npos);
+    CHECK(lines2.find("# draw 1 marker: NOT written") != std::string::npos);  // no fill: the commands did not run
+    CHECK(lines2.find("#   variant head: cd cd cd cd cd cd cd cd  tail: cd cd cd cd cd cd cd cd") != std::string::npos);  // the bytes of what was never filled
+    CHECK(lines2.find("#   before head:") == std::string::npos);  // pre was filled
     CHECK(!fs::exists(frame2 / "draw001_s0_normal.ppm"));
 }
 

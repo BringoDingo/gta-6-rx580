@@ -6762,9 +6762,12 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 }
             }
             }  // for version
-            if (capture_draw)
+            if (capture_draw) {
+                // After the copies: a filled marker says the commands got this far, whatever happened to a copy.
+                if (vk.fill_buffer) vk.fill_buffer(command_buffer, capture_buffer, cap.marker, 16, draw_capture::marker_value);
                 detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+            }
             if constexpr (Checkpoints)
                 if (query != census::Rasters::none) checkpoints->raster->end(command_buffer, query);
         }
