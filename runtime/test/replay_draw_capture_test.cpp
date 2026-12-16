@@ -27,6 +27,7 @@ namespace {
 using namespace leonida;
 
 std::vector<std::string> events;  // everything recorded, in order
+bool ok_flags_seen = false;
 struct Copy {
     bool to_buffer;
     VkImageAspectFlags aspect;
@@ -82,6 +83,7 @@ int main() {
     set_env("LEONIDA_DRAW_CAPTURE_SETTLE_S", "0");
     set_env("LEONIDA_DRAW_CAPTURE_STEADY", "1");
 
+    bool ok = true;
     ReplayFunctions vk{};
     vk.begin_rendering = +[](VkCommandBuffer, const VkRenderingInfo*) { events.push_back("begin"); };
     vk.end_rendering = +[](VkCommandBuffer) { events.push_back("end"); };
@@ -105,11 +107,72 @@ int main() {
     std::vector<std::uint8_t> memory(size);
     auto& controller = draw_capture::Controller::get();
     controller.configure(handle<VkBuffer>(77), base, size, memory.data());
+
+    // A pipeline built in the background answers "not ready" (null) until its build is done. prepare() asks for the variant
+    // on every frame, captured or not, so it is ready when the capture frame comes: the first three answers are null, the
+    // fourth succeeds, and the captured frame (the fifth ask) finds it. Run through prepare(), as the game does.
+    {
+        int asked = 0;
+        GraphicsPipeline async{};
+        async.pipeline = handle<VkPipeline>(10);
+        async.ps_name = "_PS_wanted_Wrapped";
+        async.ps_alt_ready = true;
+        async.color_formats = {VK_FORMAT_R8G8B8A8_UNORM};
+        async.variant = [&](std::uint32_t flags) {
+            ok_flags_seen |= (flags & GraphicsPipeline::ps_alt) != 0;
+            return ++asked > 3 ? handle<VkPipeline>(11) : VkPipeline(VK_NULL_HANDLE);
+        };
+        ReplayFunctions pv = vk;
+        pv.bind_index_buffer = +[](VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType) {};
+        pv.draw_indexed = +[](VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t) {};
+        pv.graphics_pipeline = [&](std::uintptr_t) -> const GraphicsPipeline* { return &async; };
+        pv.buffer_at = [](std::uint64_t, std::uint64_t&, VkBuffer& buffer, VkDeviceSize& offset) {
+            buffer = handle<VkBuffer>(9), offset = 0;
+            return true;
+        };
+        pv.image_view = [](const ResourceBinding&, const VkImageSubresourceRange&) { return handle<VkImageView>(8); };
+        static const ResourceBinding target = [] {
+            ResourceBinding b{};
+            b.image = handle<VkImage>(10), b.format = VK_FORMAT_R8G8B8A8_UNORM, b.width = b.height = 16, b.not_zeroed = true;
+            return b;
+        }();
+        const auto resolve_target = [](ResourceId) -> const ResourceBinding* { return &target; };
+        CommandList list;
+        Draw d{};
+        d.pipeline = 1, d.count = 3, d.instances = 1;
+        auto views = std::make_shared<DrawViews>();
+        views->render_targets[0] = {1, 0, 0, 1};
+        d.views = views;
+        list.draw(d);
+        list.close();
+        const auto prepare_one = [&](PreparedList& out) { return prepare(list, resolve_target, pv, out); };
+        PreparedList idle[4];
+        for (int i = 0; i < 4; ++i) ok &= check(prepare_one(idle[i]) == ReplayResult::success, "a draw prepares");
+        ok &= check(asked == 4, "the variant is asked for once per prepared draw, on frames that are not captured too");
+        ok &= check(ok_flags_seen, "it is asked for with the pixel-shader swap bit");
+        ok &= check(!idle[3].draws[0].capture && !idle[3].draws[0].pipeline_b,
+                    "outside the captured frame the answer is not kept");
+        // The frame to capture: the controller is armed by steady pictures, and the replay's frame counter is that frame.
+        std::vector<std::uint8_t> still(64 * 36 * 3);
+        for (std::size_t i = 0; i < still.size(); ++i) still[i] = (i / 3 % 64) < 32 ? 200 : 30;
+        controller.note_presented(5, 64, 36, still.data());
+        controller.note_presented(5, 64, 36, still.data());
+        submit_phases::totals().present_serial.store(6);
+        PreparedList frame;
+        ok &= check(prepare_one(frame) == ReplayResult::success && asked == 5, "the captured frame asks once more");
+        ok &= check(frame.draws[0].capture && frame.draws[0].pipeline_b == handle<VkPipeline>(11),
+                    "the captured frame finds the variant that was not ready at first");
+        events.clear();
+        copies.clear();
+        emit(frame, VK_NULL_HANDLE, pv);
+        ok &= check(count("draw") == 2 && count("bind 11") == 1 && events.back() == "host_barrier",
+                    "and runs the draw with both pixel shaders");
+    }
     std::vector<std::uint8_t> picture(64 * 36 * 3);
     for (std::size_t i = 0; i < picture.size(); ++i) picture[i] = (i / 3 % 64) < 32 ? 200 : 30;
-    controller.note_presented(5, 64, 36, picture.data());
-    controller.note_presented(5, 64, 36, picture.data());
-    bool ok = check(controller.capturing(6), "the steady picture arms the next frame");
+    bool ok_unused = true;
+    (void)ok_unused;
+    ok &= check(controller.capturing(6), "the captured frame is still open for the draws that follow");
 
     // One colour target (RGBA8, 32 x 16) and a depth/stencil target (D32S8), bound to a pack pipeline named "wanted".
     GraphicsPipeline graphics{};

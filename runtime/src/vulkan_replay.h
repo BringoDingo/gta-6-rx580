@@ -3253,10 +3253,20 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         }
     }
 
-    // LEONIDA_DRAW_CAPTURE: the same draw with the variant pixel shader, built now (this is a one-frame diagnostic).
-    if (p.capture && pipeline->ps_alt_ready && pipeline->variant && p.pipeline &&
-        draw_capture::wanted(draw_capture::config().ps, pipeline->ps_name, true))
-        p.pipeline_b = pipeline->variant(unbound | GraphicsPipeline::ps_alt);
+    // LEONIDA_DRAW_CAPTURE: the same draw with the variant pixel shader. An async pipeline builds it in the background and
+    // answers null until it is done, so it is asked for on every frame (not only the captured one) to have it ready.
+    if (draw_capture::enabled() && draw_capture::Controller::get().ready() && pipeline->ps_alt_ready && pipeline->variant &&
+        p.pipeline && draw_capture::wanted(draw_capture::config().ps, pipeline->ps_name, true)) {
+        const std::uint32_t flags = unbound | GraphicsPipeline::ps_alt;
+        VkPipeline b = pipeline->built ? pipeline->built(flags) : VK_NULL_HANDLE;
+        if (!b) b = pipeline->variant(flags);
+        if (p.capture) {
+            p.pipeline_b = b;
+            if (!b) draw_capture::Controller::get().note(draw_capture::Controller::Note::variant_not_built);
+        }
+    } else if (p.capture && !pipeline->ps_alt_ready)
+        draw_capture::Controller::get().note(draw_capture::Controller::Note::no_swap_variant);
+    if (p.capture) draw_capture::Controller::get().note(draw_capture::Controller::Note::seen);
 
     // An unbound vertex-buffer slot reads zeros, as in D3D12: the zero page with stride 0. Per-instance slots with
     // step rate 0 also take stride 0, so every instance reads element 0.
@@ -6373,7 +6383,11 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 for (std::uint32_t slot = 0; slot < d.colors.size() && eligible; ++slot) {
                     const auto& a = d.colors[slot];
                     if (!a.id) continue;
-                    if (!detail::capture_color_ok(a)) { eligible = false; break; }
+                    if (!detail::capture_color_ok(a)) {
+                        eligible = false;
+                        capture_ctl.note(draw_capture::Controller::Note::not_copyable);
+                        break;
+                    }
                     const VkExtent2D e = detail::mip_extent(a.binding, a.range.baseMipLevel);
                     requests.push_back({slot, e.width, e.height, a.binding.format});
                 }

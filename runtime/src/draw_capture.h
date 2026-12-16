@@ -53,6 +53,7 @@ struct Config {
     double steady_diff = 0.04;       // LEONIDA_DRAW_CAPTURE_STEADY_DIFF: share of thumbnail cells allowed to differ
     std::uint32_t max_draws = 6;     // LEONIDA_DRAW_CAPTURE_MAX
     std::uint64_t budget = 512ull << 20;  // LEONIDA_DRAW_CAPTURE_MB: staging memory (the depth backup comes out of it)
+    std::uint32_t tries = 12;        // LEONIDA_DRAW_CAPTURE_TRIES: frames to try before giving up
     double settle_s = 8;             // LEONIDA_DRAW_CAPTURE_SETTLE_S: how long after the frame the GPU gets before the host reads
 };
 
@@ -97,6 +98,7 @@ inline Config read_config() {
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_STEADY_DIFF")) c.steady_diff = std::clamp(std::atof(v), 0.0, 1.0);
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_MAX")) c.max_draws = std::uint32_t(std::clamp(std::atoi(v), 1, 64));
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_MB")) c.budget = std::uint64_t(std::clamp(std::atoi(v), 16, 4096)) << 20;
+    if (const char* v = text("LEONIDA_DRAW_CAPTURE_TRIES")) c.tries = std::uint32_t(std::clamp(std::atoi(v), 1, 100));
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_SETTLE_S")) c.settle_s = std::clamp(std::atof(v), 0.0, 120.0);
     return c;
 }
@@ -426,6 +428,7 @@ public:
         if (seconds(started_, Clock::now()) < config().after_s || seconds(retry_at_, Clock::now()) < 0) return;
         if (!steady_.note(w, h, rgb)) return;
         state_ = State::capturing, frame_ = serial + 1, ordinal_ = 0, used_ = base_ + depth_bytes_, items_.clear(), refused_ = 0;
+        for (auto& n : notes_) n.store(0, std::memory_order_relaxed);
         std::fprintf(stderr, "[rt] draw-capture: the picture holds still; capturing the draws of frame %llu (try %u)\n",
                      static_cast<unsigned long long>(frame_), tries_ + 1);
     }
@@ -440,6 +443,9 @@ public:
         }
         return serial == frame_;
     }
+    // Why draws of the frame were left out, for the message when a frame had none (replay's prepare and emit call these).
+    enum class Note { seen, no_swap_variant, variant_not_built, not_copyable };
+    void note(Note n) { notes_[std::size_t(n)].fetch_add(1, std::memory_order_relaxed); }
     // The next draw of the frame: its ordinal, and whether it is one to capture. `ab`: a variant pipeline exists.
     // On true, `out` has the staging layout (offsets in buffer()).
     bool reserve(std::uint64_t pipeline, const std::string& ps, bool ab, const std::vector<SlotRequest>& slots,
@@ -499,10 +505,15 @@ private:
 
     void finish_locked() {
         if (items_.empty()) {
-            std::fprintf(stderr, "[rt] draw-capture: frame %llu had no draw to capture (%u refused for room); %s\n",
-                         static_cast<unsigned long long>(frame_), refused_,
-                         ++tries_ < 5 ? "waiting for the next steady picture" : "giving up");
-            state_ = tries_ < 5 ? State::idle : State::done;
+            const auto n = [&](Note k) { return notes_[std::size_t(k)].load(std::memory_order_relaxed); };
+            std::fprintf(stderr,
+                         "[rt] draw-capture: frame %llu had no draw to capture (%u draws seen; %u of a pipeline with no swap "
+                         "variant; %u whose variant pipeline was not built yet; %u with targets it cannot copy; %u refused for "
+                         "room); %s\n",
+                         static_cast<unsigned long long>(frame_), n(Note::seen), n(Note::no_swap_variant),
+                         n(Note::variant_not_built), n(Note::not_copyable), refused_,
+                         ++tries_ < config().tries ? "waiting for the next steady picture" : "giving up");
+            state_ = tries_ < config().tries ? State::idle : State::done;
             steady_.reset();
             retry_at_ = Clock::now() + std::chrono::seconds(10);
             return;
@@ -586,6 +597,7 @@ private:
     std::uint64_t frame_ = 0;
     std::uint32_t ordinal_ = 0, tries_ = 0, refused_ = 0;
     std::vector<DrawCapture> items_;
+    std::array<std::atomic<std::uint32_t>, 4> notes_{};
 };
 
 }  // namespace leonida::draw_capture
