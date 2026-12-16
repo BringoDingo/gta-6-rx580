@@ -50,6 +50,7 @@
 #include "vulkan_indirect_dispatch_count.h"
 #include "vulkan_indirect_clamp.h"
 #include "mesh_probe.h"
+#include "draw_capture.h"
 #include "xdxr_build.h"
 
 #include <algorithm>
@@ -980,6 +981,7 @@ struct GraphicsPipeline {
     // with the `ps_alt` bit, whose pixel stage is the module in the swap folder, in the odd turns (ps_alt_turn).
     static constexpr std::uint32_t ps_alt = 1u << 21;
     bool ps_alt_ready = false;
+    std::string ps_name;  // LEONIDA_DRAW_CAPTURE: the pixel stage's entry name (set for mesh-path pipelines only)
     std::uint32_t mesh_alt_slot_bytes = 0;
     std::function<VkPipeline()> mesh_alt_compute_pipeline;
     std::function<VkPipeline()> mesh_compute_pipeline;  // built on first use; null: it cannot be built
@@ -1648,6 +1650,10 @@ struct PreparedDraw {
     bool mesh_indirect = false;
     bool mesh_alt = false;  // LEONIDA_MESH_VERTEX_SWAP: this draw takes the alternate (indexed mesh-vertex) path
     bool ps_alt = false;    // LEONIDA_PS_SWAP: this draw takes the variant pixel shader
+    // LEONIDA_DRAW_CAPTURE (draw_capture.h): the draw belongs to the frame being captured; `pipeline_b` is its pipeline with the
+    // variant pixel shader, when the capture compares the two (the draw then takes the pack's pixel shader, whatever the turn).
+    bool capture = false;
+    VkPipeline pipeline_b = VK_NULL_HANDLE;
     // LOCAL DIAGNOSTIC (geometry_census.h): dropped because an indexed indirect draw needs maintenance5.
     bool dropped_indexed = false;
     // An indexed indirect draw on such a device that runs because its clamp pass cuts every record to the index view
@@ -1663,6 +1669,8 @@ struct PreparedDraw {
         mesh_indirect = false;
         mesh_alt = false;
         ps_alt = false;
+        capture = false;
+        pipeline_b = VK_NULL_HANDLE;
         graphics = nullptr;
         pipeline = VK_NULL_HANDLE;
         compile = 0;
@@ -3042,7 +3050,9 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
     }
     if (vk.graphics_pipeline) {
         const GraphicsPipeline* ps_choice = vk.graphics_pipeline(draw.pipeline);
-        p.ps_alt = ps_choice && ps_choice->ps_alt_ready && ps_alt_turn();
+        p.capture = draw_capture::enabled() && draw_capture::Controller::get().ready() &&
+                    draw_capture::Controller::get().capturing(submit_phases::totals().present_serial.load(std::memory_order_relaxed));
+        p.ps_alt = ps_choice && ps_choice->ps_alt_ready && !p.capture && ps_alt_turn();
     }
     if (arguments) {
         const IndirectDrawArgs& arg = *arguments;
@@ -3243,6 +3253,11 @@ ReplayResult prepare_draw(const Draw& draw, const IndirectDrawArgs* arguments, R
         }
     }
 
+    // LEONIDA_DRAW_CAPTURE: the same draw with the variant pixel shader, built now (this is a one-frame diagnostic).
+    if (p.capture && pipeline->ps_alt_ready && pipeline->variant && p.pipeline &&
+        draw_capture::wanted(draw_capture::config().ps, pipeline->ps_name, true))
+        p.pipeline_b = pipeline->variant(unbound | GraphicsPipeline::ps_alt);
+
     // An unbound vertex-buffer slot reads zeros, as in D3D12: the zero page with stride 0. Per-instance slots with
     // step rate 0 also take stride 0, so every instance reads element 0.
     for (std::uint32_t slot = 0; slot < 32; ++slot) {
@@ -3404,6 +3419,61 @@ inline void to_attachment(const ReplayFunctions& vk, VkCommandBuffer command_buf
                       VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access, stages, active_samples);
     }
     if (tracker) tracker->set(a.id, range, layout);
+}
+
+// ---- LEONIDA_DRAW_CAPTURE (draw_capture.h): copies of an attachment's pixels out to and back from the staging buffer ----
+inline std::uint32_t capture_depth_texel(VkFormat f) {  // bytes of the depth aspect per texel; 0: not a format it handles
+    switch (f) {
+    case VK_FORMAT_D16_UNORM: return 2;
+    case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_X8_D24_UNORM_PACK32: return 4;
+    default: return 0;
+    }
+}
+inline bool capture_has_stencil(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT;
+}
+// Bytes the depth/stencil planes of `a` take in the staging buffer, 0 when they cannot be saved.
+inline VkDeviceSize capture_depth_bytes(const PreparedDraw::Attachment& a) {
+    if (!a.id) return 0;
+    const std::uint32_t texel = capture_depth_texel(a.binding.format);
+    if (!texel || a.binding.samples != 1 || a.range.layerCount != 1 || !a.binding.image) return 0;
+    const VkExtent2D e = mip_extent(a.binding, a.range.baseMipLevel);
+    const VkDeviceSize plane = VkDeviceSize(e.width) * e.height;
+    return ((plane * texel + 255) & ~VkDeviceSize(255)) + (capture_has_stencil(a.binding.format) ? ((plane + 255) & ~VkDeviceSize(255)) : 0);
+}
+
+// Moves `a` from `layout` to a transfer layout, runs `regions` between it and `buffer`, and moves it back. `to_buffer`: the
+// image is the source. `access`/`stages`: what the attachment is used with (to_attachment's).
+inline void capture_copy(const ReplayFunctions& vk, VkCommandBuffer command_buffer, const PreparedDraw::Attachment& a,
+                         VkImageLayout layout, VkAccessFlags access, VkPipelineStageFlags stages, bool separate,
+                         const SamplePositions* active_samples, VkBuffer buffer, const VkBufferImageCopy* regions,
+                         std::uint32_t count, bool to_buffer) {
+    const VkImageSubresourceRange range = planes_for_layout(a.binding, a.range, separate);
+    const VkImageLayout transfer = to_buffer ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags transfer_access = to_buffer ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+    image_barrier(vk, command_buffer, a.binding, range, layout, transfer, VK_ACCESS_MEMORY_WRITE_BIT,
+                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, transfer_access, VK_PIPELINE_STAGE_TRANSFER_BIT, active_samples);
+    if (to_buffer) vk.copy_image_to_buffer(command_buffer, a.binding.image, transfer, buffer, count, regions);
+    else vk.copy_buffer_to_image(command_buffer, buffer, a.binding.image, transfer, count, regions);
+    image_barrier(vk, command_buffer, a.binding, range, transfer, layout, transfer_access, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  access, stages, active_samples);
+}
+
+// One colour slot's copy region at `offset`.
+inline VkBufferImageCopy capture_color_region(const PreparedDraw::Attachment& a, VkDeviceSize offset) {
+    const VkExtent2D e = mip_extent(a.binding, a.range.baseMipLevel);
+    VkBufferImageCopy r{};
+    r.bufferOffset = offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, a.range.baseMipLevel, a.range.baseArrayLayer, 1};
+    r.imageExtent = {e.width, e.height, 1};
+    return r;
+}
+
+// Is a colour attachment one the capture can copy (a 2D, single-sample, single-layer target of a known format)?
+inline bool capture_color_ok(const PreparedDraw::Attachment& a) {
+    return a.id && a.binding.image && a.binding.samples == 1 && a.range.layerCount == 1 && !a.binding.volume &&
+           !a.binding.line && draw_capture::bytes_per_texel(a.binding.format) != 0;
 }
 
 } // namespace detail
@@ -6289,6 +6359,73 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             std::uint32_t query = census::Rasters::none;  // LOCAL DIAGNOSTIC: this draw's pipeline statistics
             if constexpr (Checkpoints)
                 if (row && checkpoints->raster && !title_statistics) query = checkpoints->raster->begin(command_buffer, row);
+            // LOCAL DIAGNOSTIC (draw_capture.h): this draw is one of the frame being captured. With a variant pipeline it runs twice,
+            // the variant first, the targets restored between, and the pack's pixel shader last so the frame goes on as it was.
+            draw_capture::DrawCapture cap;
+            bool capture_draw = false, capture_ab = false;
+            auto& capture_ctl = draw_capture::Controller::get();
+            const VkBuffer capture_buffer = capture_ctl.buffer();
+            const bool depth_in_play = d.depth.id && (rendering.pDepthAttachment || rendering.pStencilAttachment);
+            const VkDeviceSize capture_depth = depth_in_play ? detail::capture_depth_bytes(d.depth) : 0;
+            if (d.capture && vk.copy_image_to_buffer && vk.copy_buffer_to_image && capture_buffer) {
+                std::vector<draw_capture::SlotRequest> requests;
+                bool eligible = true;
+                for (std::uint32_t slot = 0; slot < d.colors.size() && eligible; ++slot) {
+                    const auto& a = d.colors[slot];
+                    if (!a.id) continue;
+                    if (!detail::capture_color_ok(a)) { eligible = false; break; }
+                    const VkExtent2D e = detail::mip_extent(a.binding, a.range.baseMipLevel);
+                    requests.push_back({slot, e.width, e.height, a.binding.format});
+                }
+                const bool want_ab = eligible && d.pipeline_b && d.pipeline && !(depth_in_play && !capture_depth);
+                if (eligible && !requests.empty())
+                    capture_draw = capture_ctl.reserve(std::uint64_t(draw->pipeline), graphics.ps_name, want_ab, requests,
+                                                      capture_depth, cap);
+                capture_ab = capture_draw && cap.ab;
+                if (capture_draw)
+                    std::fprintf(stderr, "[rt] draw-capture: draw %u of the frame (%zu colour targets%s%s)\n", cap.ordinal,
+                                 cap.slots.size(), capture_ab ? ", variant and pack" : ", pack only",
+                                 capture_ab && capture_depth ? ", depth saved" : "");
+            }
+            const auto capture_colors = [&](bool out, auto&& offset_of) {
+                for (const auto& sc : cap.slots) {
+                    const auto& a = d.colors[sc.slot];
+                    const VkBufferImageCopy region = detail::capture_color_region(a, offset_of(sc));
+                    detail::capture_copy(vk, command_buffer, a, colors[sc.slot].imageLayout, color_access,
+                                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, separate, active_samples,
+                                         capture_buffer, &region, 1, out);
+                }
+            };
+            const auto capture_depth_planes = [&](bool out) {
+                if (!capture_depth) return;
+                const VkExtent2D e = detail::mip_extent(d.depth.binding, d.depth.range.baseMipLevel);
+                const VkDeviceSize plane = VkDeviceSize(e.width) * e.height;
+                VkBufferImageCopy regions[2]{};
+                std::uint32_t n = 0;
+                VkDeviceSize at = capture_ctl.depth_offset();
+                if (d.depth.binding.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                    regions[n].bufferOffset = at;
+                    regions[n].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, d.depth.range.baseMipLevel, d.depth.range.baseArrayLayer, 1};
+                    regions[n].imageExtent = {e.width, e.height, 1};
+                    ++n;
+                    at += (plane * detail::capture_depth_texel(d.depth.binding.format) + 255) & ~VkDeviceSize(255);
+                }
+                if (detail::capture_has_stencil(d.depth.binding.format) && (d.depth.binding.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                    regions[n].bufferOffset = at;
+                    regions[n].imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, d.depth.range.baseMipLevel, d.depth.range.baseArrayLayer, 1};
+                    regions[n].imageExtent = {e.width, e.height, 1};
+                    ++n;
+                }
+                if (n)
+                    detail::capture_copy(vk, command_buffer, d.depth, depth.imageLayout, depth_access, depth_stages, separate,
+                                         active_samples, capture_buffer, regions, n, out);
+            };
+            if (capture_ab) {  // what the targets hold before the draw
+                capture_colors(true, [](const draw_capture::SlotCapture& sc) { return sc.pre; });
+                capture_depth_planes(true);
+            }
+            for (int version = 0; version < (capture_ab ? 2 : 1); ++version) {
+            const VkPipeline draw_pipeline = capture_ab && version == 0 ? d.pipeline_b : d.pipeline;
             for (std::uint32_t pass = 0; pass < passes; ++pass) {
             std::uint32_t mesh_vertices = 0;  // a mesh draw run as compute: the vertices its draw covers
             // LOCAL DIAGNOSTIC (mesh_probe.h): around a sampled mesh pass, mark its slots unwritten, then copy them
@@ -6420,7 +6557,7 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                 if (draw->mesh && graphics.mesh_compute) checkpoints->redraw(command_buffer, draw_kind);
             vk.begin_rendering(command_buffer, &rendering);
 
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
             if (graphics.bindless_set) {
                 const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
                 vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
@@ -6600,6 +6737,20 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
             vk.end_rendering(command_buffer);
             }  // for pass
+            if (capture_draw) {
+                const bool variant_run = capture_ab && version == 0;
+                capture_colors(true, [&](const draw_capture::SlotCapture& sc) { return variant_run ? sc.variant : sc.normal; });
+                if (variant_run) {  // put the targets back as they were for the pack's run
+                    detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    capture_colors(false, [](const draw_capture::SlotCapture& sc) { return sc.pre; });
+                    capture_depth_planes(false);
+                }
+            }
+            }  // for version
+            if (capture_draw)
+                detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
             if constexpr (Checkpoints)
                 if (query != census::Rasters::none) checkpoints->raster->end(command_buffer, query);
         }

@@ -5636,6 +5636,18 @@ struct DeviceState {
                              leonida::mesh_probe::ledger_period());
             }
         }
+        if (leonida::draw_capture::enabled() && arena.mapped) {  // LOCAL DIAGNOSTIC (draw_capture.h)
+            const VkDeviceSize capture_bytes = leonida::draw_capture::config().budget;
+            VkDeviceSize at = 0;
+            if (arena_allocate(capture_bytes, 256, at, arena_buffer)) {
+                leonida::draw_capture::Controller::get().configure(arena.buffer, at, capture_bytes, arena.mapped + at);
+                std::fprintf(stderr, "[rt] draw-capture: %llu MiB of staging at arena offset 0x%llx, shader filter \"%s\"\n",
+                             static_cast<unsigned long long>(capture_bytes >> 20), static_cast<unsigned long long>(at),
+                             leonida::draw_capture::config().ps.c_str());
+            } else
+                std::fprintf(stderr, "[rt] draw-capture: no room for %llu MiB in the arena; off\n",
+                             static_cast<unsigned long long>(capture_bytes >> 20));
+        }
         char text[16] = {};
         const DWORD n = GetEnvironmentVariableA("LEONIDA_MESH_SCRATCH_MB", text, sizeof(text));
         unsigned long long mb = n > 0 && n < sizeof(text) ? std::strtoull(text, nullptr, 10) : 128;
@@ -14947,6 +14959,10 @@ public:
                 graphics_.mesh_alt_compute_pipeline = [this] { return build_mesh_compute(true); };
             }
             graphics_.mesh_max_primitives = mesh_entry_->max_primitives;
+            if (leonida::draw_capture::enabled())  // LEONIDA_DRAW_CAPTURE matches draws by this name
+                for (const auto& source : sources_)
+                    if (source.kind == StageSource::library && source.slot == 2 && source.entry)
+                        graphics_.ps_name = source.entry->name;
             if (lazy_ && !DeviceState::ps_swap_dir().empty())
                 for (const auto& source : sources_)
                     if (source.kind == StageSource::library && source.slot == 2 && source.entry &&

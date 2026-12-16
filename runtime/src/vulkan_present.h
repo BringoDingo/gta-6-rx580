@@ -1627,6 +1627,10 @@ private:
         default: return;  // not a format the capture can be written from (recreate() refused the others)
         }
         if (capture_repeat_) note_capture_repeat(number, extent, rgb);
+        // LOCAL DIAGNOSTIC (draw_capture.h): this picture is a candidate for the steady view the per-draw capture waits for.
+        if (leonida::draw_capture::enabled())
+            leonida::draw_capture::Controller::get().note_presented(
+                submit_phases::totals().present_serial.load(std::memory_order_relaxed), extent.width, extent.height, rgb.data());
         char name[64];
         if (pending_pair_)
             std::snprintf(name, sizeof name, "pair%03d_%c_%05d.ppm", rt::capture_trigger::g_pair_serial.load(),
