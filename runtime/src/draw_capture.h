@@ -35,6 +35,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <tuple>
+
+#include "sload_range_log.h"
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -592,6 +594,15 @@ private:
         log << "# frame " << frame << ", pixel shader filter \"" << config().ps << "\"\n"
             << "# ordinal slot format WxH | normal-changed variant-changed coverage-differs | differ(>2/255) exact-differ "
                "max-diff mean-diff | box x0 y0 x1 y1 | pipeline ps\n";
+        // LEONIDA_XLAT_DESC_LOG modules (read with LEONIDA_SLOAD_RANGE_LOG=1): what the frame's probe calls looked up.
+        if (const auto& arena = sload_range_log::state(); arena.mapped) {
+            const std::string text = sload_range_log::desc_log_text(arena.mapped);
+            for (std::size_t i = 0, j; i < text.size(); i = j + 1) {
+                j = text.find('\n', i);
+                log << "# " << text.substr(i, j - i) << '\n';
+                std::fprintf(stderr, "[rt] draw-capture: %s\n", text.substr(i, j - i).c_str());
+            }
+        }
         std::uint32_t markers_missing = 0;
         for (const auto& d : items) {
             const bool ran = marker_ran(d);

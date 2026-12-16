@@ -98,6 +98,14 @@ DESC_BCAST_IN = os.environ.get("LEONIDA_XLAT_DESC_BCAST_IN") == "1"
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_RANGE_LOG=<arena bytes>): each scalar load at or above that console address adds 1 to a
 # per-module counter in the arena (runtime/src/sload_range_log.h). Diagnostic modules only: never part of a pack.
 SLOAD_RANGE_LOG = int(os.environ.get("LEONIDA_XLAT_SLOAD_RANGE_LOG") or "0", 0)
+# LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_LOG=1): each descriptor-probe call also records its words, to count how many different
+# descriptors a shader looks up. The call site hashes the words (as the probe does), counts the call, and puts the hash in a
+# direct-mapped table of 512 slots in the arena's reserved range (runtime/src/sload_range_log.h reads it back, with
+# LEONIDA_SLOAD_RANGE_LOG=1): a texture-sized key (more than four words) in one table, a sampler-sized one in the other.
+# Changes no picture; the counts are per invocation, not per wave. Diagnostic modules only: never part of a pack.
+DESC_LOG = os.environ.get("LEONIDA_XLAT_DESC_LOG") == "1"
+DESC_LOG_OFFSET = 0x7E000       # counters: 16 bytes per class (calls, new keys, collisions, module id); tables follow
+DESC_LOG_TABLES = (0x7E100, 0x7F000)
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_SITE=<block 0-15>, with SLOAD_RANGE_LOG): each scalar-load site of the module also sets one
 # of two bits in block <n> of a per-site table at arena offset 0x76000 (512 bytes a block, word 0 the module id, then 2 bits a
 # site: 1 = a lane's load fell below the limit, 2 = at or above), so a run shows which sites stay in one place.
@@ -13768,6 +13776,8 @@ class Gen:
             words = bw
         r = self.tmp()
         self.emit(f"{r} = OpFunctionCall {'%desc_hit' if tagged else '%uint'} %desc_lookup_fn " + " ".join(words))
+        if DESC_LOG:
+            self.desc_log(words)
         if tagged:
             idx, kind = self.tmp(), self.tmp()
             self.emit(f"{idx} = OpCompositeExtract %uint {r} 0")
@@ -13802,6 +13812,41 @@ class Gen:
             self.emit(f"{k} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {kind}")
             kind = k
         return b, kind
+
+    def desc_log(self, words):
+        """LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_LOG=1): count this probe call and record its key. See DESC_LOG."""
+        wide = sum(1 for w in words if not w.startswith("%uint_")) > 4
+        cls = 0 if wide else 1
+        h = self.desc_hash(words)
+        key, shifted, slot = self.tmp(), self.tmp(), self.tmp()
+        self.emit(f"{key} = OpBitwiseOr %uint {h} {self.cu(1)}")                  # never 0, which marks an empty slot
+        self.emit(f"{shifted} = OpShiftRightLogical %uint {h} {self.cu(7)}")
+        self.emit(f"{slot} = OpBitwiseAnd %uint {shifted} {self.cu(511)}")
+        ca, cp = self.tmp(), self.tmp()
+        self.emit(f"{ca} = OpIAdd %ulong %heap_base {self.cl(DESC_LOG_OFFSET + 16 * cls)}")
+        self.emit(f"{cp} = OpConvertUToPtr %_ptr_PSB_arr {ca}")
+        calls, fresh, clash, mod = (self.tmp() for _ in range(4))
+        for ptr, i in ((calls, 0), (fresh, 1), (clash, 2), (mod, 3)):
+            self.emit(f"{ptr} = OpAccessChain %_ptr_PSB_uint {cp} {self.cu(i)}")
+        unused = self.tmp()
+        self.emit(f"{unused} = OpAtomicIAdd %uint {calls} {self.cu(1)} {self.cu(0)} {self.cu(1)}")
+        self.emit(f"OpStore {mod} {self.cu(GUARD_MODULE_ID)} Aligned 4")
+        ta, tp, ep, old = (self.tmp() for _ in range(4))
+        self.emit(f"{ta} = OpIAdd %ulong %heap_base {self.cl(DESC_LOG_TABLES[cls])}")
+        self.emit(f"{tp} = OpConvertUToPtr %_ptr_PSB_arr {ta}")
+        self.emit(f"{ep} = OpAccessChain %_ptr_PSB_uint {tp} {slot}")
+        self.emit(f"{old} = OpAtomicCompareExchange %uint {ep} {self.cu(1)} {self.cu(0)} {self.cu(0)} {key} {self.cu(0)}")
+        empty, occupied, different, clashed, add_fresh, add_clash, u1, u2 = (self.tmp() for _ in range(8))
+        self.emit(f"{empty} = OpIEqual %bool {old} {self.cu(0)}")
+        self.emit(f"{occupied} = OpINotEqual %bool {old} {self.cu(0)}")
+        self.emit(f"{different} = OpINotEqual %bool {old} {key}")
+        self.emit(f"{clashed} = OpLogicalAnd %bool {occupied} {different}")
+        self.emit(f"{add_fresh} = OpSelect %uint {empty} {self.cu(1)} {self.cu(0)}")
+        self.emit(f"{add_clash} = OpSelect %uint {clashed} {self.cu(1)} {self.cu(0)}")
+        self.emit(f"{u1} = OpAtomicIAdd %uint {fresh} {self.cu(1)} {self.cu(0)} {add_fresh}")
+        self.emit(f"{u2} = OpAtomicIAdd %uint {clash} {self.cu(1)} {self.cu(0)} {add_clash}")
+        self.uses_psb = True
+        self.uses_heap = True
 
     def desc_hash(self, words):
         """Hash a T# or padded S# exactly as the runtime descriptor table does."""

@@ -20,6 +20,14 @@ constexpr std::uint64_t kTableOffset = 0x72000;
 constexpr std::uint32_t kSlots = 512;
 constexpr std::uint32_t kSlotBytes = 32;
 
+// LEONIDA_XLAT_DESC_LOG=1 modules (tools/rdna2spirv.py DESC_LOG_*): 16 bytes of counters per key class at kDescLog (calls, new
+// keys, collisions, module id), then a direct-mapped table of 512 non-zero key hashes for each class (0 texture-sized keys,
+// 1 sampler-sized). It lies in the range the address guard's dump area would use, so the two are not used together.
+constexpr std::uint64_t kDescLog = 0x7E000;
+constexpr std::uint64_t kDescTables[2] = {0x7E100, 0x7F000};
+constexpr std::uint32_t kDescSlots = 512;
+constexpr std::uint64_t kDescLogEnd = 0x7F800;
+
 inline bool enabled() {
     static const bool on = [] {
         const char* v = std::getenv("LEONIDA_SLOAD_RANGE_LOG");
@@ -43,6 +51,44 @@ inline void set_arena(std::uint8_t* mapped, std::uint64_t size) {
     state() = {mapped, size};
     std::memset(mapped + kTableOffset, 0, kSlots * kSlotBytes);
     std::memset(mapped + 0x76000, 0, 16 * 512);
+    std::memset(mapped + kDescLog, 0, kDescLogEnd - kDescLog);
+}
+
+// What the descriptor-probe log holds for one key class.
+struct DescLogClass {
+    std::uint32_t calls = 0;       // probe calls (one per invocation, not per wave)
+    std::uint32_t fresh = 0;       // calls that put a key in an empty slot
+    std::uint32_t collisions = 0;  // calls whose slot held a different key (a distinct key, possibly seen before)
+    std::uint32_t module = 0;      // the last module to log
+    std::uint32_t occupied = 0;    // non-empty slots of the table
+};
+inline DescLogClass read_desc_log(const std::uint8_t* mapped, int cls) {
+    DescLogClass out;
+    std::uint32_t c[4];
+    std::memcpy(c, mapped + kDescLog + 16 * cls, sizeof c);
+    out.calls = c[0], out.fresh = c[1], out.collisions = c[2], out.module = c[3];
+    for (std::uint32_t i = 0; i < kDescSlots; ++i) {
+        std::uint32_t key;
+        std::memcpy(&key, mapped + kDescTables[cls] + 4 * i, 4);
+        out.occupied += key != 0;
+    }
+    return out;
+}
+// The report lines, empty when no module logged.
+inline std::string desc_log_text(const std::uint8_t* mapped) {
+    std::string text;
+    const char* names[2] = {"texture-sized keys", "sampler-sized keys"};
+    for (int cls = 0; cls < 2; ++cls) {
+        const DescLogClass d = read_desc_log(mapped, cls);
+        if (!d.calls) continue;
+        char line[320];
+        // Distinct keys: at least the table's occupied slots, at most those plus the collisions (a collision may repeat).
+        std::snprintf(line, sizeof line,
+                      "descriptor probes, %s (module %08x): %u calls; distinct keys %u to %u (%u in the table, %u collisions)\n",
+                      names[cls], d.module, d.calls, d.occupied, d.occupied + d.collisions, d.occupied, d.collisions);
+        text += line;
+    }
+    return text;
 }
 
 // One line per used slot: the module's id (FNV-1a of its file stem) and how many loads read at or above the arena's size.
@@ -64,6 +110,7 @@ inline void dump() {
         std::fprintf(stderr, "\n");
     }
     std::fprintf(stderr, "[rt] sload range: %u modules that ran (outside loads or not) so far\n", used);
+    if (const std::string d = desc_log_text(s.mapped); !d.empty()) std::fprintf(stderr, "[rt] %s", d.c_str());
     // LEONIDA_XLAT_SLOAD_SITE blocks (arena offset 0x76000, 512 bytes each): per scalar-load site, which sides it ever read.
     for (std::uint32_t b = 0; b < 16; ++b) {
         std::uint32_t words[128];

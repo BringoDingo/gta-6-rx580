@@ -44,6 +44,7 @@ static void prepare_environment() {
     set_env("LEONIDA_DRAW_CAPTURE_MB", "64");
     set_env("LEONIDA_DRAW_CAPTURE_SETTLE_S", "0");
     set_env("LEONIDA_DRAW_CAPTURE_WAIT_S", "1");
+    set_env("LEONIDA_SLOAD_RANGE_LOG", "1");
     set_env("LEONIDA_DRAW_CAPTURE_STEADY", "3");
 }
 
@@ -234,6 +235,34 @@ static void fill(std::vector<std::uint8_t>& memory, VkDeviceSize base, VkDeviceS
     std::memset(memory.data() + (offset - base), value, std::size_t(bytes));
 }
 
+static void test_desc_log() {
+    namespace sl = leonida::sload_range_log;
+    static std::vector<std::uint8_t> arena(0x80000, 0xff);  // junk the arena's creation must clear; static: the saved files read it later
+    sl::set_arena(arena.data(), arena.size());
+    CHECK(sl::desc_log_text(arena.data()).empty());  // cleared: nothing logged
+    // The GPU: 300 texture-sized calls with 3 keys in the table and one collision, 200 sampler-sized calls with 2 keys.
+    const auto put = [&](int cls, std::uint32_t calls, std::uint32_t fresh, std::uint32_t clash, std::uint32_t module) {
+        const std::uint32_t c[4] = {calls, fresh, clash, module};
+        std::memcpy(arena.data() + sl::kDescLog + 16 * cls, c, sizeof c);
+    };
+    put(0, 300, 3, 1, 0xabcd1234u);
+    put(1, 200, 2, 0, 0xabcd1234u);
+    for (std::uint32_t slot : {5u, 77u, 400u}) {
+        const std::uint32_t key = 0x9e3779b1u | 1u;
+        std::memcpy(arena.data() + sl::kDescTables[0] + 4 * slot, &key, 4);
+    }
+    for (std::uint32_t slot : {1u, 2u}) {
+        const std::uint32_t key = 0x12345679u;
+        std::memcpy(arena.data() + sl::kDescTables[1] + 4 * slot, &key, 4);
+    }
+    const sl::DescLogClass t = sl::read_desc_log(arena.data(), 0), s = sl::read_desc_log(arena.data(), 1);
+    CHECK(t.calls == 300 && t.occupied == 3 && t.collisions == 1 && t.module == 0xabcd1234u);
+    CHECK(s.calls == 200 && s.occupied == 2 && s.collisions == 0);
+    const std::string text = sl::desc_log_text(arena.data());
+    CHECK(text.find("texture-sized keys (module abcd1234): 300 calls; distinct keys 3 to 4") != std::string::npos);
+    CHECK(text.find("sampler-sized keys (module abcd1234): 200 calls; distinct keys 2 to 2") != std::string::npos);
+}
+
 static void test_controller() {
     namespace fs = std::filesystem;
     constexpr VkDeviceSize base = 4096, size = 64ull << 20;
@@ -334,6 +363,7 @@ static void test_controller() {
     const std::string lines2 = text2.str();
     CHECK(lines2.find("NOT WRITTEN by the GPU, not compared: variant") != std::string::npos);
     CHECK(lines2.find("no change by either draw") == std::string::npos);
+    CHECK(lines2.find("# descriptor probes, texture-sized keys (module abcd1234): 300 calls") != std::string::npos);
     CHECK(lines2.find("# draw 1 marker: NOT written") != std::string::npos);  // no fill: the commands did not run
     CHECK(lines2.find("#   variant head: cd cd cd cd cd cd cd cd  tail: cd cd cd cd cd cd cd cd") != std::string::npos);  // the bytes of what was never filled
     CHECK(lines2.find("#   before head:") == std::string::npos);  // pre was filled
@@ -347,6 +377,7 @@ int main() {
     test_compare();
     test_ppm();
     test_steady();
+    test_desc_log();   // leaves its arena set: the controller's saved files carry the report
     test_controller();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
