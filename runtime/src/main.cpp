@@ -236,6 +236,7 @@ void start_title_peek(std::uint8_t* base) {
 #include "avx2_emulation.h"
 #include "base_reservation.h"
 #include "compile_gate_policy.h"
+#include "crash_dump.h"
 #include "bmi_emulation.h"
 #include "code_hooks.h"
 #include "cpu_emulation.h"
@@ -426,9 +427,19 @@ static LONG WINAPI save_caches_on_fatal_exception(EXCEPTION_POINTERS* info) {
         // Several title threads can fault at once (measured: eight within a second). The first writes; the others
         // wait here for it, so none of them reaches the title's filter, which may end the process, mid-write.
         static std::once_flag once;
-        std::call_once(once, [code] {
+        std::call_once(once, [code, info] {
             std::fprintf(stderr, "[rt] unhandled exception 0x%08lx: writing the session pipeline cache before the "
                                  "process ends\n", static_cast<unsigned long>(code));
+            // LEONIDA_CRASH_DUMP=<folder> (off by default): a minidump first, while the threads are as the fault left them.
+            if (const auto settings = leonida::crash_dump::read_settings(); !settings.folder.empty()) {
+                std::filesystem::path written;
+                std::string why;
+                if (leonida::crash_dump::write(settings.folder, info, settings.full, &written, &why))
+                    std::fprintf(stderr, "[rt] crash dump written: %ls\n", written.c_str());
+                else
+                    std::fprintf(stderr, "[rt] crash dump failed: %s\n", why.c_str());
+                std::fflush(stderr);
+            }
             rt::d3d12::stop_pipeline_compiles(kExitCompileWaitMs);
             rt::d3d12::save_pipeline_caches_at_exit(kExitCacheWaitMs);
             std::fflush(stderr);
