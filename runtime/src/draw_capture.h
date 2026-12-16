@@ -54,6 +54,7 @@ struct Config {
     std::uint32_t max_draws = 6;     // LEONIDA_DRAW_CAPTURE_MAX
     std::uint64_t budget = 512ull << 20;  // LEONIDA_DRAW_CAPTURE_MB: staging memory (the depth backup comes out of it)
     std::uint32_t tries = 12;        // LEONIDA_DRAW_CAPTURE_TRIES: frames to try before giving up
+    double wait_s = 90;              // LEONIDA_DRAW_CAPTURE_WAIT_S: how long after the settle to wait for the GPU's copies
     double settle_s = 8;             // LEONIDA_DRAW_CAPTURE_SETTLE_S: how long after the frame the GPU gets before the host reads
 };
 
@@ -99,6 +100,7 @@ inline Config read_config() {
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_MAX")) c.max_draws = std::uint32_t(std::clamp(std::atoi(v), 1, 64));
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_MB")) c.budget = std::uint64_t(std::clamp(std::atoi(v), 16, 4096)) << 20;
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_TRIES")) c.tries = std::uint32_t(std::clamp(std::atoi(v), 1, 100));
+    if (const char* v = text("LEONIDA_DRAW_CAPTURE_WAIT_S")) c.wait_s = std::clamp(std::atof(v), 0.0, 600.0);
     if (const char* v = text("LEONIDA_DRAW_CAPTURE_SETTLE_S")) c.settle_s = std::clamp(std::atof(v), 0.0, 120.0);
     return c;
 }
@@ -443,6 +445,12 @@ public:
         }
         return serial == frame_;
     }
+    // Back to waiting for a steady picture (the tests take several frames in one process).
+    void restart() {
+        std::lock_guard lock(mutex_);
+        state_ = State::idle, tries_ = 0, retry_at_ = Clock::now(), items_.clear();
+        steady_.reset();
+    }
     // Why draws of the frame were left out, for the message when a frame had none (replay's prepare and emit call these).
     enum class Note { seen, no_swap_variant, variant_not_built, not_copyable };
     void note(Note n) { notes_[std::size_t(n)].fetch_add(1, std::memory_order_relaxed); }
@@ -540,9 +548,17 @@ private:
         for (;;) {
             bool ready = true;
             for (const auto& d : items) ready = ready && written(d);
-            if (ready || seconds(start, Clock::now()) > 90) break;
+            if (ready || seconds(start, Clock::now()) > config().settle_s + config().wait_s) break;
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
+        // A region whose end still carries the mark was never filled: its numbers say nothing, so they are not compared.
+        const auto unwritten = [&](VkDeviceSize off, const SlotCapture& s) {
+            const VkDeviceSize n = std::min<VkDeviceSize>(64, s.bytes);
+            const std::uint8_t* tail = at(off) + s.bytes - n;
+            for (VkDeviceSize i = 0; i < n; ++i)
+                if (tail[i] != sentinel) return false;
+            return true;
+        };
         namespace fs = std::filesystem;
         const std::string dir = config().dir + "/frame" + std::to_string(frame);
         std::error_code ec;
@@ -551,7 +567,7 @@ private:
         log << "# frame " << frame << ", pixel shader filter \"" << config().ps << "\"\n"
             << "# ordinal slot format WxH | normal-changed variant-changed coverage-differs | differ(>2/255) exact-differ "
                "max-diff mean-diff | box x0 y0 x1 y1 | pipeline ps\n";
-        std::uint32_t total_differ = 0, compared = 0;
+        std::uint32_t total_differ = 0, compared = 0, never_written = 0;
         for (const auto& d : items)
             for (const auto& s : d.slots) {
                 char name[160];
@@ -559,6 +575,15 @@ private:
                     log << d.ordinal << ' ' << s.slot << " fmt" << int(s.format) << ' ' << s.width << 'x' << s.height
                         << " | no variant for this pipeline, not compared | " << std::hex << d.pipeline << std::dec << ' '
                         << d.ps << '\n';
+                    continue;
+                }
+                const bool no_pre = d.ab && unwritten(s.pre, s), no_normal = unwritten(s.normal, s),
+                           no_variant = d.ab && unwritten(s.variant, s);
+                if (no_pre || no_normal || no_variant) {
+                    ++never_written;
+                    log << d.ordinal << ' ' << s.slot << " fmt" << int(s.format) << ' ' << s.width << 'x' << s.height
+                        << " | NOT WRITTEN by the GPU, not compared:" << (no_pre ? " before" : "") << (no_normal ? " pack" : "")
+                        << (no_variant ? " variant" : "") << " | " << std::hex << d.pipeline << std::dec << ' ' << d.ps << '\n';
                     continue;
                 }
                 Pictures pic;
@@ -581,8 +606,10 @@ private:
                 }
             }
         log.close();
-        std::fprintf(stderr, "[rt] draw-capture: frame %llu: %zu draws, %u slots compared, %u with a different picture; written to %s\n",
-                     static_cast<unsigned long long>(frame), items.size(), compared, total_differ, dir.c_str());
+        std::fprintf(stderr,
+                     "[rt] draw-capture: frame %llu: %zu draws, %u slots compared, %u with a different picture, %u never written "
+                     "by the GPU; written to %s\n",
+                     static_cast<unsigned long long>(frame), items.size(), compared, total_differ, never_written, dir.c_str());
         std::lock_guard lock(mutex_);
         state_ = State::done;
     }

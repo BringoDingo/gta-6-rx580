@@ -43,6 +43,7 @@ static void prepare_environment() {
     set_env("LEONIDA_DRAW_CAPTURE_MAX", "2");
     set_env("LEONIDA_DRAW_CAPTURE_MB", "64");
     set_env("LEONIDA_DRAW_CAPTURE_SETTLE_S", "0");
+    set_env("LEONIDA_DRAW_CAPTURE_WAIT_S", "1");
     set_env("LEONIDA_DRAW_CAPTURE_STEADY", "3");
 }
 
@@ -302,6 +303,33 @@ static void test_controller() {
     CHECK(lines.find(" | 192 192 0 | 1 1 ") != std::string::npos);
     // Slot 2 (half floats, bytes 100 = 0x6464 in every half): identical pictures, no difference.
     CHECK(lines.find(" | 192 192 0 | 0 0 0 0 | ") != std::string::npos);
+    CHECK(lines.find("NOT WRITTEN") == std::string::npos);  // everything was filled
+
+    // A second frame in which the GPU never fills the variant regions (and fills one pack region only): the save waits the
+    // settle plus LEONIDA_DRAW_CAPTURE_WAIT_S (1 s here), then says so instead of comparing the mark bytes.
+    c.restart();
+    for (int i = 0; i < 3; ++i) c.note_presented(20, 64, 36, scene(1 + i).data());
+    c.note_presented(20, 64, 36, scene(4).data());
+    CHECK(c.capturing(21));
+    dc::DrawCapture skipped, d;
+    CHECK(!c.reserve(1, "xabcx", true, slots, 0, skipped));  // ordinal 0, outside the range
+    CHECK(c.reserve(0x22, "xabcx", true, slots, 1024, d));
+    for (const auto& s : d.slots) fill(memory, base, s.pre, s.bytes, 20), fill(memory, base, s.normal, s.bytes, 100);
+    const auto begun = std::chrono::steady_clock::now();
+    CHECK(!c.capturing(22));
+    const fs::path frame2 = g_dir->path() / "frame21";
+    for (int i = 0; i < 200 && !fs::exists(frame2 / "draw001_s2_cover.ppm") && !fs::exists(frame2 / "draws.txt"); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
+    CHECK(fs::exists(frame2 / "draws.txt") && waited < 10);
+    std::ifstream f2(frame2 / "draws.txt");
+    std::stringstream text2;
+    text2 << f2.rdbuf();
+    const std::string lines2 = text2.str();
+    CHECK(lines2.find("NOT WRITTEN by the GPU, not compared: variant") != std::string::npos);
+    CHECK(lines2.find("no change by either draw") == std::string::npos);
+    CHECK(!fs::exists(frame2 / "draw001_s0_normal.ppm"));
 }
 
 int main() {
