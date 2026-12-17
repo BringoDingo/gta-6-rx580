@@ -720,8 +720,12 @@ private:
                 if (result != VK_SUCCESS) return stop(result);
             }
             if (tracker_lock.owns_lock()) tracker_lock.unlock();
-            if (submitted == VK_SUCCESS)
+            if (submitted == VK_SUCCESS) {
+                const std::int64_t present_start = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
                 result = context_.observe_result(vkQueuePresentKHR_(queue_, &present), "vkQueuePresentKHR");
+                if (gpu_profile::enabled())
+                    gpu_profile::Profiler::get().note_call('K', gpu_profile::cpu_now() - present_start);
+            }
         }
         if (present_trace::enabled())
             present_trace::rec(7, presented_ + 1, image, std::uint64_t((present_trace::now_ms() - trace_submit_start) * 1000.0),

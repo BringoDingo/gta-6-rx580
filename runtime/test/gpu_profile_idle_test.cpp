@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #define EXPECT(condition) do { \
@@ -95,6 +96,27 @@ int main() {
         split_gap(0, none, timed(0, 0, 2500), 1000, i);
         split_gap(3000, none, timed(0, 0, 3400), 1000, i);
         EXPECT(i.gaps == 2 && i.long_gaps == 1 && same(i.longest, 2500) && same(i.other, 2900));
+    }
+    {  // The site table: calls counted per tag, the time in the call and at the compile gate summed, the longest kept.
+        leonida::gpu_profile::SiteTable table;
+        EXPECT(table.text(1000).empty() && table.total_calls() == 0);
+        table.add('S', true, 2000, 500);
+        table.add('S', true, 6000, 0);
+        table.add('U', true, 1000, 250);
+        table.add('P', true, 4000, 0);
+        table.add('K', false, 3000, 0);
+        table.add('?', false, 10, 0);  // any other tag: "other"
+        EXPECT(table.total_calls() == 6);
+        using leonida::gpu_profile::site_bind_geometry;
+        EXPECT(table.sites[site_bind_geometry].calls == 2 && table.sites[site_bind_geometry].call_ticks == 8000);
+        EXPECT(table.sites[site_bind_geometry].gate_ticks == 500 && table.sites[site_bind_geometry].longest_ticks == 6000);
+        EXPECT(table.sites[leonida::gpu_profile::site_other].calls == 1 && table.sites[leonida::gpu_profile::site_present_call].with_work == 0);
+        const std::string text = table.text(1000);  // 1000 ticks a millisecond
+        EXPECT(text.find("sparse bind (geometry pages): 2 calls (2 with a command buffer), 8.0 ms in the call (0.5 ms waiting for the compile gate), longest 6.00 ms") != std::string::npos);
+        EXPECT(text.find("image upload: 1 calls") != std::string::npos && text.find("vkQueuePresentKHR: 1 calls (0 with") != std::string::npos);
+        EXPECT(text.find("sparse bind (resources)") == std::string::npos);  // no calls: not listed
+        table.clear();
+        EXPECT(table.total_calls() == 0 && table.text(1000).empty());
     }
     std::printf("gpu_profile_idle: ok\n");
     return 0;

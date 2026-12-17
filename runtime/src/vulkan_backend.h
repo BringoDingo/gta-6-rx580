@@ -1904,11 +1904,16 @@ public:
         info.signalSemaphoreCount = 1;
         info.pSignalSemaphores = &page_semaphore_;
         VkResult bound;
+        std::int64_t bind_ticks = 0, gate_ticks = 0;
         {
+            const std::int64_t gate_start = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
             const SubmitMutex::SubmitTurn turn(submit_mutex_);  // a queue operation: the compile gate
+            const std::int64_t call_start = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
             bound = vk.vkQueueBindSparse(page_queue_, 1, &info, VK_NULL_HANDLE);
+            bind_ticks = gpu_profile::enabled() ? gpu_profile::cpu_now() - call_start : 0;
+            gate_ticks = call_start - gate_start;
         }
-        if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(page_queue_, true);  // LOCAL DIAGNOSTIC
+        if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(page_queue_, true, bind_ticks, gate_ticks, 'S');  // LOCAL DIAGNOSTIC
         const VkResult result = observe_result(bound, "vkQueueBindSparse (geometry pages)");
         if (result != VK_SUCCESS) {
             if (result == VK_ERROR_DEVICE_LOST) {
@@ -2176,14 +2181,18 @@ public:
     // vkQueueSubmit through the compile gate (SubmitMutex::SubmitTurn): it waits here, not in the driver, while a
     // pipeline create is in the driver. Called with the submit lock held; the caller observes the result.
     VkResult queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+        const bool timed_call = gpu_profile::enabled();
+        const std::int64_t gate_start = timed_call ? gpu_profile::cpu_now() : 0;
         const SubmitMutex::SubmitTurn turn(submit_mutex_);
+        const std::int64_t call_start = timed_call ? gpu_profile::cpu_now() : 0;
         const VkResult result = vk.vkQueueSubmit(queue, count, submits, fence);
+        const std::int64_t call_end = timed_call ? gpu_profile::cpu_now() : 0;
         // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split sees every other submission into a profiled VkQueue
         // (present, image uploads) as untimed; VulkanQueue::submit logs its own.
         if (result == VK_SUCCESS && !profile_own_submit_ && gpu_profile::enabled()) {
             bool work = false;
             for (std::uint32_t i = 0; i < count; ++i) work |= submits[i].commandBufferCount > 0;
-            gpu_profile::Profiler::get().foreign(queue, work);
+            gpu_profile::Profiler::get().foreign(queue, work, call_end - call_start, call_start - gate_start);
         }
         return result;
     }
@@ -4424,11 +4433,16 @@ private:
         {
             std::lock_guard lock(context_.submit_mutex());
             VkResult bound;
+            std::int64_t bind_ticks = 0, gate_ticks = 0;
             {
+                const std::int64_t gate_start = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
                 const SubmitMutex::SubmitTurn turn(context_.submit_mutex());  // a queue operation: the compile gate
+                const std::int64_t call_start = gpu_profile::enabled() ? gpu_profile::cpu_now() : 0;
                 bound = vk.vkQueueBindSparse(queue_, 1, &info, VK_NULL_HANDLE);
+                bind_ticks = gpu_profile::enabled() ? gpu_profile::cpu_now() - call_start : 0;
+                gate_ticks = call_start - gate_start;
             }
-            if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(queue_, true);  // LOCAL DIAGNOSTIC
+            if (bound == VK_SUCCESS) gpu_profile::Profiler::get().foreign(queue_, true, bind_ticks, gate_ticks, 'B');  // LOCAL DIAGNOSTIC
             const auto result = context_.observe_result(bound, "vkQueueBindSparse");
             if (result != VK_SUCCESS) {
                 if (result == VK_ERROR_DEVICE_LOST) context_.mark_device_lost();

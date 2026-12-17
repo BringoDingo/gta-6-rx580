@@ -2200,6 +2200,9 @@ if(TARGET Vulkan::Headers)
   add_executable(gpu_profile_idle_test test/gpu_profile_idle_test.cpp)
   target_link_libraries(gpu_profile_idle_test PRIVATE Vulkan::Headers)
   add_test(NAME gpu_profile_idle COMMAND gpu_profile_idle_test)
+  # BLAKE3 (src/blake3.h) against the published test vectors; it names shader containers as another project's skip lists do.
+  add_executable(blake3_test test/blake3_test.cpp)
+  add_test(NAME blake3 COMMAND blake3_test)
   # The indirect-light stand-in pass's host packing and level file parse (src/ambient_level.h).
   add_executable(ambient_level_test test/ambient_level_test.cpp)
   add_test(NAME ambient_level COMMAND ambient_level_test)

@@ -140,6 +140,65 @@ struct ForeignTag {
     ~ForeignTag() { foreign_tag() = previous; }
 };
 
+// Where the other submissions into a profiled queue come from (the tag of ForeignTag), and what each call cost the
+// submitting thread: how many, how long inside the driver call, how long waiting for the compile gate first. A call
+// that takes long inside the driver is work or waiting the thread does itself; a short one leaves the GPU to do the
+// work later, and the gap it falls in is then the GPU's own time.
+enum Site : int { site_present_submit, site_upload, site_bind_geometry, site_bind_resource, site_present_call, site_other,
+                  site_count };
+inline int site_of(char tag) {
+    switch (tag) {
+        case 'P': return site_present_submit;
+        case 'U': return site_upload;
+        case 'S': return site_bind_geometry;
+        case 'B': return site_bind_resource;
+        case 'K': return site_present_call;
+        default: return site_other;
+    }
+}
+inline const char* site_name(int site) {
+    static const char* names[site_count] = {"present submit", "image upload", "sparse bind (geometry pages)",
+                                            "sparse bind (resources)", "vkQueuePresentKHR", "other"};
+    return site >= 0 && site < site_count ? names[site] : "?";
+}
+struct SiteStat {
+    std::uint64_t calls = 0, with_work = 0;
+    std::int64_t call_ticks = 0, gate_ticks = 0, longest_ticks = 0;
+};
+struct SiteTable {
+    SiteStat sites[site_count];
+    void add(char tag, bool work, std::int64_t call_ticks, std::int64_t gate_ticks) {
+        SiteStat& t = sites[site_of(tag)];
+        ++t.calls;
+        t.with_work += work;
+        t.call_ticks += call_ticks;
+        t.gate_ticks += gate_ticks;
+        t.longest_ticks = (std::max)(t.longest_ticks, call_ticks);
+    }
+    std::uint64_t total_calls() const {
+        std::uint64_t n = 0;
+        for (const SiteStat& t : sites) n += t.calls;
+        return n;
+    }
+    // One line, the sites that were called: "name: N calls (M with a command buffer), X ms in the call (Y ms waiting
+    // for the compile gate), longest Z ms; ...". Empty when nothing was called.
+    std::string text(double ticks_per_ms) const {
+        std::string out;
+        for (int i = 0; i < site_count; ++i) {
+            const SiteStat& t = sites[i];
+            if (!t.calls) continue;
+            char part[220];
+            std::snprintf(part, sizeof part, "%s%s: %llu calls (%llu with a command buffer), %.1f ms in the call (%.1f ms waiting for the compile gate), longest %.2f ms",
+                          out.empty() ? "" : "; ", site_name(i), (unsigned long long)t.calls, (unsigned long long)t.with_work,
+                          double(t.call_ticks) / ticks_per_ms, double(t.gate_ticks) / ticks_per_ms,
+                          double(t.longest_ticks) / ticks_per_ms);
+            out += part;
+        }
+        return out;
+    }
+    void clear() { *this = SiteTable{}; }
+};
+
 // Where one queue's time between timed submissions went, in cpu_now ticks.
 struct IdleSplit {
     double before_taken = 0;  // the GPU had finished; the submitting thread had not begun on the next submission
@@ -326,7 +385,9 @@ public:
 
     // Any other submission into a VkQueue that a profiled queue uses (present, an image upload, a sparse bind): no
     // timestamps, so the gap it falls in is charged to untimed work when it carries any.
-    void foreign(VkQueue vk_queue, bool work) {
+    // call_ticks, gate_ticks: what the call cost the submitting thread (SiteTable); tag: the site, 0 for the thread's
+    // ForeignTag.
+    void foreign(VkQueue vk_queue, bool work, std::int64_t call_ticks = 0, std::int64_t gate_ticks = 0, char tag = 0) {
         if (!enabled() || !vk_queue) return;
         std::lock_guard lock(mutex_);
         QueueLog* q = &log_for_locked(vk_queue, false);
@@ -334,8 +395,15 @@ public:
         Submit s;
         s.submitted = cpu_now();
         s.work = work;
-        s.tag = foreign_tag();
+        s.tag = tag ? tag : foreign_tag();
+        sites_.add(s.tag, work, call_ticks, gate_ticks);
         append_locked(*q, s);
+    }
+    // A call that is not a submission into the queue (vkQueuePresentKHR): counted and timed under its site.
+    void note_call(char tag, std::int64_t call_ticks) {
+        if (!enabled()) return;
+        std::lock_guard lock(mutex_);
+        sites_.add(tag, false, call_ticks, 0);
     }
 
     // A pool for a new submission, or null (profiling off, functions missing, every pool still in flight).
@@ -548,7 +616,7 @@ private:
                 ++logged;
                 unsigned tags[3] = {0, 0, 0};  // present, other foreign, own without timestamps: the untimed work in the gap
                 for (const Submit& b : q.between)
-                    if (b.work) ++tags[b.tag == 'P' ? 0 : b.tag == 'F' ? 1 : 2];
+                    if (b.work) ++tags[b.tag == 'P' ? 0 : b.tag == 'N' ? 2 : 1];
                 // When the submitting thread began on the submission that ended the gap, from the gap's start (negative: before it).
                 const double taken_at = s.taken ? double(s.taken - q.last_end) / per_ms : -1e9;
 #ifdef _WIN32
@@ -627,6 +695,9 @@ private:
         } else {
             std::fprintf(stderr, "[rt] gpu profile idle: n/a (no calibrated timestamps)\n");
         }
+        if (const std::string text = sites_.text(cpu_ticks_per_ms()); !text.empty())
+            std::fprintf(stderr, "[rt] gpu profile foreign submissions and queue calls: %s\n", text.c_str());
+        sites_.clear();
         for (int q = 0; q < 2; ++q)
             for (const auto& [kind, t] : by_kind[q])
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",
@@ -653,6 +724,7 @@ private:
     }
 
     std::mutex mutex_;
+    SiteTable sites_;  // mutex_
     Functions fn_;
     std::vector<std::unique_ptr<Pool>> pools_;
     std::map<Key, Totals> totals_;

@@ -227,6 +227,7 @@ private:
         transfer.pSignalSemaphores = &ready_;
         // Through the compile gate, as every other submission: it waits here, not in the driver, while a pipeline
         // create holds it, and the caller observes a device loss from it.
+        const leonida::gpu_profile::ForeignTag upload_tag_('U');  // LOCAL DIAGNOSTIC: the profile's site for these submissions
         auto r = d.context->queue_submit(d.info.queue, 1, &transfer, VK_NULL_HANDLE);
         if (r != VK_SUCCESS) {
             --value_;  // nothing signalled it

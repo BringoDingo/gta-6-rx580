@@ -30,6 +30,7 @@
 #include "d3d12_title_image_census.h"
 #include "d3d12_xs_native_pso.h"
 #include "dxgi_com.h"
+#include "../src/blake3.h"
 #include "../src/arena_size.h"
 #include "../src/diff_exec_spv.h"
 #include "../src/diff_exec_verdict.h"
@@ -15125,6 +15126,19 @@ public:
                          fspx ? (program.state.empty() ? "FSPX kind-6" : "FSPX kind-6 and kind-0") : "FSSM",
                          leonida::sha256_hex(program.bytes).c_str());
             return stub_or(E_INVALIDARG, "compute", StubPipelineKind::compute);
+        }
+        // LOCAL DIAGNOSTIC (LEONIDA_PROGRAM_HASH_LOG=1): names each compute program the way another project's skip lists
+        // do, the first 16 hex digits of the BLAKE3 hash of the whole shader container, next to our library name.
+        {
+            static const bool hash_log = [] {
+                char v[4] = {};
+                return GetEnvironmentVariableA("LEONIDA_PROGRAM_HASH_LOG", v, sizeof v) > 0 && v[0] == '1';
+            }();
+            if (hash_log)
+                std::fprintf(stderr, "[rt] d3d12: compute program %s: container blake3 %s (%u B), program sha256 %s\n",
+                             entry->name.c_str(),
+                             leonida::blake3::hex(leonida::blake3::hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength), 16).c_str(),
+                             unsigned(desc.CS.BytecodeLength), leonida::sha256_hex(program.bytes).substr(0, 16).c_str());
         }
         // Set 0 (bindless images, samplers, the descriptor hash table): the device keeps it, and a pipeline whose
         // shader declares bindings has it in its layout and has it bound at every dispatch.
