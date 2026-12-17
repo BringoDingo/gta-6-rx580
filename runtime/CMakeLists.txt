@@ -2203,6 +2203,10 @@ if(TARGET Vulkan::Headers)
   # BLAKE3 (src/blake3.h) against the published test vectors; it names shader containers as another project's skip lists do.
   add_executable(blake3_test test/blake3_test.cpp)
   add_test(NAME blake3 COMMAND blake3_test)
+  # LEONIDA_UPLOAD_MERGE_WAITS and LEONIDA_UPLOAD_NARROW_BARRIER (src/upload_wait_merge.h): the table, the submit patch, the masks.
+  add_executable(upload_wait_merge_test test/upload_wait_merge_test.cpp)
+  target_link_libraries(upload_wait_merge_test PRIVATE Vulkan::Headers)
+  add_test(NAME upload_wait_merge COMMAND upload_wait_merge_test)
   # The indirect-light stand-in pass's host packing and level file parse (src/ambient_level.h).
   add_executable(ambient_level_test test/ambient_level_test.cpp)
   add_test(NAME ambient_level COMMAND ambient_level_test)

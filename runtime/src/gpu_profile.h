@@ -27,6 +27,8 @@
 #ifdef _WIN32
 #include "submit_phases.h"  // process_age(): the gap lines share the frame-time file's clock
 #endif  // the card memory in use against the budget, with each report; <windows.h> on Win32
+#include "upload_wait_merge.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -698,6 +700,11 @@ private:
         if (const std::string text = sites_.text(cpu_ticks_per_ms()); !text.empty())
             std::fprintf(stderr, "[rt] gpu profile foreign submissions and queue calls: %s\n", text.c_str());
         sites_.clear();
+        if (const std::uint64_t deferred = upload_wait::deferred_count().load(); deferred)
+            std::fprintf(stderr, "[rt] gpu profile upload waits (LEONIDA_UPLOAD_MERGE_WAITS): %llu deferred, %llu sent with a later "
+                                 "submission, %llu sent on their own so far\n",
+                         (unsigned long long)deferred, (unsigned long long)upload_wait::merged_count().load(),
+                         (unsigned long long)upload_wait::separate_count().load());
         for (int q = 0; q < 2; ++q)
             for (const auto& [kind, t] : by_kind[q])
                 std::fprintf(stderr, "[rt] gpu profile kind: %s %-16s %9.1f ms %8llu runs %9llu commands\n",

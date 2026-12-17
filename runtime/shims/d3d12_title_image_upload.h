@@ -27,6 +27,7 @@ public:
     void release(Device& d) {
         auto& vk = d.context->vk;
         wait_all(d);
+        d.context->upload_waits_.clear();  // a deferred wait names ready_, destroyed below
         for (auto& slot : slots_) release_buffer(d, slot);
         if (pool_) vk.vkDestroyCommandPool(d.info.device, pool_, nullptr);
         if (ready_) vk.vkDestroySemaphore(d.info.device, ready_, nullptr);
@@ -96,11 +97,13 @@ public:
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if ((r = vk.vkBeginCommandBuffer(slot.command, &begin)) != VK_SUCCESS) return r;
+            // LOCAL (LEONIDA_UPLOAD_NARROW_BARRIER): the stages the outer barriers name, all commands by default.
+            const VkPipelineStageFlags outer = leonida::upload_wait::outer_stages(leonida::upload_wait::narrow_enabled());
             // All texels of every mip/layer named in range are overwritten. The CPU no longer waits for a transfer,
             // so the barrier orders this one after all earlier work on the queue: earlier reads of the image and an
             // earlier transfer into it, still running.
             leonida::detail::image_barrier(replay, slot.command, image, range, VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT, outer,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             vk.vkCmdCopyBufferToImage(slot.command, slot.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                       static_cast<std::uint32_t>(regions_.size()), regions_.data());
@@ -108,7 +111,7 @@ public:
                 leonida::detail::image_barrier(replay, slot.command, image, piece.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     piece.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : piece.layout,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, outer);
             if ((r = vk.vkEndCommandBuffer(slot.command)) != VK_SUCCESS) return r;
             return submit(d, slot);
         });
@@ -245,8 +248,11 @@ private:
         wait.waitSemaphoreCount = 1;
         wait.pWaitSemaphores = &ready_;
         wait.pWaitDstStageMask = &stages;
-        for (auto q : consumers_)
+        for (auto q : consumers_) {
+            // LOCAL (LEONIDA_UPLOAD_MERGE_WAITS): the timeline wait on this value rides on the queue's next submission.
+            if (leonida::upload_wait::merge_enabled() && d.context->upload_waits_.defer(q, ready_, value_)) continue;
             if ((r = d.context->queue_submit(q, 1, &wait, VK_NULL_HANDLE)) != VK_SUCCESS) return r;
+        }
         return VK_SUCCESS;
     }
 

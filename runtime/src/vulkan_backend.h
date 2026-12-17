@@ -14,6 +14,7 @@
 #include "buffer_va_index.h"
 #include "image_memory.h"
 #include "occlusion_sum_spirv.h"
+#include "upload_wait_merge.h"
 #include "pipeline_workers.h"
 #include "vulkan_aftermath.h"
 #include "queue_holds.h"
@@ -2185,7 +2186,29 @@ public:
         const std::int64_t gate_start = timed_call ? gpu_profile::cpu_now() : 0;
         const SubmitMutex::SubmitTurn turn(submit_mutex_);
         const std::int64_t call_start = timed_call ? gpu_profile::cpu_now() : 0;
-        const VkResult result = vk.vkQueueSubmit(queue, count, submits, fence);
+        // LOCAL (LEONIDA_UPLOAD_MERGE_WAITS): a title image upload's wait for this queue rides on this submission.
+        const VkSubmitInfo* sent = submits;
+        std::vector<VkSubmitInfo> with_wait;
+        upload_wait::Patched patched;
+        bool merged_wait = false;
+        if (count && upload_waits_.any()) {
+            upload_wait::Pending taken;
+            if (upload_waits_.take(queue, taken)) {
+                if (upload_wait::patch_submit(submits[0], taken, patched)) {
+                    with_wait.assign(submits, submits + count);
+                    with_wait[0] = patched.info;
+                    sent = with_wait.data();
+                    merged_wait = true;
+                } else {  // a pNext chain it cannot extend: the wait goes first as its own submission
+                    upload_wait::Patched alone;
+                    if (upload_wait::patch_submit(VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, taken, alone) &&
+                        vk.vkQueueSubmit(queue, 1, &alone.info, VK_NULL_HANDLE) == VK_SUCCESS)
+                        upload_wait::separate_count().fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        const VkResult result = vk.vkQueueSubmit(queue, count, sent, fence);
+        if (merged_wait && result == VK_SUCCESS) upload_wait::merged_count().fetch_add(1, std::memory_order_relaxed);
         const std::int64_t call_end = timed_call ? gpu_profile::cpu_now() : 0;
         // LOCAL DIAGNOSTIC: LEONIDA_GPU_PROFILE's idle split sees every other submission into a profiled VkQueue
         // (present, image uploads) as untimed; VulkanQueue::submit logs its own.
@@ -2198,6 +2221,8 @@ public:
     }
     // Set by VulkanQueue::submit around its own queue_submit, under the submit lock that every caller holds.
     bool profile_own_submit_ = false;
+    // Waits of title image uploads not yet sent to their queues (LEONIDA_UPLOAD_MERGE_WAITS); read by queue_submit.
+    upload_wait::Table upload_waits_;
 
     void mark_device_lost(const char* where = "a Vulkan call returned VK_ERROR_DEVICE_LOST") noexcept {
         if (set_device_lost(device_lost_, where)) submit_mutex_.report_creates_on_loss();  // which creates were in it
