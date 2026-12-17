@@ -12,8 +12,8 @@
 namespace uw = leonida::upload_wait;
 
 int main() {
-    // Off by default.
-    EXPECT(!uw::merge_enabled() && !uw::narrow_enabled());
+    // Merging is on by default (LEONIDA_UPLOAD_MERGE_WAITS=0 turns it off); the narrow barrier is off.
+    EXPECT(uw::merge_enabled() && !uw::narrow_enabled());
 
     const VkSemaphore sem = reinterpret_cast<VkSemaphore>(std::uintptr_t(0x10));
     const VkSemaphore other_sem = reinterpret_cast<VkSemaphore>(std::uintptr_t(0x20));

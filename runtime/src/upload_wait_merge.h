@@ -1,6 +1,7 @@
 // Two LOCAL speed experiments on the title image upload path (shims/d3d12_title_image_upload.h), each off by default:
 //
-//   LEONIDA_UPLOAD_MERGE_WAITS=1   the empty "wait" submission every upload sends to each other queue is not sent; the wait
+//   LEONIDA_UPLOAD_MERGE_WAITS     ON by default since bench54 (1.4 to 1.7 times the baseline, no change in the picture);
+//                                  LEONIDA_UPLOAD_MERGE_WAITS=0 turns it off. The empty "wait" submission every upload sends to each other queue is not sent; the wait
 //                                  (a timeline value of the upload semaphore, which covers every earlier value) is added to
 //                                  that queue's next real submission instead. Same ordering, far fewer submissions.
 //   LEONIDA_UPLOAD_NARROW_BARRIER=1  the barriers around an upload's copy name the stages that touch images (shaders,
@@ -27,7 +28,10 @@ inline bool env_on(const char* name) {
     return v && *v == '1';
 }
 inline bool merge_enabled() {
-    static const bool on = env_on("LEONIDA_UPLOAD_MERGE_WAITS");
+    static const bool on = [] {
+        const char* v = std::getenv("LEONIDA_UPLOAD_MERGE_WAITS");
+        return !(v && *v == '0');
+    }();
     return on;
 }
 inline bool narrow_enabled() {

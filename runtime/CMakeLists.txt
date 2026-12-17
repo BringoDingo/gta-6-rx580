@@ -2207,6 +2207,10 @@ if(TARGET Vulkan::Headers)
   add_executable(upload_wait_merge_test test/upload_wait_merge_test.cpp)
   target_link_libraries(upload_wait_merge_test PRIVATE Vulkan::Headers)
   add_test(NAME upload_wait_merge COMMAND upload_wait_merge_test)
+  # LEONIDA_UPLOAD_BATCH (src/upload_batch.h): the window policy and every flush point, on a fake device.
+  add_executable(upload_batch_test test/upload_batch_test.cpp)
+  target_link_libraries(upload_batch_test PRIVATE Vulkan::Headers)
+  add_test(NAME upload_batch COMMAND upload_batch_test)
   # The indirect-light stand-in pass's host packing and level file parse (src/ambient_level.h).
   add_executable(ambient_level_test test/ambient_level_test.cpp)
   add_test(NAME ambient_level COMMAND ambient_level_test)

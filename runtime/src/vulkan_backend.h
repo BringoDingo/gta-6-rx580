@@ -14,6 +14,7 @@
 #include "buffer_va_index.h"
 #include "image_memory.h"
 #include "occlusion_sum_spirv.h"
+#include "upload_batch.h"
 #include "upload_wait_merge.h"
 #include "pipeline_workers.h"
 #include "vulkan_aftermath.h"
@@ -1481,6 +1482,7 @@ public:
     }
 
     void remove_resource(ResourceId id) {
+        upload_flush(upload_batch::Hook::destroy, id);  // an open upload window still names this image
         VkImage img = VK_NULL_HANDLE;
         std::shared_ptr<SparseResource> sparse_resource;
         {
@@ -1709,6 +1711,7 @@ public:
     VkResult write_host_texture(ResourceId id, std::uint32_t subresource, Copy&& copy) {
         std::lock_guard layout_lock(tracker_mutex_);
         std::lock_guard queue_lock(submit_mutex_);
+        upload_flush_locked(upload_batch::Hook::host_write);  // an older upload's copy must not overtake this write
         if (tracker_.layout(id, subresource) != VK_IMAGE_LAYOUT_GENERAL) return VK_NOT_READY;
         if (image_work_pending_) {
             ++host_texture_stats_.waits;
@@ -2182,6 +2185,8 @@ public:
     // vkQueueSubmit through the compile gate (SubmitMutex::SubmitTurn): it waits here, not in the driver, while a
     // pipeline create is in the driver. Called with the submit lock held; the caller observes the result.
     VkResult queue_submit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+        // LOCAL (LEONIDA_UPLOAD_BATCH): an open window of title image uploads is submitted before this submission.
+        upload_flush_locked(upload_batch::Hook::submit);
         const bool timed_call = gpu_profile::enabled();
         const std::int64_t gate_start = timed_call ? gpu_profile::cpu_now() : 0;
         const SubmitMutex::SubmitTurn turn(submit_mutex_);
@@ -2223,6 +2228,28 @@ public:
     bool profile_own_submit_ = false;
     // Waits of title image uploads not yet sent to their queues (LEONIDA_UPLOAD_MERGE_WAITS); read by queue_submit.
     upload_wait::Table upload_waits_;
+
+    // LOCAL (LEONIDA_UPLOAD_BATCH): the hook of the title image upload window (shims/d3d12_title_image_upload.h). It runs
+    // under submit_mutex_ and submits the window when `kind` names a flush point (src/upload_batch.h).
+    using UploadHook = std::function<void(upload_batch::Hook, std::uint64_t)>;
+    void set_upload_hook_locked(UploadHook hook) {  // submit_mutex_ held
+        upload_hook_ = std::move(hook);
+        upload_hook_set_.store(bool(upload_hook_), std::memory_order_release);
+    }
+    void upload_flush_locked(upload_batch::Hook kind, std::uint64_t arg = 0) {  // submit_mutex_ held
+        if (upload_hook_) upload_hook_(kind, arg);
+    }
+    void upload_flush(upload_batch::Hook kind, std::uint64_t arg = 0) {  // takes the lock; free when no window exists
+        if (!upload_hook_set_.load(std::memory_order_acquire)) return;
+        if (submit_mutex_.owner() != 0 && submit_mutex_.owner() == diagnostic_thread_id()) {  // this thread already holds it (a resource removed under it)
+            upload_flush_locked(kind, arg);
+            return;
+        }
+        std::lock_guard lock(submit_mutex_);
+        upload_flush_locked(kind, arg);
+    }
+    UploadHook upload_hook_;
+    std::atomic<bool> upload_hook_set_{false};
 
     void mark_device_lost(const char* where = "a Vulkan call returned VK_ERROR_DEVICE_LOST") noexcept {
         if (set_device_lost(device_lost_, where)) submit_mutex_.report_creates_on_loss();  // which creates were in it
