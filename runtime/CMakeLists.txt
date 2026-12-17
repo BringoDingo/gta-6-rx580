@@ -2708,6 +2708,17 @@ if(TARGET Vulkan::Headers)
     add_test(NAME vk_host_region_import_validation COMMAND vk_host_region_import_test 185)
     set_tests_properties(vk_host_region_import_validation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
                          ENVIRONMENT "LEONIDA_VK_VALIDATION=1;VK_VALIDATE_SYNC=1")
+    # Read-only guards on pages under a live host import (kernel_writes::hold): many cycles of guarding, CPU writes
+    # through write faults and GPU reads and writes, on private pages and on a section view in a placeholder. The
+    # device must survive and the GPU must see the CPU's latest bytes. Exits 77 where nothing can be imported.
+    add_executable(vk_import_guard_test test/vk_import_guard_test.cpp)
+    target_link_libraries(vk_import_guard_test PRIVATE Vulkan::Headers)
+    target_compile_definitions(vk_import_guard_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+      target_compile_options(vk_import_guard_test PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME vk_import_guard COMMAND vk_import_guard_test 2000 both)
+    set_tests_properties(vk_import_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     # VulkanPresenter tracker lock / failed-submit rollback and capture-buffer WAW synchronization.
     add_executable(vk_presenter_sync_test test/vk_presenter_sync_test.cpp)
     target_link_libraries(vk_presenter_sync_test PRIVATE Vulkan::Headers user32 advapi32)
