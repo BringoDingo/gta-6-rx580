@@ -868,6 +868,9 @@ struct ShaderEntry {
     // The index's needs_maintenance8: an image sample takes a texel offset outside a gather (the SPIR-V Offset image
     // operand), valid only with VK_KHR_maintenance8; a pipeline on a device without it is refused.
     bool needs_maintenance8 = false;
+    // The index's needs_arena_binding (rdna2spirv --sload-arena): the module reads set 0 binding 29, the arena
+    // buffer, which the bindless set has only with LEONIDA_ARENA_BINDING=1; without it a pipeline is refused.
+    bool needs_arena_binding = false;
     bool wave64 = false;
     // The subgroup size the translator assumed (64 for a wave64 shader, 32 otherwise); 0 when the entry says null,
     // as one translated with --wave64-emulate does, or has none.
@@ -1453,6 +1456,8 @@ private:
             }
             if (const Json* m = meta.find("needs_maintenance8"); m && m->kind == Json::Kind::boolean)
                 e.needs_maintenance8 = m->boolean;
+            if (const Json* m = meta.find("needs_arena_binding"); m && m->kind == Json::Kind::boolean)
+                e.needs_arena_binding = m->boolean;
             if (const Json* w = meta.find("wave64"); w && w->kind == Json::Kind::boolean) e.wave64 = w->boolean;
             if (const Json* g = meta.find("subgroup_size"); g && g->kind == Json::Kind::number)
                 e.subgroup_size = u32(g);

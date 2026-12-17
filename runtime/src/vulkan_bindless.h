@@ -116,6 +116,13 @@ struct BindlessFeatures {
         VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT};
     // Descriptors in each binding, by binding number: bindless::bindings by default, or what size_bindings() chose.
     std::array<std::uint32_t, bindless::binding_count> counts = bindless::default_counts();
+    // LEONIDA_ARENA_BINDING=1: one more binding after the table above, bindless::arena_binding (29), a single
+    // read-only storage buffer over the GPU address arena: arena_range bytes of arena_buffer from offset 0, the
+    // buffer whose device address the shaders get as heap_base. Modules translated with --sload-arena read their
+    // scalar loads through it (index: needs_arena_binding). Off by default: the layout is then the 29 bindings alone.
+    bool arena_binding = false;
+    VkBuffer arena_buffer = VK_NULL_HANDLE;
+    VkDeviceSize arena_range = 0;
 };
 
 namespace bindless {
@@ -131,6 +138,8 @@ inline constexpr std::uint32_t first_ms_binding = 20;
 inline constexpr std::uint32_t ms_binding_count = 6;
 inline constexpr std::uint32_t first_1d_array_storage_binding = first_ms_binding + ms_binding_count;
 inline constexpr std::uint32_t no_binding = 0xffffffffu;
+// After the table's bindings, outside it: present only with BindlessFeatures::arena_binding.
+inline constexpr std::uint32_t arena_binding = 29;
 
 // Indexed by binding number. Keep the literal extent for tools/spirv_metal_set0.py.
 inline constexpr std::array<Binding, 29> bindings = {{
@@ -213,8 +222,8 @@ constexpr std::uint32_t r32ui_binding(ImageDimension dimension) {
 // Set 0's descriptor set layout at features' counts: what create_layout creates and what size_bindings'
 // layout_supported asks vkGetDescriptorSetLayoutSupport about. It points into itself, so it is not copied.
 struct SetLayout {
-    std::array<VkDescriptorSetLayoutBinding, binding_count> entries{};
-    std::array<VkDescriptorBindingFlags, binding_count> flags{};
+    std::array<VkDescriptorSetLayoutBinding, binding_count + 1> entries{};
+    std::array<VkDescriptorBindingFlags, binding_count + 1> flags{};
     VkDescriptorSetLayoutBindingFlagsCreateInfo flags_info{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -226,6 +235,11 @@ struct SetLayout {
             entries[count] = {b, bindings[b].type, features.counts[b], VK_SHADER_STAGE_ALL, nullptr};
             flags[count] = (features.update_after_bind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0) |
                            (features.partially_bound ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0);
+            ++count;
+        }
+        if (features.arena_binding) {
+            entries[count] = {arena_binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
+            flags[count] = features.update_after_bind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
             ++count;
         }
         flags_info.bindingCount = count;
@@ -329,6 +343,7 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
              : type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? stored
                                                         : buffers) += counts[b];
         }
+        if (features.arena_binding) ++buffers;
         const auto within = [&](std::uint64_t n, std::uint32_t limit) { return n + headroom <= limit; };
         const std::uint64_t all = sampled + sampler + stored + buffers;
         return within(sampled, sampled_limit) && within(sampler, sampler_limit) && within(stored, storage_limit) &&
@@ -1270,6 +1285,7 @@ private:
             pool_ = pool;
             set_ = set;
             write_table_binding(table_buffers_.table.buffer);
+            write_arena_binding();
             replaced = true;
             ++generations_made_;
         }
@@ -1388,6 +1404,20 @@ private:
         vk_.vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
     }
 
+    // BindlessFeatures::arena_binding: the arena buffer at binding 29 of this generation's set. It never changes, so
+    // the first generation and each replacement write it once, as they do the table.
+    void write_arena_binding() const {
+        if (!features_.arena_binding) return;
+        const VkDescriptorBufferInfo info{features_.arena_buffer, 0, features_.arena_range};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set_;
+        write.dstBinding = bindless::arena_binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &info;
+        vk_.vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+
     VkDescriptorImageInfo fallback_info(std::uint32_t binding) const {
         if (binding == bindless::sampler_binding) return {fallback_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         return {VK_NULL_HANDLE, fallback_by_binding_[binding], VK_IMAGE_LAYOUT_GENERAL};
@@ -1396,6 +1426,7 @@ private:
     // The table at binding 2 and the fallback at index 0 of every array, or in every element without partially_bound.
     bool fill() {
         write_table_binding(table_buffers_.table.buffer);
+        write_arena_binding();
         std::vector<std::vector<VkDescriptorImageInfo>> infos;
         std::vector<VkWriteDescriptorSet> writes;
         infos.reserve(bindless::bindings.size());
@@ -1510,7 +1541,7 @@ private:
     std::uint64_t table_host_fallbacks_ = 0;
     mutable const char* last_failure_ = nullptr;
     mutable VkResult last_failure_result_ = VK_SUCCESS;
-    std::array<VkDescriptorPoolSize, bindless::bindings.size()> pool_sizes_{};
+    std::array<VkDescriptorPoolSize, bindless::bindings.size() + 1> pool_sizes_{};
     std::uint32_t pool_size_count_ = 0;
     // Every descriptor written to the set (the table's binding aside), to fill the next generation's set.
     std::array<std::vector<VkDescriptorImageInfo>, bindless::bindings.size()> shadow_;

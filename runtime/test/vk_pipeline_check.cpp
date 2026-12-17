@@ -1,7 +1,8 @@
 // Driver-level check of the translated corpus: vk_pipeline_check <spirv dir> [pipeline_cache.bin]
 // Reads <spirv dir>/index.json (written by tools/rdna2spirv.py) and checks module and pipeline creation for compatible
 // entries with the translator's resource contract (set 0: sampled images 0, 3, 5, 6; samplers 1; descriptor hash
-// table 2; storage images 4, 7 and 8..19 and 26..28; set 1 binding 0 dynamic UBO for --pc-tail-ubo shaders; push constants
+// table 2; storage images 4, 7 and 8..19 and 26..28; the arena storage buffer 29 when a module has
+// needs_arena_binding; set 1 binding 0 dynamic UBO for --pc-tail-ubo shaders; push constants
 // sized from push_constant_bytes, default 144 or 128 with pc_tail):
 //   - cs: compute pipeline via vkCreateComputePipelines, using the runtime layout and subgroup request for
 //     descriptor-free shaders with the standard push-constant range
@@ -116,6 +117,7 @@ struct ShaderMeta {
     std::string wave64_exchange;
     bool writes_depth = false;
     bool needs_maintenance8 = false;
+    bool needs_arena_binding = false;
     std::vector<std::string> features;
     std::vector<std::string> float_controls;   // VkPhysicalDeviceFloatControlsProperties members that must be true
     std::vector<uint32_t> inputs;
@@ -379,6 +381,7 @@ struct JsonParser {
             else if (k == "local_size") parse_local_size(m.local_size);
             else if (k == "writes_depth") m.writes_depth = parse_bool();
             else if (k == "needs_maintenance8") m.needs_maintenance8 = parse_bool();
+            else if (k == "needs_arena_binding") m.needs_arena_binding = parse_bool();
             else if (k == "features") m.features = parse_str_array();
             else if (k == "float_controls") m.float_controls = parse_str_array();
             else if (k == "inputs") m.inputs = parse_u32_array();
@@ -1332,6 +1335,11 @@ int main(int argc, char** argv) {
                 if (!indexed.shaderSignedZeroInfNanPreserveFloat64) return "no " + fc;
             } else if (fc == "shaderDenormPreserveFloat16") {
                 if (!indexed.shaderDenormPreserveFloat16) return "no " + fc;
+            } else if (fc == "shaderDenormFlushToZeroFloat32") {
+                // rdna2spirv --f32-denorm-flush: f32 flushed while f16 keeps DenormPreserve, two modes at once.
+                if (!indexed.shaderDenormFlushToZeroFloat32) return "no " + fc;
+                if (indexed.denormBehaviorIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE)
+                    return "denormBehaviorIndependence NONE (f32 flush with f16 preserve)";
             } else {
                 return "unknown float control " + fc;
             }
@@ -1377,6 +1385,10 @@ int main(int argc, char** argv) {
         bindless.update_after_bind = true;
         leonida::bindless::size_bindings(bindless, props2.properties.limits, indexing_limits, indexed, layout_supported);
     }
+    // The arena buffer at binding 29 (runtime: LEONIDA_ARENA_BINDING=1) when an indexed module reads it
+    // (rdna2spirv --sload-arena, needs_arena_binding); otherwise the layout is the runtime's default one.
+    for (const auto& [name, meta] : index)
+        if (meta.needs_arena_binding) bindless.arena_binding = true;
     const leonida::bindless::SetLayout layout(bindless);
     VkDescriptorSetLayout dsl;
     if (VkResult r = vkCreateDescriptorSetLayout(dev, &layout.info, nullptr, &dsl)) {

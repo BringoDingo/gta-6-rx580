@@ -304,6 +304,34 @@ int main() {
 
     // The default features are today's counts, which the device-less users (vk_image_fuzz) still get.
     EXPECT(BindlessFeatures{}.counts == defaults);
+
+    // LEONIDA_ARENA_BINDING: binding 29, one storage buffer after the table, only when asked for; the 29 bindings
+    // before it keep their numbers, types and counts, so the default layout is the one it always was.
+    {
+        static_assert(bindless::arena_binding == bindless::binding_count);
+        EXPECT(!BindlessFeatures{}.arena_binding);
+        BindlessFeatures plain{};
+        const bindless::SetLayout without(plain);
+        BindlessFeatures with = plain;
+        with.arena_binding = true;
+        const bindless::SetLayout layout(with);
+        EXPECT(layout.info.bindingCount == without.info.bindingCount + 1);
+        for (std::uint32_t i = 0; i < without.info.bindingCount; ++i) {
+            EXPECT(layout.entries[i].binding == without.entries[i].binding);
+            EXPECT(layout.entries[i].descriptorType == without.entries[i].descriptorType);
+            EXPECT(layout.entries[i].descriptorCount == without.entries[i].descriptorCount);
+            EXPECT(layout.entries[i].binding != bindless::arena_binding);
+        }
+        const auto& last = layout.entries[without.info.bindingCount];
+        EXPECT(last.binding == bindless::arena_binding);
+        EXPECT(last.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && last.descriptorCount == 1);
+        EXPECT(layout.flags_info.bindingCount == layout.info.bindingCount);
+        // With every MS class on as well (the largest layout), the arrays still have room for it.
+        BindlessFeatures all = with_ms(true);
+        all.arena_binding = true;
+        const bindless::SetLayout full(all);
+        EXPECT(full.entries[full.info.bindingCount - 1].binding == bindless::arena_binding);
+    }
     std::printf("bindless sizing: synthetic limits gave the expected counts\n");
     return 0;
 }

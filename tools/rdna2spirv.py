@@ -79,9 +79,10 @@ DESCRIPTOR_TABLE = "tagged"
 UNIFORM_SLOAD = os.environ.get("LEONIDA_XLAT_UNIFORM_SLOAD") == "1"
 # LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_FN_CONTROL=DontInline): the function control of the descriptor probe function.
 XLAT_FN_CONTROL = os.environ.get("LEONIDA_XLAT_DESC_FN_CONTROL") or "None"
-# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_BUF=1): the scalar loads read a bound read-only storage buffer (%heap_ro, set 0 binding 7,
-# indexed by the console address >> 2) instead of a raw PhysicalStorageBuffer pointer, so the driver can keep them in scalar
-# registers. Offline measurement only: the index is the low 32 bits, the runtime binds nothing.
+# LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_BUF=1): the scalar loads read a bound read-only storage buffer (%heap_ro, set 0
+# binding 29, indexed by the console address >> 2) instead of a raw PhysicalStorageBuffer pointer, so the driver can keep
+# them in scalar registers. Offline measurement only: the index is the low 32 bits, with no check that it lies in the buffer
+# (--sload-arena is the checked form).
 SLOAD_BUF = os.environ.get("LEONIDA_XLAT_SLOAD_BUF") == "1"
 # LOCAL EXPERIMENT (LEONIDA_XLAT_SLOAD_BUF_CLASSES=<json {module id as 8 hex digits: string}>): with SLOAD_BUF, a site goes on the buffer
 # only if its character in the module's string is "I" (a site only ever seen inside the arena, from the sload sites log dump).
@@ -185,6 +186,27 @@ FMA_EXACT = False        # --fma exact: fused multiply-adds are emulated from si
 # coordinate, so a per-pixel offset doesn't change the LOD. Gathers keep their Offset (shaderImageGatherExtended).
 TEXEL_OFFSET_FALLBACK = False
 FLOAT_CONTROLS = True    # False (--no-float-controls): no SignedZeroInfNanPreserve, for drivers without the property
+# --f32-denorm-flush: the module declares DenormFlushToZero 32 (needs shaderDenormFlushToZeroFloat32) and the f32
+# denormal flushes the translator writes out (flush_f32) become no-ops. The game runs with MODE denorm32 = 0, under
+# which most f32 VALU ops flush; the execution mode lets the driver flush instead of |x| < 2^-126 selects around each
+# operand. It may flush every f32 op, also those RDNA2 keeps denormals in under that MODE (v_div_fmas_f32 inputs,
+# measured on gfx1036), so it is exact only where the driver runs f32 flushed anyway. AMD's RX 580 driver does
+# (FloatMode = 192 with and without the mode, and v_mad_f32 / v_mac_f32 / the legacy forms always flush on GCN), so
+# there the selects did nothing. Off by default: the module stays byte for byte the same.
+F32_DENORM_FLUSH = False
+# --sload-arena: s_load / s_buffer_load read the GPU address arena through a read-only storage buffer (%heap_ro, set 0
+# binding 29, the whole arena VkBuffer, whose device address is heap_base) when all their dwords lie in it, and
+# through the PhysicalStorageBuffer pointer as before otherwise. AMD's compiler keeps buffer loads it can see are
+# read-only and uniform in scalar registers (s_buffer_load); raw-pointer loads it never does, NonWritable or not
+# (offline ISA, RX 580: 300+ flat_load a shader became ~17, VGPRs 177 -> 124). The index records it as
+# "needs_arena_binding"; the runtime adds the binding with LEONIDA_ARENA_BINDING=1 and refuses such a module without.
+SLOAD_ARENA = False
+SLOAD_ARENA_BINDING = 29
+# --legacy-mul-const: v_mul_legacy_f32 / v_mad_legacy_f32 / v_mac_legacy_f32 drop the zero test of an operand that is
+# an instruction constant (inline or literal) whose value is finite and at least 2^-126 in magnitude: that operand is
+# never zero, even after the f32 flush, so only the other operand can make the product the legacy +0. The other
+# operand keeps its test, so 0 * inf, 0 * NaN and the +0 of a zero (or flushed) operand are unchanged.
+LEGACY_MUL_CONST = False
 # --mesh-compute: mesh shaders become compute shaders (same workgroup size and code) for devices without
 # VK_EXT_mesh_shader. Instead of SetMeshOutputs and the mesh outputs, the epilogue writes the vertex and primitive
 # counts, each lane's vertex and each lane's primitive into this workgroup's slot of a buffer whose device address is
@@ -838,6 +860,23 @@ class Gen:
                 self.desc_cache = {k: v for k, v in self.desc_cache.items() if not (k[0] <= r < k[0] + k[1])}
         p = self.reg_ptr(kind, r)
         self.emit(f"OpStore {p} {val}")
+
+    def const_nonzero_f32(self, a):
+        """--legacy-mul-const: whether operand `a` is an instruction constant (inline or literal) whose f32 value is
+        finite and at least 2^-126 in magnitude, so neither zero nor a denormal the f32 flush makes zero. An integer
+        constant is its bits as f32, as src_u reads it (4 is the denormal 4 * 2^-149: not provable). Registers, even
+        ones the translator knows a constant in, never count."""
+        if LEGACY_MUL_CONST is False or "sdwa_sel" in a:
+            return False
+        k = a.get("k")
+        if k == "imm":
+            bits = a["v"] & 0xFFFFFFFF
+        elif k == "fimm":
+            bits = struct.unpack("<I", struct.pack("<f", a["v"]))[0]
+        else:
+            return False
+        exponent = (bits >> 23) & 0xFF
+        return 0 < exponent < 0xFF
 
     def imm_val(self, a):
         """Integer literal value if 'a' is an immediate or known SGPR constant, else None."""
@@ -7438,7 +7477,11 @@ class Gen:
         v_mad_f32/v_mac_f32 only when f32 denormals are flushed (SIISelLowering.cpp, llvm-project 1922c0c);
         v_mad_legacy_f32 is the same VALU. Emulated as |x| < FLT_MIN -> copysign(0, x): inf and NaN compare
         false and pass through, and 0 keeps its sign. Counted over the corpus before writing this (SHADER-118):
-        9,297 of the 26,503 shaders use at least one of the three, 440,858 occurrences (0.99% of the corpus)."""
+        9,297 of the 26,503 shaders use at least one of the three, 440,858 occurrences (0.99% of the corpus).
+        With --f32-denorm-flush the module declares DenormFlushToZero 32, so the driver flushes every f32 operand and
+        result of these operations itself, and `f` comes back unchanged."""
+        if F32_DENORM_FLUSH:
+            return f
         a, small, sign, z, r = (self.tmp() for _ in range(5))
         self.emit(f"{a} = OpExtInst %float %glsl FAbs {f}")
         self.emit(f"{small} = OpFOrdLessThan %bool {a} {self.fconst(2.0 ** -126)}")
@@ -10869,14 +10912,33 @@ class Gen:
             # zero override gives +0 even when a negative subnormal operand becomes -0 after input flushing.
             # Flush the product before omod: otherwise FLT_MIN * 0.5 mul:2 becomes FLT_MIN, not zero.
             x, y = (self.src_f(t) for t in a[1:3])
-            m, ax, ay, zx, zy, either, r = (self.tmp() for _ in range(7))
-            self.emit(f"{m} = OpFMul %float {x} {y}")
-            self.emit(f"{ax} = OpExtInst %float %glsl FAbs {x}")
-            self.emit(f"{ay} = OpExtInst %float %glsl FAbs {y}")
-            self.emit(f"{zx} = OpFOrdLessThan %bool {ax} {self.fconst(2.0 ** -126)}")
-            self.emit(f"{zy} = OpFOrdLessThan %bool {ay} {self.fconst(2.0 ** -126)}")
-            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
-            self.emit(f"{r} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
+            known = [self.const_nonzero_f32(t) for t in a[1:3]]
+            if any(known):
+                # --legacy-mul-const: a constant operand that is finite and normal is never zero, so only the
+                # other one is tested (and with both such constants, neither: the product is the result).
+                m = self.tmp()
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                tests = []
+                for v, k in zip((x, y), known):
+                    if not k:
+                        av, z = self.tmp(), self.tmp()
+                        self.emit(f"{av} = OpExtInst %float %glsl FAbs {v}")
+                        self.emit(f"{z} = OpFOrdLessThan %bool {av} {self.fconst(2.0 ** -126)}")
+                        tests.append(z)
+                if tests:
+                    r = self.tmp()
+                    self.emit(f"{r} = OpSelect %float {tests[0]} %f0 {self.flush_f32(m)}")
+                else:
+                    r = self.flush_f32(m)
+            else:
+                m, ax, ay, zx, zy, either, r = (self.tmp() for _ in range(7))
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                self.emit(f"{ax} = OpExtInst %float %glsl FAbs {x}")
+                self.emit(f"{ay} = OpExtInst %float %glsl FAbs {y}")
+                self.emit(f"{zx} = OpFOrdLessThan %bool {ax} {self.fconst(2.0 ** -126)}")
+                self.emit(f"{zy} = OpFOrdLessThan %bool {ay} {self.fconst(2.0 ** -126)}")
+                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
+                self.emit(f"{r} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
             r = self.clamp_mods(r, mods)
             if any(mod in ("mul:2", "mul:4", "div:2") for mod in mods):
                 r = self.flush_f32(r)
@@ -10892,13 +10954,31 @@ class Gen:
             # VOP2Instructions.td: V_MAC_LEGACY_F32 is VOP_F32_F32_F32 with $src2 tied to $vdst).
             srcs = (a[1], a[2], a[0]) if op == "v_mac_legacy_f32" else a[1:4]
             x, y, z = (self.flush_f32(self.src_f(t)) for t in srcs)
-            m, zx, zy, either, sel, r = (self.tmp() for _ in range(6))
-            self.emit(f"{m} = OpFMul %float {x} {y}")
-            self.emit(f"{zx} = OpFOrdEqual %bool {x} %f0")
-            self.emit(f"{zy} = OpFOrdEqual %bool {y} %f0")
-            self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
-            self.emit(f"{sel} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
-            self.emit(f"{r} = OpFAdd %float {sel} {z}")
+            known = [self.const_nonzero_f32(t) for t in srcs[:2]]
+            if any(known):
+                # --legacy-mul-const: as for v_mul_legacy_f32, only an operand that may be zero is tested.
+                m, r = self.tmp(), self.tmp()
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                tests = []
+                for v, k in zip((x, y), known):
+                    if not k:
+                        t = self.tmp()
+                        self.emit(f"{t} = OpFOrdEqual %bool {v} %f0")
+                        tests.append(t)
+                if tests:
+                    sel = self.tmp()
+                    self.emit(f"{sel} = OpSelect %float {tests[0]} %f0 {self.flush_f32(m)}")
+                else:
+                    sel = self.flush_f32(m)
+                self.emit(f"{r} = OpFAdd %float {sel} {z}")
+            else:
+                m, zx, zy, either, sel, r = (self.tmp() for _ in range(6))
+                self.emit(f"{m} = OpFMul %float {x} {y}")
+                self.emit(f"{zx} = OpFOrdEqual %bool {x} %f0")
+                self.emit(f"{zy} = OpFOrdEqual %bool {y} %f0")
+                self.emit(f"{either} = OpLogicalOr %bool {zx} {zy}")
+                self.emit(f"{sel} = OpSelect %float {either} %f0 {self.flush_f32(m)}")
+                self.emit(f"{r} = OpFAdd %float {sel} {z}")
             self.dst(a[0], self.tou(self.flush_f32_mods(r, mods)))
         elif op in ("v_min3_i32", "v_min3_u32", "v_max3_i32", "v_max3_u32"):
             x, y, z = (self.src_u(t) for t in a[1:4])
@@ -13585,55 +13665,204 @@ class Gen:
             use_buf = SLOAD_BUF and i < len(cls) and cls[i] == "I"
         else:
             use_buf = SLOAD_BUF and ((self.sload_site_no * 2654435761) % 1000 < SLOAD_BUF_FRAC)   # LOCAL EXPERIMENT: a share of the sites on the buffer
-        if use_buf:
-            w2, ro_base = self.tmp(), self.tmp()
-            self.emit(f"{w2} = OpShiftRightLogical %ulong {full} {self.cl(2)}")
-            self.emit(f"{ro_base} = OpUConvert %uint {w2}")
+        arena = SLOAD_ARENA and not use_buf
+
+        def bound():
+            """The s_buffer_load limit in bytes, (%ulong id, its value when known at translate time)."""
+            lim = None
+            lim_val = None
+            if sbuf:
+                # limit = NUM_RECORDS * stride, or NUM_RECORDS when stride is 0 (bytes, 64-bit so the product
+                # can't wrap)
+                lit1 = self.sgpr_imm.get(base_slots[1]) if isinstance(base_slots[1], int) else None
+                lit2 = self.sgpr_imm.get(base_slots[2]) if isinstance(base_slots[2], int) else None
+                if lit1 is not None and lit2 is not None:
+                    stride = (lit1 >> 16) & 0x3FFF
+                    lim_val = lit2 if stride == 0 else lit2 * stride
+                    lim = self.cl(lim_val)
+                else:
+                    stride, nr64, st64, prod, raw, lim = (self.tmp() for _ in range(6))
+                    nr = load_slot(base_slots[2])
+                    self.emit(f"{stride} = OpBitFieldUExtract %uint {word1} {self.cu(16)} {self.cu(14)}")
+                    self.emit(f"{nr64} = OpUConvert %ulong {nr}")
+                    self.emit(f"{st64} = OpUConvert %ulong {stride}")
+                    self.emit(f"{prod} = OpIMul %ulong {nr64} {st64}")
+                    self.emit(f"{raw} = OpIEqual %bool {stride} {self.cu(0)}")
+                    self.emit(f"{lim} = OpSelect %ulong {raw} {nr64} {prod}")
+            return lim, lim_val
+
+        def finish(i, v):
+            """Dword i of the load, `v`, to its destination."""
+            if SLOAD_BCAST_RESULT and not self.emulate and not self.wave32_half and not (single_special or slist_dst):
+                vb = self.tmp()      # LOCAL EXPERIMENT: the loaded dword is the same in every lane: say so
+                self.emit(f"{vb} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {v}")
+                self.uses_bcast_first = True
+                v = vb
+            if single_special:
+                if n == 2:          # vcc pair: low dword -> vcc_lo, high dword -> vcc_hi (data, not a lane mask)
+                    self.emit(f"OpStore {'%vcc' if i == 0 else '%vcc_hi'} {v}")
+                else:
+                    self.dst(d, v)
+            elif slist_dst:
+                store_slot(d["r"][i], v)
+            else:
+                self.store_reg("sgpr", d["r"] + i, v)
+
+        if not arena:
+            if use_buf:
+                w2, ro_base = self.tmp(), self.tmp()
+                self.emit(f"{w2} = OpShiftRightLogical %ulong {full} {self.cl(2)}")
+                self.emit(f"{ro_base} = OpUConvert %uint {w2}")
+                self.uses_heap_ro = True
+                self.uses_tex = True
+
+                def ro_ptr(i_id):
+                    ix, pp = self.tmp(), self.tmp()
+                    self.emit(f"{ix} = OpIAdd %uint {ro_base} {i_id}")
+                    self.emit(f"{pp} = OpAccessChain %_ptr_SB_uint %heap_ro %c0 {ix}")
+                    return pp
+            else:
+                self.emit(f"{ptr} = OpConvertUToPtr %_ptr_PSB_arr {self.host_addr(full, 'load', 4 * n)}")
+                self.uses_psb = True
+
+                def ro_ptr(i_id):
+                    pp = self.tmp()
+                    self.emit(f"{pp} = OpAccessChain %_ptr_PSB_uint {ptr} {i_id}")
+                    return pp
+            lim, lim_val = bound()
+            guarded = {}
+            if NO_BOUNDS and lim is not None:
+                lim, lim_val = None, None
+            if lim is not None and not (lim_val is not None and reg is None):
+                # A run-time bound: dword i is in range when off + 4*i + 4 <= limit, and out of range it is 0 with
+                # memory not read. The ends grow with i, so "dword i in range" implies every dword before it is: one selection
+                # on dword 0 covers the load. Inside it each dword reads at index i when in range, else at index 0 (in
+                # range there, so nothing outside the buffer is touched), and the out-of-range ones are then 0. Before,
+                # each dword had its own selection: 2N blocks per s_buffer_load_dwordxN, 11,000 of the 17,000 blocks of
+                # the cascade-shadow CS whose pipeline NVIDIA's compiler could not build in 16 GB.
+                oks = []
+                for i in range(n):
+                    end, ok = self.tmp(), self.tmp()
+                    if reg is not None:
+                        self.emit(f"{end} = OpIAdd %ulong {o64} {self.cl(4 * i + 4)}")
+                    else:
+                        end = self.cl(imm + 4 * i + 4)
+                    self.emit(f"{ok} = OpUGreaterThanEqual %bool {lim} {end}")
+                    oks.append(ok)
+                lbl_do, lbl_end = self.tmp() + "_do", self.tmp() + "_end"
+                pre = self.current_label_placeholder()
+                self.emit(f"OpSelectionMerge {lbl_end} None")
+                self.emit(f"OpBranchConditional {oks[0]} {lbl_do} {lbl_end}")
+                self.emit(f"{lbl_do} = OpLabel")
+                got_in = []
+                for i in range(n):
+                    idx, p, got, val = (self.tmp() for _ in range(4))
+                    if i == 0:
+                        idx = self.cu(0)
+                    else:
+                        self.emit(f"{idx} = OpSelect %uint {oks[i]} {self.cu(i)} {self.cu(0)}")
+                    p = ro_ptr(idx)
+                    self.emit(f"{got} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
+                    if i == 0:
+                        val = got
+                    else:
+                        self.emit(f"{val} = OpSelect %uint {oks[i]} {got} {self.cu(0)}")
+                    got_in.append(val)
+                self.emit(f"OpBranch {lbl_end}")
+                self.emit(f"{lbl_end} = OpLabel")
+                for i in range(n):
+                    v = self.tmp()
+                    self.emit(f"{v} = OpPhi %uint {got_in[i]} {lbl_do} {self.cu(0)} {pre}")
+                    guarded[i] = v
+            for i in range(n):
+                p, v = self.tmp(), self.tmp()
+                if i in guarded:
+                    v = guarded[i]
+                elif lim is None:
+                    p = ro_ptr(self.cu(i))
+                    self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
+                else:                   # a bound known at translate time (lim_val, constant offset): fold each dword
+                    end_val = imm + 4 * i + 4
+                    if lim_val >= end_val:
+                        p = ro_ptr(self.cu(i))
+                        self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
+                    else:
+                        v = self.cu(0)
+                finish(i, v)
+        else:
+            # --sload-arena: the dwords come from %heap_ro (the arena, from heap_base) when all of them lie in it,
+            # else through the pointer as before. The test is on the same sign-extended 48-bit offset host_addr adds
+            # to heap_base, in dwords against the bound buffer's length: a negative offset (an import below the
+            # arena) or one past it takes the pointer. One uniform branch; s_buffer_load's NUM_RECORDS bound is
+            # applied inside either arm exactly as before (sload_words).
+            lim, lim_val = bound()
+            if NO_BOUNDS and lim is not None:
+                lim, lim_val = None, None
+            sh, sx, w, wn, alen, alen64, inr, w32 = (self.tmp() for _ in range(8))
+            self.emit(f"{sh} = OpShiftLeftLogical %ulong {full} {self.cu(16)}")
+            self.emit(f"{sx} = OpShiftRightArithmetic %ulong {sh} {self.cu(16)}")
+            self.emit(f"{w} = OpShiftRightLogical %ulong {sx} {self.cl(2)}")
+            self.emit(f"{wn} = OpIAdd %ulong {w} {self.cl(n)}")
+            self.emit(f"{alen} = OpArrayLength %uint %heap_ro 0")
+            self.emit(f"{alen64} = OpUConvert %ulong {alen}")
+            self.emit(f"{inr} = OpULessThanEqual %bool {wn} {alen64}")
             self.uses_heap_ro = True
             self.uses_tex = True
+            lbl_in, lbl_out, lbl_end = (self.tmp() + sfx for sfx in ("_arena", "_ptr", "_loaded"))
+            self.emit(f"OpSelectionMerge {lbl_end} None")
+            self.emit(f"OpBranchConditional {inr} {lbl_in} {lbl_out}")
+            self.emit(f"{lbl_in} = OpLabel")
+            self.emit(f"{w32} = OpUConvert %uint {w}")
 
-            def ro_ptr(i_id):
+            def buf_ptr(i_id):
                 ix, pp = self.tmp(), self.tmp()
-                self.emit(f"{ix} = OpIAdd %uint {ro_base} {i_id}")
+                self.emit(f"{ix} = OpIAdd %uint {w32} {i_id}")
                 self.emit(f"{pp} = OpAccessChain %_ptr_SB_uint %heap_ro %c0 {ix}")
                 return pp
-        else:
+            got_in = self.sload_words(n, buf_ptr, False, lim, lim_val, reg, o64, imm)
+            pred_in = self.current_label_placeholder()
+            self.emit(f"OpBranch {lbl_end}")
+            self.emit(f"{lbl_out} = OpLabel")
             self.emit(f"{ptr} = OpConvertUToPtr %_ptr_PSB_arr {self.host_addr(full, 'load', 4 * n)}")
             self.uses_psb = True
 
-            def ro_ptr(i_id):
+            def psb_ptr(i_id):
                 pp = self.tmp()
                 self.emit(f"{pp} = OpAccessChain %_ptr_PSB_uint {ptr} {i_id}")
                 return pp
-        lim = None
-        lim_val = None
-        if sbuf:
-            # limit = NUM_RECORDS * stride, or NUM_RECORDS when stride is 0 (bytes, 64-bit so the product can't wrap)
-            lit1 = self.sgpr_imm.get(base_slots[1]) if isinstance(base_slots[1], int) else None
-            lit2 = self.sgpr_imm.get(base_slots[2]) if isinstance(base_slots[2], int) else None
-            if lit1 is not None and lit2 is not None:
-                stride = (lit1 >> 16) & 0x3FFF
-                lim_val = lit2 if stride == 0 else lit2 * stride
-                lim = self.cl(lim_val)
-            else:
-                stride, nr64, st64, prod, raw, lim = (self.tmp() for _ in range(6))
-                nr = load_slot(base_slots[2])
-                self.emit(f"{stride} = OpBitFieldUExtract %uint {word1} {self.cu(16)} {self.cu(14)}")
-                self.emit(f"{nr64} = OpUConvert %ulong {nr}")
-                self.emit(f"{st64} = OpUConvert %ulong {stride}")
-                self.emit(f"{prod} = OpIMul %ulong {nr64} {st64}")
-                self.emit(f"{raw} = OpIEqual %bool {stride} {self.cu(0)}")
-                self.emit(f"{lim} = OpSelect %ulong {raw} {nr64} {prod}")
+            got_out = self.sload_words(n, psb_ptr, True, lim, lim_val, reg, o64, imm)
+            pred_out = self.current_label_placeholder()
+            self.emit(f"OpBranch {lbl_end}")
+            self.emit(f"{lbl_end} = OpLabel")
+            vals = []
+            for i in range(n):                  # every OpPhi first: they head the merge block
+                if got_in[i] == got_out[i]:
+                    v = got_in[i]               # the same constant (0: past a bound known at translate time)
+                else:
+                    v = self.tmp()
+                    self.emit(f"{v} = OpPhi %uint {got_in[i]} {pred_in} {got_out[i]} {pred_out}")
+                vals.append(v)
+            for i, v in enumerate(vals):
+                finish(i, v)
+        if (self.ambient and not sbuf and n in (8, 16) and d["k"] == "sgpr" and reg is None and
+                (imm == self.ambient[2] or (AMBIENT_TAG and imm == self.ambient[2] + 0x20))):
+            # The descriptor the stand-in raises: the first 8 dwords of this load (an x16 holds a second one after).
+            # "a": the float store's; "b" (tag mode only): the packed alias's.
+            if self.ambient_regs is None:
+                self.ambient_regs = {}
+            self.ambient_regs[d["r"]] = "a" if imm == self.ambient[2] else "b"
+
+    def sload_words(self, n, ro_ptr, aligned, lim, lim_val, reg, o64, imm):
+        """--sload-arena: the n dwords of a scalar load through `ro_ptr` (dword index id -> pointer id), with
+        s_buffer_load's bound `lim` applied as scalar_load applies it: one selection on dword 0 for a run-time
+        bound (an out-of-range dword reads index 0 and is then 0), dwords past a bound known at translate time are
+        the constant 0, unread. Returns their ids."""
+        def load(ptr):
+            v = self.tmp()
+            self.emit(f"{v} = OpLoad %uint {ptr}" + (" Aligned 4" if aligned else ""))
+            return v
         guarded = {}
-        if NO_BOUNDS and lim is not None:
-            lim, lim_val = None, None
         if lim is not None and not (lim_val is not None and reg is None):
-            # A run-time bound: dword i is in range when off + 4*i + 4 <= limit, and out of range it is 0 with memory
-            # not read. The ends grow with i, so "dword i in range" implies every dword before it is: one selection
-            # on dword 0 covers the load. Inside it each dword reads at index i when in range, else at index 0 (in
-            # range there, so nothing outside the buffer is touched), and the out-of-range ones are then 0. Before,
-            # each dword had its own selection: 2N blocks per s_buffer_load_dwordxN, 11,000 of the 17,000 blocks of
-            # the cascade-shadow CS whose pipeline NVIDIA's compiler could not build in 16 GB.
             oks = []
             for i in range(n):
                 end, ok = self.tmp(), self.tmp()
@@ -13650,16 +13879,16 @@ class Gen:
             self.emit(f"{lbl_do} = OpLabel")
             got_in = []
             for i in range(n):
-                idx, p, got, val = (self.tmp() for _ in range(4))
                 if i == 0:
                     idx = self.cu(0)
                 else:
+                    idx = self.tmp()
                     self.emit(f"{idx} = OpSelect %uint {oks[i]} {self.cu(i)} {self.cu(0)}")
-                p = ro_ptr(idx)
-                self.emit(f"{got} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
+                got = load(ro_ptr(idx))
                 if i == 0:
                     val = got
                 else:
+                    val = self.tmp()
                     self.emit(f"{val} = OpSelect %uint {oks[i]} {got} {self.cu(0)}")
                 got_in.append(val)
             self.emit(f"OpBranch {lbl_end}")
@@ -13668,41 +13897,15 @@ class Gen:
                 v = self.tmp()
                 self.emit(f"{v} = OpPhi %uint {got_in[i]} {lbl_do} {self.cu(0)} {pre}")
                 guarded[i] = v
+        vals = []
         for i in range(n):
-            p, v = self.tmp(), self.tmp()
             if i in guarded:
-                v = guarded[i]
-            elif lim is None:
-                p = ro_ptr(self.cu(i))
-                self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
-            else:                   # a bound known at translate time (lim_val, constant offset): fold each dword
-                end_val = imm + 4 * i + 4
-                if lim_val >= end_val:
-                    p = ro_ptr(self.cu(i))
-                    self.emit(f"{v} = OpLoad %uint {p}" + ("" if use_buf else " Aligned 4"))
-                else:
-                    v = self.cu(0)
-            if SLOAD_BCAST_RESULT and not self.emulate and not self.wave32_half and not (single_special or slist_dst):
-                vb = self.tmp()      # LOCAL EXPERIMENT: the loaded dword is the same in every lane: say so
-                self.emit(f"{vb} = OpGroupNonUniformBroadcastFirst %uint {self.cu(3)} {v}")
-                self.uses_bcast_first = True
-                v = vb
-            if single_special:
-                if n == 2:          # vcc pair: low dword -> vcc_lo, high dword -> vcc_hi (data, not a lane mask)
-                    self.emit(f"OpStore {'%vcc' if i == 0 else '%vcc_hi'} {v}")
-                else:
-                    self.dst(d, v)
-            elif slist_dst:
-                store_slot(d["r"][i], v)
+                vals.append(guarded[i])
+            elif lim is None or lim_val >= imm + 4 * i + 4:
+                vals.append(load(ro_ptr(self.cu(i))))
             else:
-                self.store_reg("sgpr", d["r"] + i, v)
-        if (self.ambient and not sbuf and n in (8, 16) and d["k"] == "sgpr" and reg is None and
-                (imm == self.ambient[2] or (AMBIENT_TAG and imm == self.ambient[2] + 0x20))):
-            # The descriptor the stand-in raises: the first 8 dwords of this load (an x16 holds a second one after).
-            # "a": the float store's; "b" (tag mode only): the packed alias's.
-            if self.ambient_regs is None:
-                self.ambient_regs = {}
-            self.ambient_regs[d["r"]] = "a" if imm == self.ambient[2] else "b"
+                vals.append(self.cu(0))
+        return vals
 
     def ambient_raise(self, fv):
         """The stand-in's light at one store of the light image: the title's own value (a NaN, an infinity or a
@@ -17223,6 +17426,8 @@ def assemble(gen):
         # Core in SPIR-V 1.4, so no extension at vulkan1.2; the runtime checks the properties in "float_controls"
         # (shaderSignedZeroInfNanPreserveFloat64 too for a module that uses Float64, SHADER-597).
         caps += ["SignedZeroInfNanPreserve", "DenormPreserve"]
+    if F32_DENORM_FLUSH:
+        caps.append("DenormFlushToZero")
     pops = gen.uses_pops and gen.stage == "ps"
     exts = (["SPV_KHR_physical_storage_buffer"] if psb else []) + (["SPV_EXT_descriptor_indexing"] if tex else [])
     if gen.uses_fma_khr:
@@ -17267,6 +17472,8 @@ def assemble(gen):
             # in modules that declare Float64; --no-float-controls leaves it out with the other modes.
             hdr.append("OpExecutionMode %main SignedZeroInfNanPreserve 64")
         hdr.append("OpExecutionMode %main DenormPreserve 16")
+    if F32_DENORM_FLUSH:
+        hdr.append("OpExecutionMode %main DenormFlushToZero 32")
     dec = []
     if vs:
         dec.append("OpDecorate %vertex_index BuiltIn VertexIndex")
@@ -17375,7 +17582,7 @@ def assemble(gen):
                 "OpDecorate %DescMap Block", "OpMemberDecorate %DescMap 0 Offset 0",
                 "OpDecorate %rt_map ArrayStride 4", "OpDecorate %desc_map NonWritable"]
         if gen.uses_heap_ro:
-            dec += ["OpDecorate %heap_ro DescriptorSet 0", "OpDecorate %heap_ro Binding 7", "OpDecorate %heap_ro NonWritable"]
+            dec += ["OpDecorate %heap_ro DescriptorSet 0", "OpDecorate %heap_ro Binding " + str(SLOAD_ARENA_BINDING), "OpDecorate %heap_ro NonWritable"]
         types += ["%v3float = OpTypeVector %float 3", "%v3int = OpTypeVector %int 3"]
         if gen.uses_tex_array:
             types += ["%img2da = OpTypeImage %float 2D 0 1 0 1 Unknown", "%simg2da = OpTypeSampledImage %img2da",
@@ -21063,6 +21270,10 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         m["subgroup_size"] = None
     if "Offset " in asm and re.search(r"OpImageSample\w+ [^\n]*Offset", asm):
         m["needs_maintenance8"] = True
+    if re.search(r"OpDecorate %heap_ro Binding " + str(SLOAD_ARENA_BINDING) + r"\b", asm):
+        # --sload-arena (or the SLOAD_BUF experiment): set 0 binding 29 is the arena buffer, which the runtime
+        # declares only with LEONIDA_ARENA_BINDING=1 and refuses this module without.
+        m["needs_arena_binding"] = True
     if "SignedZeroInfNanPreserve" in caps:
         # Properties, not features: VkPhysicalDeviceFloatControlsProperties members the device must report true,
         # one per width the module declares SignedZeroInfNanPreserve for (32 always, 64 with Float64; SHADER-597).
@@ -21071,6 +21282,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         m["float_controls"] = [f"shaderSignedZeroInfNanPreserveFloat{w}" for w in widths]
         if "DenormPreserve" in caps:
             m["float_controls"].append("shaderDenormPreserveFloat16")
+    if "DenormFlushToZero" in caps:
+        m.setdefault("float_controls", []).append("shaderDenormFlushToZeroFloat32")
     if g.uses_codebase:
         m["uses_code_base"] = True
     if g.cs:
@@ -21491,6 +21704,16 @@ def main():
                     help="don't declare SignedZeroInfNanPreserve or DenormPreserve (for a driver whose "
                          "shaderSignedZeroInfNanPreserveFloat32 or shaderDenormPreserveFloat16 is false); NaN, inf, "
                          "-0 and f16 denormals are then not guaranteed")
+    ap.add_argument("--f32-denorm-flush", action="store_true",
+                    help="declare DenormFlushToZero 32 (needs shaderDenormFlushToZeroFloat32) and drop the f32 "
+                         "denormal flushes the translator writes out; the hardware flushes instead")
+    ap.add_argument("--sload-arena", action="store_true",
+                    help="scalar loads read the address arena through a read-only storage buffer (set 0 binding "
+                         f"{SLOAD_ARENA_BINDING}) when in it, through the pointer otherwise; needs the runtime's "
+                         "LEONIDA_ARENA_BINDING=1 (index: needs_arena_binding)")
+    ap.add_argument("--legacy-mul-const", action="store_true",
+                    help="v_mul_legacy / v_mad_legacy / v_mac_legacy: skip the zero test of an operand that is a "
+                         "finite, normal instruction constant")
     ap.add_argument("--wave64-emulate", action="store_true",
                     help="wave64 compute and mesh shaders exact on any subgroup size (32-wide NVIDIA, Intel): "
                          "cross-lane operations go through workgroup memory instead of subgroup operations")
@@ -21618,8 +21841,11 @@ def main():
     UNWRAP_PC_GUARDS = not a.no_unwrap_pc_guards
     global WAVE32_SPLIT_COMPUTE
     WAVE32_SPLIT_COMPUTE = a.wave32_split_compute
-    global FLOAT_CONTROLS
+    global FLOAT_CONTROLS, F32_DENORM_FLUSH, SLOAD_ARENA, LEGACY_MUL_CONST
     FLOAT_CONTROLS = not a.no_float_controls
+    F32_DENORM_FLUSH = a.f32_denorm_flush
+    SLOAD_ARENA = a.sload_arena
+    LEGACY_MUL_CONST = a.legacy_mul_const
     WAVE64_EMULATE = a.wave64_emulate
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback

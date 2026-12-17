@@ -90,6 +90,36 @@ _ATOMICS = frozenset({
     "OpAtomicOr", "OpAtomicXor", "OpAtomicLoad", "OpAtomicExchange", "OpAtomicCompareExchange",
 })
 
+# OpExecutionMode %main DenormFlushToZero 32 (rdna2spirv --f32-denorm-flush): the f32 operands of these are read with
+# a denormal as a zero of its sign, and their f32 result is written so too. Sign and data moves (OpFNegate, FAbs,
+# OpBitcast, OpCopyObject, OpSelect, OpPhi, loads, stores, composites) keep a denormal as it is, as they do on the
+# hardware, which flushes in the ALU (AMD: VALU f32 operations with MODE.FP_DENORM f32 = 0).
+_FTZ32_OPS = frozenset({
+    "OpFAdd", "OpFSub", "OpFMul", "OpFDiv", "OpFRem", "OpFMod", "OpFmaKHR", "OpExtInst", "OpDot",
+    "OpVectorTimesScalar", "OpConvertFToU", "OpConvertFToS", "OpFConvert",
+    "OpFOrdEqual", "OpFOrdNotEqual", "OpFOrdLessThan", "OpFOrdGreaterThan", "OpFOrdGreaterThanEqual",
+    "OpFOrdLessThanEqual", "OpFUnordEqual", "OpFUnordNotEqual", "OpFUnordLessThan", "OpFUnordGreaterThan",
+    "OpFUnordGreaterThanEqual", "OpFUnordLessThanEqual",
+})
+_FTZ32_KEEP_EXT = frozenset({"FAbs"})
+_FTZ32_MODE = re.compile(r"^\s*OpExecutionMode\s+%\S+\s+DenormFlushToZero\s+32\s*$", re.M)
+
+
+def _ftz32(v):
+    """A binary32 value (or a vector of them) with a denormal replaced by a zero of its sign."""
+    if isinstance(v, tuple):
+        return tuple(_ftz32(e) for e in v)
+    if isinstance(v, float) and v != 0.0 and abs(v) < 2.0 ** -126:
+        return math.copysign(0.0, v)
+    return v
+
+
+def _has_denormal(v):
+    if isinstance(v, tuple):
+        return any(_has_denormal(e) for e in v)
+    return isinstance(v, float) and v != 0.0 and abs(v) < 2.0 ** -126
+
+
 _LINE = re.compile(r"^(?:(%\S+)\s*=\s*)?(Op\w+)\s*(.*)$")
 
 
@@ -664,6 +694,7 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             k = types.t[a[0]]
             if k[0] == "float":
                 constants[res] = values[res] = f32_literal(a[1]) if k[1] == 32 else float(a[1])
+                id_type[res] = a[0]             # so DenormFlushToZero 32 sees an f32 constant operand too
             elif k[0] == "int":
                 constants[res] = values[res] = int(a[1]) & ((1 << k[1]) - 1)
                 id_type[res] = a[0]
@@ -758,13 +789,36 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
     cur_label = prev_label = None
     phi_new = {}
     back_edges = 0
+    ftz32 = bool(_FTZ32_MODE.search(text))
+    ftz_pending = None                                  # the f32 result the previous instruction left to flush
+
+    def is_f32(type_id):
+        k = types.t.get(type_id)
+        if k and k[0] == "vec":
+            k = types.t.get(k[1])
+        return k is not None and k[:2] == ("float", 32)
+
     while pc < len(body):
+        if ftz_pending is not None:
+            values[ftz_pending] = _ftz32(values[ftz_pending])
+            ftz_pending = None
         if step:
             yield _TICK
         res, op, a, line = body[pc]
         pc += 1
         if res and a:
             id_type[res] = a[0]
+        if ftz32 and op in _FTZ32_OPS and not (op == "OpExtInst" and len(a) > 2 and a[2] in _FTZ32_KEEP_EXT):
+            flushed = [a[0]]
+            for t in a[1:]:
+                if t in values and t in id_type and is_f32(id_type[t]) and _has_denormal(values[t]):
+                    t2 = t + "~ftz"                     # the operand as the ALU reads it; the id keeps its value
+                    values[t2], id_type[t2] = _ftz32(values[t]), id_type[t]
+                    t = t2
+                flushed.append(t)
+            a = flushed
+            if res and is_f32(a[0]):
+                ftz_pending = res
         if op == "OpLabel":
             prev_label, cur_label = cur_label, res
             continue
@@ -882,6 +936,12 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
                     raise UnsupportedConstruct("OpAccessChain into non-array or out of range")
                 p = (container, idx)
             pointers[res] = p
+        elif op == "OpArrayLength":
+            # The runtime array that ends a StorageBuffer block: as many elements as the bound resource has words.
+            if a[1] not in pointers or pointers[a[1]][0] in ("pc", "psb"):
+                raise UnsupportedConstruct("OpArrayLength of something that is not a bound StorageBuffer")
+            block = deref(pointers[a[1]])
+            values[res] = len(block[int(a[2])]) & MASK
         elif op == "OpLoad":
             p = pointers[a[1]]
             if p[0] == "pc":

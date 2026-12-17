@@ -13217,6 +13217,17 @@ void hash_bindless_layout(leonida::pipeline_journal::Hasher& hash, const leonida
     hash.value(std::uint8_t(features.partially_bound));
     hash.value(std::uint8_t(features.null_descriptor));
     for (const VkSampleCountFlagBits samples : features.ms_samples) hash.value(std::uint32_t(samples));
+    // Only when present, so the names of pipelines built without it stay what they were.
+    if (features.arena_binding) hash.value(std::uint32_t(leonida::bindless::arena_binding));
+}
+
+// LOCAL EXPERIMENT: LEONIDA_ARENA_BINDING=1 adds the arena buffer at set 0 binding 29 (create_bindless).
+bool arena_binding_requested() {
+    static const bool requested = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"LEONIDA_ARENA_BINDING", value, 2) == 1 && value[0] == L'1';
+    }();
+    return requested;
 }
 
 // Opt in on this branch. Async workers normally compile while other queues submit.
@@ -14263,6 +14274,11 @@ public:
                              stage.entry->name.c_str());
                 return E_NOTIMPL;
             }
+            if (stage.entry->needs_arena_binding && !(device_.bindless && device_.bindless->features().arena_binding)) {
+                std::fprintf(stderr, "[rt] d3d12: %s reads the arena binding (set 0 binding 29); it is off "
+                                     "(LEONIDA_ARENA_BINDING=1)\n", stage.entry->name.c_str());
+                return E_NOTIMPL;
+            }
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
                     std::fprintf(stderr, "[rt] d3d12: %s uses set-0 bindings; the device has no bindless set 0\n",
@@ -15151,6 +15167,11 @@ public:
         if (entry->needs_maintenance8 && !device_.info.maintenance8) {
             std::fprintf(stderr, "[rt] d3d12: %s samples with a texel offset; the device has no VK_KHR_maintenance8\n",
                          entry->name.c_str());
+            return E_NOTIMPL;
+        }
+        if (entry->needs_arena_binding && !(device_.bindless && device_.bindless->features().arena_binding)) {
+            std::fprintf(stderr, "[rt] d3d12: %s reads the arena binding (set 0 binding 29); it is off "
+                                 "(LEONIDA_ARENA_BINDING=1)\n", entry->name.c_str());
             return E_NOTIMPL;
         }
         // SHADER-309: a module over the device's maxComputeSharedMemorySize is invalid usage that spirv-val accepts
@@ -18657,6 +18678,26 @@ public:
             VkPhysicalDeviceVulkan11Properties v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &indexed};
             VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v11};
             get_properties(state_.info.physical, &properties);
+            // LOCAL EXPERIMENT (LEONIDA_ARENA_BINDING=1): set 0 binding 29, the arena buffer as a read-only storage
+            // buffer for modules translated with --sload-arena (index: needs_arena_binding). The range is the arena
+            // or maxStorageBufferRange, whichever is less, in whole dwords: those modules compare each load with
+            // the bound length and read past it through heap_base as before. Without it the layout is unchanged.
+            if (arena_binding_requested()) {
+                const VkDeviceSize limit = properties.properties.limits.maxStorageBufferRange;
+                const VkDeviceSize range = std::min(state_.arena.size, limit) & ~VkDeviceSize(3);
+                if (state_.arena.buffer && range) {
+                    features.arena_binding = true;
+                    features.arena_buffer = state_.arena.buffer;
+                    features.arena_range = range;
+                    std::fprintf(stderr, "[rt] d3d12: arena binding: set 0 binding %u, %llu MiB of the %llu MiB "
+                                         "arena (LEONIDA_ARENA_BINDING)\n",
+                                 leonida::bindless::arena_binding, static_cast<unsigned long long>(range >> 20),
+                                 static_cast<unsigned long long>(state_.arena.size >> 20));
+                } else {
+                    std::fprintf(stderr, "[rt] d3d12: arena binding: LEONIDA_ARENA_BINDING is set but there is no "
+                                         "arena buffer; modules that need it are refused\n");
+                }
+            }
             features.ms_samples = {VK_SAMPLE_COUNT_4_BIT, state_.ms_fallback_samples(VK_FORMAT_R32_UINT),
                                    state_.ms_fallback_samples(VK_FORMAT_R32_SINT)};
             // Past maxPerSetDescriptors, ask the driver about the grown layout (D3D-219: Intel's Xe-LP reports 6159).
@@ -26770,6 +26811,9 @@ public:
     const char* unbuildable(const leonida::ShaderEntry& entry, std::size_t bytes) const {
         if (!bytes) return "no .spv";
         if (entry.binding_count && !with_set0_) return "set-0 bindings and no bindless set";
+        // As create_compute: a module that reads binding 29 against a set without it is invalid for the driver.
+        if (entry.needs_arena_binding && !(device_->bindless && device_->bindless->features().arena_binding))
+            return "reads the arena binding, which is off (LEONIDA_ARENA_BINDING=1)";
         if (entry.lds_bytes && max_shared_ && entry.lds_bytes > max_shared_) return "workgroup memory over the limit";
         return nullptr;
     }
