@@ -1,0 +1,14 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Block { uint counter; uint plain; uint cas; };
+layout(push_constant) uniform PC { uvec2 addr; } pc;
+layout(local_size_x = 64) in;
+void main() {
+    Block b = Block(pc.addr);
+    atomicAdd(b.counter, 1u);                 // unconditional atomic, 64 lanes
+    if (gl_LocalInvocationIndex == 0u) {
+        b.plain = 0xBEEFu;                    // plain store
+        atomicCompSwap(b.cas, 0u, 0x1234u);   // compare-exchange on an empty slot
+    }
+}

@@ -240,6 +240,13 @@ static void test_desc_log() {
     static std::vector<std::uint8_t> arena(0x80000, 0xff);  // junk the arena's creation must clear; static: the saved files read it later
     sl::set_arena(arena.data(), arena.size());
     CHECK(sl::desc_log_text(arena.data()).empty());  // cleared: nothing logged
+    {   // the plain module-id store landed but the atomic adds did not: said so, not silence
+        const std::uint32_t lost[4] = {0, 0, 0, 0xfeed0001u};
+        std::memcpy(arena.data() + sl::kDescLog, lost, sizeof lost);
+        CHECK(sl::desc_log_text(arena.data()).find("no calls counted but module id feed0001") != std::string::npos);
+        std::memset(arena.data() + sl::kDescLog, 0, sizeof lost);
+        CHECK(sl::desc_log_text(arena.data()).empty());
+    }
     // The GPU: 300 texture-sized calls with 3 keys in the table and one collision, 200 sampler-sized calls with 2 keys.
     const auto put = [&](int cls, std::uint32_t calls, std::uint32_t fresh, std::uint32_t clash, std::uint32_t module) {
         const std::uint32_t c[4] = {calls, fresh, clash, module};

@@ -80,7 +80,18 @@ inline std::string desc_log_text(const std::uint8_t* mapped) {
     const char* names[2] = {"texture-sized keys", "sampler-sized keys"};
     for (int cls = 0; cls < 2; ++cls) {
         const DescLogClass d = read_desc_log(mapped, cls);
-        if (!d.calls) continue;
+        if (!d.calls) {
+            // A shader that ran stored its module id with a plain store before anything else: a non-zero id with no calls
+            // means the plain store landed and the atomic adds did not, which is a different fault from no shader running.
+            if (d.module || d.fresh || d.collisions || d.occupied) {
+                char line[240];
+                std::snprintf(line, sizeof line,
+                              "descriptor probes, %s: no calls counted but module id %08x, %u new keys, %u collisions, %u table slots filled\n",
+                              names[cls], d.module, d.fresh, d.collisions, d.occupied);
+                text += line;
+            }
+            continue;
+        }
         char line[320];
         // Distinct keys: at least the table's occupied slots, at most those plus the collisions (a collision may repeat).
         std::snprintf(line, sizeof line,
