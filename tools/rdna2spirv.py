@@ -13815,7 +13815,7 @@ class Gen:
 
     def desc_log(self, words):
         """LOCAL EXPERIMENT (LEONIDA_XLAT_DESC_LOG=1): count this probe call and record its key. See DESC_LOG."""
-        wide = sum(1 for w in words if not w.startswith("%uint_")) > 4
+        wide = sum(1 for w in words if not re.fullmatch(r"%c[0-9a-f]+", w)) > 4   # constants are named %c<hex> (cu())
         cls = 0 if wide else 1
         h = self.desc_hash(words)
         key, shifted, slot = self.tmp(), self.tmp(), self.tmp()
