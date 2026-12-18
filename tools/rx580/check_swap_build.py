@@ -9,10 +9,17 @@ flags (for example without --pc-tail-ubo, which moves the heap base into a unifo
 base and draws a different picture whatever experiment it carries; a capture run on it says nothing about the experiment.
 
   check_swap_build.py --src <translator input dir> --pack <pack dir> --swap <variant dir> [--spirv-dis PATH]
+                      [--wave32-split-compute] [--arena-binding]
+
+--wave32-split-compute rebuilds with that flag too, as the compute packs were built (spirv_w32split_*).
+--arena-binding accepts one binding more than the pack's, set 0 binding 29 (rdna2spirv --sload-arena, bound by the
+runtime with LEONIDA_ARENA_BINDING=1), in a variant whose index entry says needs_arena_binding; any other difference
+still fails.
 
 Exit status 0 only when both checks pass.
 """
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -24,10 +31,14 @@ HERE = Path(__file__).resolve().parent
 TRANSLATOR = HERE.parent / "rdna2spirv.py"
 
 
-def pack_flags(descriptor_hash, descriptor_table):
-    """The flags of tools/rx580/translate_library.sh, in the order it passes them."""
-    return ["--no-asm", "--mesh-compute", "--pc-tail-ubo", "--descriptor-hash", descriptor_hash,
-            "--descriptor-table", descriptor_table, "--no-validate", "--wave64-graphics", "off"]
+ARENA_BINDING = (0, 29)  # rdna2spirv SLOAD_ARENA_BINDING, runtime bindless::arena_binding
+
+
+def pack_flags(descriptor_hash, descriptor_table, wave32_split_compute=False):
+    """The flags of tools/rx580/translate_library.sh, in the order it passes them (plus the compute packs' split)."""
+    return (["--no-asm", "--mesh-compute", "--pc-tail-ubo", "--descriptor-hash", descriptor_hash,
+             "--descriptor-table", descriptor_table, "--no-validate", "--wave64-graphics", "off"]
+            + (["--wave32-split-compute"] if wave32_split_compute else []))
 
 
 def layout_signature(disassembly):
@@ -48,11 +59,15 @@ def layout_signature(disassembly):
     return {"bindings": pairs, "blocks": sorted(blocks), "push_constant": len(push)}
 
 
-def compare_layouts(pack_text, variant_text):
-    """Problems (empty when the interfaces match) between a pack module's layout and a variant's."""
+def compare_layouts(pack_text, variant_text, arena_binding=False):
+    """Problems (empty when the interfaces match) between a pack module's layout and a variant's. With arena_binding
+    the variant may have one binding more, ARENA_BINDING, if the pack has none there."""
     a, b = layout_signature(pack_text), layout_signature(variant_text)
     problems = []
-    if a["bindings"] != b["bindings"]:
+    variant_bindings = list(b["bindings"])
+    if arena_binding and ARENA_BINDING not in a["bindings"] and variant_bindings.count(ARENA_BINDING) == 1:
+        variant_bindings.remove(ARENA_BINDING)
+    if a["bindings"] != variant_bindings:
         problems.append(f"descriptor sets/bindings differ: pack {a['bindings']} variant {b['bindings']}")
     if a["blocks"] != b["blocks"]:
         problems.append("uniform or push-constant block members differ (the pack's heap-base block is not the variant's)")
@@ -67,6 +82,9 @@ def main(argv=None):
     ap.add_argument("--hash", default="fnv1a_fmix32")
     ap.add_argument("--table", default="plain")
     ap.add_argument("--spirv-dis", default=shutil.which("spirv-dis") or "spirv-dis")
+    ap.add_argument("--wave32-split-compute", action="store_true", help="the pack was built with it (compute packs)")
+    ap.add_argument("--arena-binding", action="store_true",
+                    help="accept set 0 binding 29 in variants whose index entry says needs_arena_binding")
     args = ap.parse_args(argv)
     swap, pack = Path(args.swap), Path(args.pack)
     names = sorted(p.name for p in swap.glob("*.spv"))
@@ -77,7 +95,8 @@ def main(argv=None):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "plain"
         run = subprocess.run([sys.executable, "-I", str(TRANSLATOR), args.src, "--out", str(out)]
-                             + pack_flags(args.hash, args.table), capture_output=True, text=True)
+                             + pack_flags(args.hash, args.table, args.wave32_split_compute),
+                             capture_output=True, text=True)
         if run.returncode:
             print("FAIL: the translator did not run:\n" + run.stderr[-600:])
             return 1
@@ -92,6 +111,13 @@ def main(argv=None):
             elif rebuilt.read_bytes() != original.read_bytes():
                 print(f"FAIL {name}: the plain rebuild is not byte-identical to the pack")
                 failed += 1
+        arena = set()
+        if args.arena_binding and (swap / "index.json").exists():
+            index = json.loads((swap / "index.json").read_text(encoding="utf-8"))
+            for key, entry in index.items():
+                spv = entry.get("spirv") if isinstance(entry, dict) else None
+                if isinstance(entry, dict) and entry.get("needs_arena_binding"):
+                    arena.add(Path(spv).name if spv else key + ".spv")
         for name in names:
             if not (pack / name).exists():
                 continue
@@ -99,7 +125,7 @@ def main(argv=None):
             for path in (pack / name, swap / name):
                 done = subprocess.run([args.spirv_dis, str(path)], capture_output=True, text=True)
                 texts.append(done.stdout)
-            for problem in compare_layouts(*texts):
+            for problem in compare_layouts(*texts, arena_binding=name in arena):
                 print(f"FAIL {name}: {problem}")
                 failed += 1
     print(("FAIL" if failed else "OK") + f": {len(names)} module(s) checked, {failed} problem(s)")

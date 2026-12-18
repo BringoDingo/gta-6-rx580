@@ -46,6 +46,22 @@ class CheckSwapBuild(unittest.TestCase):
         for flag in ("--no-asm", "--mesh-compute", "--pc-tail-ubo", "--no-validate", "--wave64-graphics off"):
             self.assertIn(flag, script)
 
+    def test_arena_binding_only_where_allowed(self):
+        arena = PACK + "OpDecorate %h Binding 29\nOpDecorate %h DescriptorSet 0\n"
+        # --sload-arena adds set 0 binding 29: a mismatch unless allowed for that module
+        self.assertTrue(any("bindings" in p for p in cs.compare_layouts(PACK, arena)))
+        self.assertEqual(cs.compare_layouts(PACK, arena, arena_binding=True), [])
+        # allowing it does not hide any other difference: another extra binding, or 29 twice
+        other = PACK + "OpDecorate %h Binding 28\nOpDecorate %h DescriptorSet 0\n"
+        self.assertTrue(cs.compare_layouts(PACK, other, arena_binding=True))
+        twice = arena + "OpDecorate %k Binding 29\nOpDecorate %k DescriptorSet 0\n"
+        self.assertTrue(cs.compare_layouts(PACK, twice, arena_binding=True))
+        self.assertTrue(cs.compare_layouts(PACK, NO_TAIL + "OpDecorate %h Binding 29\n", arena_binding=True))
+
+    def test_split_compute_flag_is_opt_in(self):
+        self.assertNotIn("--wave32-split-compute", cs.pack_flags("fnv1a_fmix32", "plain"))
+        self.assertIn("--wave32-split-compute", cs.pack_flags("fnv1a_fmix32", "plain", True))
+
 
 if __name__ == "__main__":
     unittest.main()
