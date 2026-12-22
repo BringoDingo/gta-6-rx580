@@ -11,7 +11,7 @@ the newest Vulkan extensions.**
 
 > [!WARNING]
 > **Our version is not playable yet.** On the one machine it has been tested on, it boots the game, loads, plays the
-> intro, reaches the first "take control" prompt and draws the opening 3D scene, but at about half a frame a second,
+> intro, reaches the first "take control" prompt and draws the opening 3D scene, but at under two frames a second,
 > and parts of some models are missing in about half the runs. There is nothing here to play yet. See
 > [Where it stands](#where-it-stands).
 
@@ -65,7 +65,7 @@ Test machine: Radeon RX 580 8 GB, Ryzen 5 3600, 32 GB RAM, Windows 10, game on a
 |---|---|
 | What works | the game boots, loads, plays the intro, reaches the first "take control" prompt and draws the opening yard scene (walls, buildings, people); menus and HUD render; 30-minute runs usually finish without faults |
 | What does not | parts of some models (the watchtower's roof and shaft, window frames, some people) are missing in about half the runs; input in the runs is scripted, so play past the prompt is untested |
-| Frame rate | about 0.5 to 0.7 frames a second in the 3D scene |
+| Frame rate | about 1 to 1.7 frames a second in the 3D scene in the last measured runs (2026-12-17) |
 | Fixed along the way | the missing world (a translator step, `unwrap_known_pc_guards`, now off for the library), the 64-row stripes (`--wave32-split-compute`), slow library compute (plain table layout), the descriptor table growing to 2.5 GiB (`fnv1a_fmix32` hash) |
 | Setup needed | several `LEONIDA_*` settings that the scripts do not yet apply by themselves; see STATUS.txt |
 

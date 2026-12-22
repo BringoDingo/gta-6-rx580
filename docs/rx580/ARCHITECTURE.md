@@ -93,6 +93,9 @@ Both translator defaults (`fnv1a`, `tagged`) differ from the configuration this 
 Upstream's `tools/rdna2spirv.py`, run with the options in `tools/rx580/translate_library.sh`:
 `--mesh-compute --pc-tail-ubo --wave64-graphics off --no-asm --no-validate` plus the two descriptor options.
 
+Polaris runs only 64-wide subgroups, so packs for this card also pass `--wave32-split-compute`: wave32 compute programs
+keep votes, ballots, first-lane reads and shuffles inside each 32-lane half.
+
 Translator changes since 2026-11-24 that matter here (from RUN_LOG.md):
 
 - 64-bit address math is lowered to 32-bit pairs, dropping the Int64 capability (`--int64-addresses` restores it).

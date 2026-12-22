@@ -239,7 +239,7 @@ Upstream's Vulkan runtime had not drawn a world frame. These are the fork's addi
 | Huge descriptor table, and slow compute with the tagged layout | `fnv1a_fmix32` hash and the `plain` table. A pack check refuses modules the runtime cannot serve. |
 | The 3D world was missing with newer packs | Traced to one translator step; `--no-unwrap-pc-guards`. |
 | The driver takes very long to compile large programs | Fast unoptimised builds, with chosen hot programs still optimised (`LEONIDA_OPTIMIZE_COMPUTE`, `LEONIDA_FAST_COMPUTE_MIN_BYTES`), a compute use log to precompile only what is used, and a per-shader facts sidecar. |
-| 8 GB of card memory and no resizable BAR | Leave out the largest mip of big textures, budgeted geometry copies, a card-local mesh scratch buffer, a larger title-window budget. |
+| 8 GB of card memory and, as shipped, no Resizable BAR | Leave out the largest mip of big textures, budgeted geometry copies, a card-local mesh scratch buffer, a larger title-window budget. |
 | High CPU cost per submission | Cache page queries in the shadow walk, keep descriptor heap answers between submissions, merge upload waits, less logging. |
 | 64-bit integer math | Lowered to pairs of 32-bit operations in the translator. |
 | Ray-traced lighting is too costly | An optional stand-in ambient pass ([AMBIENT_PASS.md](AMBIENT_PASS.md)). |

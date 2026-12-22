@@ -13,7 +13,8 @@ runtime contract ([`docs/design.md`](../design.md)).
 | [FINDINGS_2026-12-15.md](FINDINGS_2026-12-15.md) | Register pressure, instruction overhead and queue gaps in the translated pixel shaders (12-14 to 12-15) | you are working on shader cost |
 | [FINDINGS_2026-12-16.md](FINDINGS_2026-12-16.md) | The `DESC_CONST` and `NO_BOUNDS` switches draw a different picture (per-draw capture), with their instruction counts | you are working on shader cost |
 | [FINDINGS_2026-12-17.md](FINDINGS_2026-12-17.md) | Where the idle time goes: untimed submissions, CPU waits, and what the descriptor heap copy can save | you are working on submit-side cost |
-| [RUN_LOG.md](RUN_LOG.md) | Every run, in order, with settings and results | you need the evidence behind a claim |
+| [FINDINGS_2026-12-21.md](FINDINGS_2026-12-21.md) | Resizable BAR runs, the mesh shader sort and the descriptor lookup cost | you are working on memory placement or shader cost |
+| [RUN_LOG.md](RUN_LOG.md) | Runs up to 12-13, with settings and results (later ones are in BENCH.csv and the findings) | you need the evidence behind a claim |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | What this fork adds to the runtime and translator, where it lives, its switches | you are changing or debugging the RX 580 path |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | How a valid experiment is run, recorded and judged | you are planning or reading a run |
 | [BASELINES.md](BASELINES.md) | Known shader packs and configurations, and what each one does | you need a reference to compare against |
