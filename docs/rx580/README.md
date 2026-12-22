@@ -6,6 +6,8 @@ runtime contract ([`docs/design.md`](../design.md)).
 
 | File | What it is for | Read it when |
 | --- | --- | --- |
+| [GUIDE.md](GUIDE.md) | How it works, from the build and run commands to a draw on the card, and what was changed for the RX 580 | you are new here |
+| [SWITCHES.md](SWITCHES.md) | Every `LEONIDA_*` variable and what it does | you meet a switch you do not know |
 | [STATUS.txt](STATUS.txt) | The current state, the open problems and what would help | you want to know where things stand |
 | [FINDINGS_2026-12-05.md](FINDINGS_2026-12-05.md) | The last full write-up (12-05); later work is in RUN_LOG and STATUS | you are picking the work up |
 | [FINDINGS_2026-12-15.md](FINDINGS_2026-12-15.md) | Register pressure, instruction overhead and queue gaps in the translated pixel shaders (12-14 to 12-15) | you are working on shader cost |

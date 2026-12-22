@@ -54,6 +54,9 @@ What this fork has added on top of upstream's Vulkan runtime (all in the git his
   settings, build hard-linked hybrid packs, a guard that kills the run before the PC stalls.
 - A written trail of every run and what it showed: [`docs/rx580/RUN_LOG.md`](docs/rx580/RUN_LOG.md).
 
+**How it works:** [docs/rx580/GUIDE.md](docs/rx580/GUIDE.md) follows the build and run commands through to a draw on the card;
+[docs/rx580/SWITCHES.md](docs/rx580/SWITCHES.md) lists every switch.
+
 ## Where it stands
 
 Test machine: Radeon RX 580 8 GB, Ryzen 5 3600, 32 GB RAM, Windows 10, game on a hard drive.
